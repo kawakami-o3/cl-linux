@@ -1,12 +1,13 @@
-;;;; tar アーカイブの読み書き (POSIX ustar と PAX。GNU の長い名前 L/K も読む)。
-;;;; CopyTo / CopyFrom (docker cp と同じくゲストとの間で tar を受け渡す) と、そのテストで使う。
-;;;; アーカイブはバイト列で扱う: tar-read はバイト列 → 項目のリスト、tar-write は項目のリスト → バイト列。
+;;;; Reading and writing tar archives (POSIX ustar and PAX; GNU long names L/K are also read).
+;;;; Used by CopyTo / CopyFrom (which, like docker cp, pass tar to and from the guest) and their tests.
+;;;; Archives are handled as byte vectors: tar-read turns bytes into a list of entries, tar-write a list of
+;;;; entries into bytes.
 (in-package :cl-linux)
 
 (defconstant +tar-block+ 512)
 
-;;; typeflag は文字: #\0 普通のファイル、#\1 ハードリンク、#\2 シンボリックリンク、#\3 #\4 デバイス、
-;;; #\5 ディレクトリ、#\6 FIFO。
+;;; typeflag is a character: #\0 regular file, #\1 hard link, #\2 symbolic link, #\3 #\4 device,
+;;; #\5 directory, #\6 FIFO.
 (defstruct (tar-entry (:conc-name te-))
   (name "" :type string)
   (typeflag #\0)
@@ -26,14 +27,14 @@
 (defun from-utf8 (bytes &optional (start 0) (end (length bytes)))
   (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?) :start start :end end))
 
-;;; ---- 読む ----
+;;; ---- Reading ----
 
 (defun tar-field-string (b start len)
   (let ((end (or (position 0 b :start start :end (+ start len)) (+ start len))))
     (from-utf8 b start end)))
 
 (defun tar-field-number (b start len)
-  "8 進数 (空白と NUL で終わる)、または先頭のビットが立っていれば base-256 (GNU)。"
+  "Octal (terminated by space and NUL), or base-256 (GNU) if the top bit is set."
   (let ((first (aref b start)))
     (if (logbitp 7 first)
         (let ((n (logand first #x7f)))
@@ -54,7 +55,7 @@
       (incf sum (if (<= 148 i 155) 32 (aref b (+ start i)))))))
 
 (defun parse-pax (b start end)
-  "PAX の記録 (\"長さ キー=値\\n\" の並び) を連想リストにする。"
+  "Turn PAX records (a sequence of \"length key=value\\n\") into an alist."
   (let ((out nil) (i start))
     (loop while (< i end)
           do (let* ((sp (or (position 32 b :start i :end end) (tar-fail "bad pax record")))
@@ -68,12 +69,13 @@
     (nreverse out)))
 
 (defun pax-integer (s)
-  "PAX の数 (mtime は小数のこともある。整数の秒にする)。"
+  "A PAX number (mtime may have a fraction; truncate to whole seconds)."
   (let ((dot (position #\. s)))
     (parse-integer s :end dot)))
 
 (defun tar-read (bytes &key (content t))
-  "バイト列のアーカイブを tar-entry のリストにする。content が真なら中身も te-content に入れる。"
+  "Turn an archive given as bytes into a list of tar-entry. If content is true, also store the
+   contents in te-content."
   (declare (type octets bytes))
   (let ((pos 0) (out nil) (pax nil) (long-name nil) (long-link nil) (global nil))
     (flet ((body (size)
@@ -128,14 +130,14 @@
                                 ((string= k "uname") (setf (te-uname e) v))
                                 ((string= k "gname") (setf (te-gname e) v))))
                  (setf pax nil long-name nil long-link nil)
-                 ;; 中身を持つのは普通のファイルだけ (リンクやディレクトリの size は無視する。Go と同じ)
+                 ;; only regular files have contents (size of links and directories is ignored, as in Go)
                  (let ((n (if (member (te-typeflag e) '(#\1 #\2 #\3 #\4 #\5 #\6)) 0 (te-size e))))
                    (setf (te-size e) n)
                    (let ((c (body n))) (when content (setf (te-content e) c))))
                  (push e out))))))))
     (nreverse out)))
 
-;;; ---- 書く ----
+;;; ---- Writing ----
 
 (defun put-string (b start len s)
   (let ((o (utf8 s)))
@@ -143,7 +145,7 @@
     (replace b o :start1 start)))
 
 (defun put-octal (b start len n)
-  "len-1 桁の 8 進数と NUL。"
+  "len-1 octal digits followed by NUL."
   (let ((s (format nil "~v,'0o" (1- len) n)))
     (when (> (length s) (1- len)) (tar-fail "~d does not fit a ~d-byte field" n len))
     (replace b (utf8 s) :start1 start)
@@ -152,7 +154,7 @@
 (defun octal-fits (n len) (< -1 n (expt 8 (1- len))))
 
 (defun split-ustar-name (name)
-  "ustar の prefix と name に分けられれば (values prefix name)、だめなら nil。"
+  "(values prefix name) if the name can be split into ustar prefix and name, otherwise nil."
   (let ((o (utf8 name)))
     (cond ((<= (length o) 100) (values "" name))
           ((> (length o) 256) nil)
@@ -164,7 +166,7 @@
   (let* ((body (format nil " ~a=~a~%" key value))
          (blen (length (utf8 body)))
          (len (+ blen (length (princ-to-string blen)))))
-    ;; 長さの桁数が増えると長さそのものが変わる
+    ;; if the number of digits of the length grows, the length itself changes
     (when (/= (length (princ-to-string len)) (length (princ-to-string blen)))
       (setf len (+ blen (length (princ-to-string len)))))
     (format nil "~d~a" len body)))
@@ -193,7 +195,7 @@
     b))
 
 (defun tar-write-entry (out e)
-  "e の見出しと中身を out (調節可能なバイトの配列) に足す。"
+  "Append the header and contents of e to out (an adjustable byte array)."
   (let* ((content (or (te-content e) (make-array 0 :element-type '(unsigned-byte 8))))
          (size (if (member (te-typeflag e) '(#\1 #\2 #\3 #\4 #\5 #\6)) 0 (length content)))
          (records nil))
@@ -220,7 +222,7 @@
         (when (plusp size) (append-padded out content))))))
 
 (defun append-octets (out bytes &optional (zeros 0))
-  "bytes と、続けて zeros 個の 0 を out に足す。"
+  "Append bytes followed by zeros zero bytes to out."
   (let* ((n (length bytes)) (fill (fill-pointer out)) (need (+ fill n zeros)))
     (when (> need (array-dimension out 0))
       (setf out (adjust-array out (max need (* 2 (array-dimension out 0))))))
@@ -233,13 +235,13 @@
   (append-octets out bytes (mod (- (length bytes)) +tar-block+)))
 
 (defun tar-write (entries)
-  "項目のリストをアーカイブ (バイト列) にする。終わりに空の 2 ブロックを置く。"
+  "Turn a list of entries into an archive (bytes). Two empty blocks are placed at the end."
   (let ((out (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (dolist (e entries) (tar-write-entry out e))
     (append-octets out #() (* 2 +tar-block+))
     (coerce out 'octets)))
 
-;;; テストで使う作り方 (go-linux の ocitest の File / Dir / Symlink / Hardlink / Owned と同じ形)
+;;; Constructors used in tests (same shape as File / Dir / Symlink / Hardlink / Owned in go-linux's ocitest)
 (defun tar-file (name content mode &key (uid 0) (gid 0))
   (let ((c (if (stringp content) (utf8 content) content)))
     (make-tar-entry :name name :typeflag #\0 :mode mode :uid uid :gid gid :size (length c) :content c)))

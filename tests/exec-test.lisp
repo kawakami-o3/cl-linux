@@ -1,7 +1,8 @@
-;;;; 結合テスト: カーネルを裏で起動し、ゲストでプログラムを動かす。go-linux の internal/kernel/session_test.go と
-;;;; TestImageBootsWithItsDefaultUser と同じ確認。カーネルは1プロセスに1つなので、ケースの組ごとに起動し直す:
-;;;;   EXEC_TEST=base  (判定2、3: ベースシステム)
-;;;;   EXEC_TEST=image BOOT_DISKS=alpine.erofs  (判定4)
+;;;; Integration test: start the kernel in the background and run programs in the guest. Same checks as
+;;;; go-linux's internal/kernel/session_test.go and TestImageBootsWithItsDefaultUser. There is one kernel per
+;;;; process, so it is restarted for each group of cases:
+;;;;   EXEC_TEST=base  (the base system: go-linux's TestProgramsRunOnPipesInTheBaseSystem)
+;;;;   EXEC_TEST=image BOOT_DISKS=alpine.erofs  (go-linux's TestDistroImageBootsAndRunsPrograms)
 ;;;; sbcl --core kernel.core --non-interactive --load tests/exec-test.lisp
 (in-package :cl-linux)
 
@@ -17,7 +18,7 @@
 (let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
   (when (and spec (plusp (length spec))) (attach-disks spec)))
 (instantiate *wasm* *cache-dir*)
-;; コンソールの出力はファイルへ (テストの出力と混ぜない)
+;; Console output goes to a file (kept apart from the test output)
 (setf *console* (open (format nil "~a/exec-test-console.log" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp")))
                       :direction :output :if-exists :supersede))
 (start-machine)
@@ -62,7 +63,7 @@
                  (multiple-value-list (exec '("sh" "-c" "echo changed > /etc/go-linux-test && cat /etc/go-linux-test") :user "root"))
                  (list (format nil "changed~%") "" '(:signaled nil :code 0)))))
     (error (e) (incf *fails*) (format t "~&FAIL ~a~%" e)))
-  ;; 実装レビューで挙がったもの
+  ;; Raised in the implementation review
   (handler-case
       (progn
         (expect "a program that exits without reading its stdin"
@@ -73,11 +74,11 @@
                 :timeout)
         (expect "the machine still runs programs after a timeout" (exec '("echo" "still")) (format nil "still~%")))
     (error (e) (incf *fails*) (format t "~&FAIL ~a~%" e)))
-  ;; 止めたあとは exec が待たずに失敗する
+  ;; After stopping, exec fails without waiting
   (stop-machine)
   (expect "exec after the machine stopped fails"
           (handler-case (progn (exec '("true") :timeout 5) :ran) (error () :failed)) :failed)
-  ;; 同じプロセスでもう1台起動できる (go-linux はテストごとに起動し直す)
+  ;; Another machine can be started in the same process (go-linux restarts for each test)
   (handler-case
       (progn
         (instantiate *wasm* *cache-dir*)

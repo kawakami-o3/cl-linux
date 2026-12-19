@@ -1,5 +1,6 @@
-;;;; WebAssembly バイナリのパーサ。
-;;;; 関数本体はバイト範囲だけ記録し、命令の解読は翻訳時 (translate.lisp) に行う。
+;;;; WebAssembly binary parser.
+;;;; Function bodies are recorded only as byte ranges; instructions are decoded at translation time
+;;;; (translate.lisp).
 
 (in-package :cl-linux)
 
@@ -22,7 +23,7 @@
         when (< b #x80) return result))
 
 (defun rd-sleb (r bits)
-  "符号付き LEB128 を読み、bits 幅の符号付き整数として返す。"
+  "Read a signed LEB128 and return it as a bits-wide signed integer."
   (loop with result = 0
         for shift from 0 by 7
         for b = (rd-u8 r)
@@ -79,7 +80,7 @@
                  :mem64 (logbitp 2 flag))))
 
 (defun rd-const-expr (r)
-  "定数式を (op 値) のリストとして読む。end (0x0b) まで。"
+  "Read a constant expression as a list of (op value), up to end (0x0b)."
   (loop for op = (rd-u8 r)
         until (= op #x0b)
         collect (ecase op
@@ -198,7 +199,7 @@
     m))
 
 (defun func-type-of (m index)
-  "関数インデックス (import を含む通し番号) の型。"
+  "Type of a function index (numbered sequentially, including imports)."
   (let ((n (module-num-imported-funcs m)))
     (aref (module-types m)
           (if (< index n)
@@ -206,7 +207,7 @@
               (func-type (aref (module-funcs m) (- index n)))))))
 
 (defun function-names (m)
-  "name セクションの関数名を (index . name) のハッシュ表で返す。"
+  "Return the function names from the name section as a hash table of (index . name)."
   (let ((h (make-hash-table))
         (sec (find "name" (module-customs m) :key #'first :test #'string=)))
     (when sec

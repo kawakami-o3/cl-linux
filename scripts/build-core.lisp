@@ -1,9 +1,9 @@
-;;;; 翻訳器・ホストと、キャッシュにある関数 (fasl) をすべて読み込んだコアを作る。
-;;;; 起動のたびの fasl ロード (約 2,400 回) をなくすため。
+;;;; Build a core with the translator, the host and all functions in the cache (fasl) loaded. This removes the
+;;;; fasl loading (about 2,400 times) on every boot.
 ;;;;   UNKERNEL_WASM=... CL_LINUX_CACHE=... CORE_OUT=kernel.core \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load scripts/build-core.lisp
-;;;; 起動: sbcl --core kernel.core --non-interactive --load scripts/boot.lisp
-;;;; mmap したメモリ・スレッド・時計の起点はコアに入れられないので、起動時の instantiate で用意する。
+;;;; Boot: sbcl --core kernel.core --non-interactive --load scripts/boot.lisp
+;;;; mmap'ed memory, threads and the clock origin cannot be put in the core, so instantiate sets them up at boot.
 (in-package :cl-linux)
 
 (let* ((wasm (default-wasm))

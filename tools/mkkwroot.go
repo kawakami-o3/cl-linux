@@ -1,13 +1,13 @@
-// テスト用: 小さなディストリビューションのイメージ (erofs、ラベル kwroot) を作る。
-// go-linux の internal/erofs を使うので、go-linux のソースの中に置いて実行する:
+// For tests: builds a small distribution image (erofs, label kwroot).
+// It uses go-linux's internal/erofs, so put it inside the go-linux source tree and run it:
 //
 //	mkdir -p go-linux/internal/erofs/mkkwroot
 //	cp mkkwroot.go go-linux/internal/erofs/mkkwroot/main.go
 //	cd go-linux && go run ./internal/erofs/mkkwroot OUT.erofs BIG.bin BUSYBOX_BIN_DIR
 //
-// BIG.bin はイメージの /data/big.bin に入れるファイル (sha256 を出力する)。BUSYBOX_BIN_DIR は
-// unkernel の initrd (wasm のカスタムセクション unkernel.initrd、cpio) を展開した bin ディレクトリ
-// (aarch64 の busybox とアプレットのリンク)。ベースの /kw/layer にはシェルが無いので、イメージ側に要る。
+// BIG.bin is the file placed at /data/big.bin in the image (its sha256 is printed). BUSYBOX_BIN_DIR is the bin
+// directory extracted from unkernel's initrd (the wasm custom section unkernel.initrd, a cpio archive)
+// (aarch64 busybox and the applet links). The base /kw/layer has no shell, so the image needs one.
 // mkkwroot builds a small test distro image (erofs labelled kwroot) for the CL prototype.
 // usage: mkkwroot OUT.erofs BIGFILE
 package main

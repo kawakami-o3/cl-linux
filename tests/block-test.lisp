@@ -1,4 +1,4 @@
-;;;; ブロックデバイスの import の単体テスト。go-linux の internal/kernel/block_test.go と同じケース。
+;;;; Unit tests for the block device imports. Same cases as go-linux's internal/kernel/block_test.go.
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 (in-package :cl-linux)
 
@@ -8,7 +8,7 @@
       (format t "~&ok   ~a~%" name)
       (progn (incf *fails*) (format t "~&FAIL ~a: ~s, want ~s~%" name got want))))
 
-;;; ゲストのメモリ: 1MiB (16 ページ) を mmap して使う
+;;; Guest memory: mmap 1MiB (16 pages) and use it
 (defparameter *test-pages* 16)
 (setf cl-linux.kernel::**mem** (sb-posix:mmap nil (* *test-pages* 65536)
                                  (logior sb-posix:prot-read sb-posix:prot-write)
@@ -19,7 +19,7 @@
 (defun alloc (n) (prog1 *next* (incf *next* (* 16 (ceiling n 16)))))
 (defun put (bytes) (let ((a (alloc (length bytes)))) (mem-put a bytes) a))
 (defun request (dev op sector bytes &rest segs)
-  "struct kwblk_req を作ってアドレスを返す。segs は addr len addr len ..."
+  "Build a struct kwblk_req and return its address. segs is addr len addr len ..."
   (let* ((n (floor (length segs) 2)) (a (alloc (+ 32 (* 16 n)))))
     (setf (m32 a) dev (m32 (+ a 4)) op (m64 (+ a 8)) sector (m64 (+ a 16)) bytes
           (m32 (+ a 24)) n (m32 (+ a 28)) 0)
@@ -27,7 +27,7 @@
           do (setf (m64 (+ a 32 (* 16 i))) addr (m64 (+ a 40 (* 16 i))) len))
     a))
 
-;;; ディスク: セクタ i の各バイトが i のファイル (go-linux の diskFile と同じ)
+;;; Disk: a file in which every byte of sector i is i (same as go-linux's diskFile)
 (defun disk-file (sectors &optional (name (format nil "disk-~d" (random 1000000))))
   (let ((path (format nil "~a/~a" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp")) name)))
     (with-open-file (o path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
@@ -38,10 +38,10 @@
     (file-position s off)
     (let ((v (make-array n :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))
 (defun bytes-of (&rest runs)
-  "(値 個数) の並びからバイト列を作る。"
+  "Build bytes from a sequence of (value count)."
   (coerce (loop for (v n) on runs by #'cddr append (make-list n :initial-element v)) '(vector (unsigned-byte 8))))
 
-;;; 記述 (TestBlockProbeDescribesTheDisks)
+;;; Description (TestBlockProbeDescribesTheDisks)
 (let* ((w (disk-file 8)) (r (disk-file 2)))
   (setf *disks* (vector (open-disk w :writable t) (open-disk r)))
   (let ((info (alloc 16)))
@@ -52,7 +52,7 @@
     (expect "info of a negative disk" (block-info -1 info) +enodev+)
     (expect "info put outside the memory" (block-info 0 (- *mem-end* 8)) +eio+)))
 
-;;; 読み書き (TestBlockRequestsMoveDataBetweenMemoryAndDisk)
+;;; Reads and writes (TestBlockRequestsMoveDataBetweenMemoryAndDisk)
 (let ((w (disk-file 8)))
   (setf *disks* (vector (open-disk w :writable t)))
   (let* ((first (put (bytes-of #xaa 600))) (second (put (bytes-of #xbb 424))))
@@ -64,14 +64,14 @@
   (expect "flush" (block-submit (request 0 2 0 0)) 0)
   (expect "reap" (funcall (gethash "wasm_driver_block_reap" (host-functions))) 0))
 
-;;; 失敗 (TestBlockRequestsThatFail)
+;;; Failures (TestBlockRequestsThatFail)
 (let* ((d (disk-file 8)) (ro (disk-file 8))
        (short (disk-file 1)))
   (setf *disks* (vector (open-disk d :writable t)
                         (open-disk d)
-                        ;; サイズより短いファイル (読めない)
+                        ;; A file shorter than its size (cannot be read)
                         (let ((x (open-disk short))) (setf (disk-size x) 4096) x)
-                        ;; 読み取り専用で開いたファイルを書き込み可として渡す (書けない)
+                        ;; A file opened read-only, passed as writable (cannot be written)
                         (let ((x (open-disk ro))) (setf (disk-writable x) t) x)))
   (let* ((buf (alloc 512))
          (many (request 0 0 0 512)))
@@ -88,12 +88,13 @@
             ("a disk that cannot be read" ,(request 2 0 4 512 buf 512) ,+eio+)
             ("a disk that cannot be written" ,(request 3 1 0 512 buf 512) ,+eio+))
           do (expect name (block-submit req) want)))
-  ;; 失敗したケースのうち disk 0 へのものは読み出しと範囲外の要求だけなので、中身は変わらない
-  ;; (書き込みの途中のセグメントで失敗した場合は、それまでのセグメントが残る。go-linux も同じ)
+  ;; Of the failing cases, those on disk 0 are only reads and out-of-range requests, so its contents do not
+  ;; change (when a write fails at a segment partway, the earlier segments stay written; go-linux does the
+  ;; same)
   (expect "the disk did not change" (file-bytes d 0 4096)
           (coerce (loop for i below 4096 collect (floor i 512)) '(vector (unsigned-byte 8)))))
 
-;;; go-linux のテストに無いが、実際の振る舞いとして確かめるもの
+;;; Not in go-linux's tests, but checked as actual behavior
 (defun signals-p (thunk) (handler-case (progn (funcall thunk) nil) (error () t)))
 (let ((d (disk-file 8)))
   (setf *disks* (vector (open-disk d :writable t)))
@@ -115,7 +116,7 @@
 (expect "disk spec: an empty entry is refused" (signals-p (lambda () (parse-disk-spec "/a,"))) t)
 (expect "disk spec: a bare :rw is refused" (signals-p (lambda () (parse-disk-spec ":rw"))) t)
 
-;;; 実装レビューで挙がった、通っていなかった分岐
+;;; Branches raised in the implementation review that were not covered
 (let* ((d (disk-file 8)) (short (disk-file 1)))
   (setf *disks* (vector (open-disk d :writable t)
                         (let ((x (open-disk short))) (setf (disk-size x) 4096) x)
@@ -141,10 +142,10 @@
             warned)
           t)
   (close-disks))
-;;; 通らない分岐: pread/pwrite が EINTR を返したときのやり直しと、1GiB を超えるセグメントの分割は、
-;;; この単体テストでは起こせない (コードを読んで確かめた)。
+;;; Uncovered branches: retrying when pread/pwrite returns EINTR, and splitting segments over 1GiB, cannot be
+;;; triggered in this unit test (checked by reading the code).
 
-;;; 後始末: 作ったディスクのファイルを消す
+;;; Cleanup: delete the disk files that were created
 (dolist (f (directory (format nil "~a/disk-*" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp")))))
   (ignore-errors (delete-file f)))
 

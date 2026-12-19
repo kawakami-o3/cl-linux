@@ -1,4 +1,4 @@
-;;;; 制約伝播の有無による生成コードの質と実行速度の比較。
+;;;; Compares generated code quality and execution speed with and without constraint propagation.
 ;;;; sbcl --load scripts/load.lisp --load bench/bench-runtime.lisp
 (require :sb-posix)
 (in-package :cl-linux)
@@ -10,7 +10,7 @@
 (defun fn-struct (name) (aref (module-funcs *m*) (- (find-fn name) (module-num-imported-funcs *m*))))
 
 (defun compile-fn (name cp)
-  "関数 name を翻訳してコンパイルし、関数オブジェクトを返す (別名で定義する)。"
+  "Translate and compile function name, and return the function object (defined under another name)."
   (let ((form (translate-function *m* (fn-struct name))))
     (let ((*error-output* (make-broadcast-stream)) (sb-c::*constraint-propagate* cp))
       (handler-bind ((warning #'muffle-warning))
@@ -28,7 +28,7 @@
                           (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
   (setf cl-linux.kernel::**mem** sap))
 
-;; 1MB の文字列を2つ (末尾だけ違う)
+;; Two 1MB strings (differing only at the end)
 (defconstant +n+ (* 1024 1024))
 (dotimes (i +n+)
   (setf (sb-sys:sap-ref-8 cl-linux.kernel::**mem** (+ #x100000 i)) (+ 97 (mod i 26))

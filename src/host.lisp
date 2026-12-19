@@ -1,28 +1,28 @@
-;;;; 翻訳したカーネルを動かすホスト。
+;;;; Host that runs the translated kernel.
 ;;;;
-;;;; - 関数は初めて呼ばれたときに翻訳・コンパイルする (遅延ロード)。fasl は
-;;;;   キャッシュに残し、次回以降はロードだけで済ませる。
-;;;; - メモリは 4GiB + α を mmap で予約し、**mem** に先頭を置く。
-;;;; - import は go-linux (internal/kernel) の「デバイスを付けない」ときの振る舞いに合わせる。
-;;;; - wasm_switch_to は、カーネルのタスク 1 つにつき SBCL のスレッドを 1 本割り当て、
-;;;;   セマフォで CPU を受け渡す (同時に動くのは常に 1 本だけ)。
+;;;; - Functions are translated and compiled the first time they are called (lazy loading). The fasl is
+;;;;   kept in a cache, so later runs only need to load it.
+;;;; - Memory reserves 4GiB + a bit with mmap and puts its base in **mem**.
+;;;; - Imports match the behavior of go-linux (internal/kernel) when no devices are attached.
+;;;; - wasm_switch_to assigns one SBCL thread to each kernel task and hands the CPU over with
+;;;;   semaphores (only one thread runs at any time).
 
 (in-package :cl-linux)
 
 (eval-when (:compile-toplevel :load-toplevel :execute) (require :sb-posix))
 
-(defvar *m* nil "読み込んだ wasm モジュール")
-(defvar *names* nil "関数インデックス → 名前")
-(defvar *cache* nil "fasl キャッシュのディレクトリ (末尾 /)")
+(defvar *m* nil "The loaded wasm module")
+(defvar *names* nil "Function index -> name")
+(defvar *cache* nil "fasl cache directory (with a trailing /)")
 (defvar *ram-bytes* (* 256 1024 1024))
 (defvar *trace-compile* t)
 
-;;; ---- 遅延ロード ----
+;;; ---- Lazy loading ----
 
-(defvar *table-slots* (make-hash-table) "関数インデックス → それを入れたテーブルの位置")
-(defvar *compiled* (make-hash-table) "コンパイル済みの関数インデックス")
+(defvar *table-slots* (make-hash-table) "Function index -> the table slots it was placed in")
+(defvar *compiled* (make-hash-table) "Indices of compiled functions")
 (defvar *cp-limit* (let ((s (sb-ext:posix-getenv "CL_LINUX_CP_LIMIT"))) (if s (parse-integer s) 1500))
-  "これ以下のバイト数の関数は制約伝播を有効にしてコンパイルする")
+  "Functions of at most this many bytes are compiled with constraint propagation enabled")
 
 (defun func-of (i) (aref (module-funcs *m*) (- i (module-num-imported-funcs *m*))))
 (defun fname-of (i) (or (gethash i *names*) (format nil "F~d" i)))
@@ -36,8 +36,8 @@
         (terpri s)))))
 
 (defun compile-to-cache (i)
-  "関数 i を翻訳して fasl をキャッシュに作る。経過秒を返す。"
-  ;; 別プロセスの事前コンパイルと競合しないよう、一時名で作ってから rename する
+  "Translate function i and write its fasl to the cache. Returns the elapsed seconds."
+  ;; Build under a temporary name and then rename, so as not to race with precompilation in another process
   (let* ((tag (format nil "~d-~d" (sb-posix:getpid) (random 1000000)))
          (src (format nil "~aF~d.~a.lisp" *cache* i tag))
          (tmp (format nil "~aF~d.~a.fasl" *cache* i tag))
@@ -83,7 +83,7 @@
         for i = (func-index f)
         do (setf (fdefinition (func-name i)) (make-stub i))))
 
-;;; ---- インスタンス化 ----
+;;; ---- Instantiation ----
 
 (defun eval-const (expr)
   (destructuring-bind ((op val)) expr
@@ -95,7 +95,7 @@
 
 (defvar *mem-reserve* (+ (expt 2 32) (expt 2 24)))
 
-(defvar *mem-mapped* nil "init-memory が mmap したゲストのメモリ (次の起動で手放す)")
+(defvar *mem-mapped* nil "Guest memory mmapped by init-memory (released on the next boot)")
 
 (defun init-memory ()
   (when *mem-mapped*
@@ -106,11 +106,11 @@
                             (logior sb-posix:map-private sb-posix:map-anon)
                             -1 0)))
     (setf cl-linux.kernel::**mem** sap *mem-mapped* sap)
-    ;; カーネルは memory.size で RAM の大きさを知る。起動前に設定した大きさまで伸ばしておく
-    ;; (go-linux と同じ)。
+    ;; The kernel learns the RAM size from memory.size. Grow it to the configured size before booting
+    ;; (same as go-linux).
     (setf cl-linux.kernel::**mem-pages** (floor *ram-bytes* 65536))
     (setf cl-linux.kernel::**max-pages** cl-linux.kernel::**mem-pages**)
-    ;; データセグメント
+    ;; Data segments
     (let ((bytes (module-bytes *m*)))
       (dolist (d (module-datas *m*))
         (when (eq (data-mode d) :active)
@@ -133,7 +133,7 @@
                  (setf (svref tab slot) (fdefinition (func-name fi))))))
     (setf cl-linux.kernel::**table** tab)))
 
-;;; ---- メモリの読み書き (ホスト側) ----
+;;; ---- Memory reads and writes (host side) ----
 
 (declaim (inline m8 m32 m64 (setf m8) (setf m32) (setf m64)))
 (defun m8 (a) (sb-sys:sap-ref-8 cl-linux.kernel::**mem** (ldb (byte 32 0) a)))
@@ -144,14 +144,14 @@
 (defun (setf m64) (v a) (setf (sb-sys:sap-ref-64 cl-linux.kernel::**mem** (ldb (byte 32 0) a)) (ldb (byte 64 0) v)))
 
 (defun copy-out (addr n)
-  "ゲストのメモリ addr (切り詰めない) から n バイトを新しいベクタに写す。範囲は呼ぶ側が確かめる。"
+  "Copy n bytes from guest memory at addr (not truncated) into a new vector. The caller checks the range."
   (let ((v (make-array n :element-type '(unsigned-byte 8))))
     (when (plusp n)
       (sb-sys:with-pinned-objects (v)
         (cl-linux.kernel::%memmove (sb-sys:vector-sap v) (sb-sys:sap+ cl-linux.kernel::**mem** addr) n)))
     v))
 (defun copy-in (addr bytes &key (start 0) (end (length bytes)))
-  "bytes (単純な octet ベクタ) の start..end をゲストのメモリ addr (切り詰めない) に写す。"
+  "Copy start..end of bytes (a simple octet vector) into guest memory at addr (not truncated)."
   (let ((n (- end start)))
     (when (plusp n)
       (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
@@ -163,12 +163,12 @@
   (copy-in (ldb (byte 32 0) a) bytes :start start :end end))
 (defun mem-string (a n) (map 'string #'code-char (mem-bytes a n)))
 
-;;; ---- カーネルの終わり ----
+;;; ---- Kernel termination ----
 
 (defvar *done* (sb-thread:make-semaphore))
 (defvar *result* nil)
 (defvar *panic-text* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-(defconstant +panic-text-max+ 4096 "標準エラー (パニックの文) は末尾のこれだけを持つ (go-linux と同じ)")
+(defconstant +panic-text-max+ 4096 "Keep only this many trailing bytes of stderr (the panic text) (same as go-linux)")
 (defun keep-panic-text (bytes)
   (loop for b across bytes do (vector-push-extend b *panic-text*))
   (let ((over (- (fill-pointer *panic-text*) +panic-text-max+)))
@@ -179,50 +179,50 @@
   (let* ((n (fill-pointer *panic-text*)) (start (max 0 (- n +panic-text-max+))))
     (sb-ext:octets-to-string (coerce (subseq *panic-text* start n) '(vector (unsigned-byte 8)))
                              :external-format '(:utf-8 :replacement #\?))))
-(defvar *cmdline-extra* "" "カーネルのコマンドラインに足すもの (go-linux の RandomizeAddresses の kw.aslr=1 など)")
+(defvar *cmdline-extra* "" "Extra text appended to the kernel command line (e.g. kw.aslr=1 for go-linux's RandomizeAddresses)")
 (defvar *console* *standard-output*)
-(defvar *stop-marker* nil "コンソール出力にこの文字列が出たらカーネルを止める (計測用)")
+(defvar *stop-marker* nil "Stop the kernel when this string appears in the console output (for measurements)")
 
-(defvar *wake*) ; アイドルの待ちを起こすセマフォ (WASI の節で作る)
-(defvar *vsock* nil "vsock のホスト側 (vsock.lisp)。instantiate で作る")
+(defvar *wake*) ; Semaphore that wakes the idle wait (created in the WASI section)
+(defvar *vsock* nil "Host side of vsock (vsock.lisp). Created by instantiate")
 
-(defvar *stop-hooks* nil "カーネルが止まったときに呼ぶ関数 (セッションの出力を閉じる、など)")
-(defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; タスク切り替えの節で作る
+(defvar *stop-hooks* nil "Functions called when the kernel stops (closing session output, etc.)")
+(defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; Created in the task switching section
 
 (defun finish-kernel (result)
   (unless *result*
     (setf *result* result)
-    ;; go-linux の closeDevices と同じ: vsock の接続をすべて終え、待っているホスト側のスレッドを起こす
+    ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
     (when *vsock* (vsock-host-close *vsock*))
     (dolist (f *stop-hooks*) (funcall f))
     (retire-tasks)
     (sb-thread:signal-semaphore *wake*)
     (sb-thread:signal-semaphore *done*)))
 
-;;; ---- 割り込み (go-linux の internal/kernel/irq.go と同じ) ----
-;;; 割り込み線はカーネルの wasm_host_irqs という 32 ビットの語のビット。ゲストのメモリはカーネルを
-;;; 動かしているスレッドだけが書くので、ほかのスレッドは保留の語に OR するだけにし、カーネルが語を見る
-;;; 直前に呼ぶ import (時計、アイドルの待ち、yield) の中で語に書く。
+;;; ---- Interrupts (same as go-linux's internal/kernel/irq.go) ----
+;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs. Only the thread running the
+;;; kernel writes guest memory, so other threads just OR into a pending word, and the word is written inside the
+;;; imports the kernel calls right before it looks at the word (clock, idle wait, yield).
 (defconstant +irq-vsock+ 6)
 (defvar *pending-irqs* 0)
 (defvar *irq-lock* (sb-thread:make-mutex :name "irqs"))
-(defvar *irq-word* 0 "wasm_host_irqs の語のアドレス")
+(defvar *irq-word* 0 "Address of the wasm_host_irqs word")
 
 (defun raise-irq (line)
-  "割り込みを上げ、アイドルの待ちを終える。どのスレッドから呼んでもよい。"
+  "Raise an interrupt and end the idle wait. May be called from any thread."
   (let ((was (sb-thread:with-mutex (*irq-lock*)
                (prog1 *pending-irqs* (setf *pending-irqs* (logior *pending-irqs* (ash 1 line)))))))
-    ;; 保留が空だったときだけ起こす (go-linux の wake は1つしかためない)
+    ;; Wake only when nothing was pending (go-linux's wake holds at most one)
     (when (zerop was) (sb-thread:signal-semaphore *wake*))))
 
 (declaim (inline deliver-irqs))
 (defun deliver-irqs ()
-  "保留の割り込みをカーネルの語に書く。カーネルを動かしているスレッドだけが呼ぶ。"
+  "Write pending interrupts to the kernel's word. Called only by the thread running the kernel."
   (unless (zerop *pending-irqs*)
     (let ((bits (sb-thread:with-mutex (*irq-lock*) (prog1 *pending-irqs* (setf *pending-irqs* 0)))))
       (setf (m32 *irq-word*) (logior (m32 *irq-word*) bits)))))
 
-;;; スレッドを捨てるときに投げる
+;;; Signaled when a thread is being discarded
 (define-condition stack-dropped (error) ())
 
 ;;; ---- WASI ----
@@ -250,7 +250,7 @@
 
 (defun check-alive () (when *result* (error 'stack-dropped)))
 
-;;; コンソール入力。ホスト側から queue-input で積む。idle の待ちは *wake* で起こす。
+;;; Console input. The host side queues it with queue-input. The idle wait is woken via *wake*.
 (defvar *input* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
 (defvar *input-lock* (sb-thread:make-mutex))
 (defvar *wake* (sb-thread:make-semaphore))
@@ -267,7 +267,7 @@
       (setf (fill-pointer *input*) (- (length *input*) k))
       out)))
 
-;;; 観測用の数え上げ
+;;; Counters for observation
 (defvar *counts* (make-hash-table :test 'equal))
 (defvar *slept* 0d0)
 
@@ -290,7 +290,7 @@
   (if (> (ldb (byte 32 0) id) 3)
       +einval+
       (progn (setf (m64 out) (clock-ns id))
-             ;; カーネルは単調時計を読んだ直後に割り込みの語を見る
+             ;; The kernel checks the interrupt word right after reading the monotonic clock
              (unless (zerop id) (deliver-irqs))
              +esuccess+)))
 
@@ -407,7 +407,7 @@
                   (t0 (get-internal-real-time)))
               (when (plusp sec)
                 (sb-thread:wait-on-semaphore *wake* :timeout sec)
-                ;; 起こされた分はまとめて1回 (たまった数で次の待ちがすぐ終わらないように)
+                ;; Treat all accumulated wakeups as one (so the backlog does not end the next wait immediately)
                 (loop while (sb-thread:try-semaphore *wake*)))
               (incf *slept* (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second 1d0)))))
           (check-alive)
@@ -428,18 +428,18 @@
                      (list :halt code)))
   (error 'stack-dropped))
 
-;;; ---- タスク切り替え ----
-;;; カーネルのタスク (task_struct のアドレス) ごとにスレッドを 1 本。
+;;; ---- Task switching ----
+;;; One thread per kernel task (address of its task_struct).
 
 (defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil))
 
-(defvar *parked* (make-hash-table :synchronized t) "切り替えを待っているタスク")
-(defvar *from* 0 "直前に CPU を手放したタスク")
-(defvar *self* nil "このスレッドが受け持つタスク (スレッドごとに束縛)")
+(defvar *parked* (make-hash-table :synchronized t) "Tasks waiting to be switched to")
+(defvar *from* 0 "The task that most recently gave up the CPU")
+(defvar *self* nil "The task this thread runs (bound per thread)")
 (defvar *switches* 0)
-(defvar *running* nil "いま CPU を持っているタスク")
-(defvar *handoff-at* 0 "直前に相手を起こした時刻 (internal-real-time)")
-(defvar *handoff-total* 0 "相手を起こしてから相手が動き出すまでの時間の合計 (internal-real-time 単位)")
+(defvar *running* nil "The task currently holding the CPU")
+(defvar *handoff-at* 0 "Time the last handoff woke the other task (internal-real-time)")
+(defvar *handoff-total* 0 "Total time from waking the other task until it starts running (internal-real-time units)")
 
 (defun report-error (e)
   (format *error-output* "~&~%*** kernel thread error: ~a~%" e)
@@ -457,13 +457,13 @@
                                    :external-format '(:utf-8 :replacement #\?)))
   (finish-output *error-output*))
 
-;;; タスクのスレッドは使い回す。fork のたびに新しいスレッドを作ると、制御スタック (256MB) の
-;;; 確保に1本 1.3〜1.6ms かかり、spawn の時間の半分以上を占めた (bench.md)。
-;;; 終わったタスクのスレッドは巻き戻したあと待機列に戻り、次のタスクを受け持つ。
+;;; Task threads are reused. Creating a new thread on every fork took 1.3-1.6ms per thread to allocate the
+;;; control stack (256MB), more than half of the spawn time (bench.md).
+;;; A finished task's thread unwinds, returns to the idle queue, and takes on the next task.
 
 (defstruct worker thread (sem (sb-thread:make-semaphore)) job)
 
-(defvar *idle* nil "次の仕事を待っているワーカー")
+(defvar *idle* nil "Workers waiting for their next job")
 (defvar *idle-lock* (sb-thread:make-mutex :name "idle workers"))
 (defvar *threads-created* 0)
 
@@ -479,10 +479,11 @@
       (stack-dropped () nil)
       (error () nil))))
 
-(defvar *busy-workers* 0 "タスクを受け持っているスレッドの数 (止めたあと、次の起動の前に 0 を待つ)")
+(defvar *busy-workers* 0 "Number of threads running a task (after a stop, wait for 0 before the next boot)")
 
 (defun worker-loop (w)
-  ;; タスクが終わっても (カーネルが止まって巻き戻されても) スレッドは待機列に戻り、次のマシンでも使い回す
+  ;; When a task ends (even when the kernel stops and it is unwound), the thread returns to the idle queue and is
+  ;; reused by the next machine
   (loop
     (destructuring-bind (task . fn) (worker-job w)
       (setf (worker-job w) nil)
@@ -492,8 +493,9 @@
     (sb-thread:wait-on-semaphore (worker-sem w))))
 
 (defun retire-tasks ()
-  "カーネルが止まったとき: 切り替えを待っているタスクを、終わりの印を付けて起こす。巻き戻ったスレッドは待機列に戻る。
-   印は *result* と違い次の起動で消えないので、古いタスクが新しいメモリの上で動き出すことはない。"
+  "When the kernel stops: mark the tasks waiting to be switched to as finished and wake them. The unwound
+   threads return to the idle queue.
+   Unlike *result*, the mark is not cleared by the next boot, so an old task never starts running on the new memory."
   (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
     (clrhash *parked*)
     (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task)))))
@@ -543,17 +545,17 @@
     (setf *running* self)
     *from*))
 
-;;; ---- import の表 ----
+;;; ---- Import table ----
 
-;;; ---- ブロックデバイス (go-linux の internal/kernel/block.go と同じ取り決め) ----
-;;; ディスクはホストのファイル。要求はその場で終わらせる (submit が返る時点で完了。reap は常に 0)。
-;;; 読み書きはファイルとゲストのメモリの間で pread/pwrite が直接行う。
+;;; ---- Block devices (same conventions as go-linux's internal/kernel/block.go) ----
+;;; Disks are host files. Requests complete immediately (done by the time submit returns; reap always returns 0).
+;;; pread/pwrite transfer data directly between the file and guest memory.
 
 (defconstant +enodev+ -19)
-(defconstant +max-disks+ 16 "カーネルが扱うディスクの数 (/dev/wda〜/dev/wdp)")
+(defconstant +max-disks+ 16 "Number of disks the kernel handles (/dev/wda to /dev/wdp)")
 
 (defstruct disk path fd size writable)
-(defvar *disks* (vector) "ゲストの /dev/wda, /dev/wdb, ... の順")
+(defvar *disks* (vector) "In the order of the guest's /dev/wda, /dev/wdb, ...")
 
 (defconstant +blk-sector+ 512)
 (defconstant +eio+ -5)
@@ -570,7 +572,7 @@
     (make-disk :path path :fd fd :size size :writable writable)))
 
 (defun parse-disk-spec (spec)
-  "BOOT_DISKS の形 (パス[:rw] のカンマ区切り) を ((パス . 書き込み可か) ...) にする。空の項目や 17 枚以上はエラー。"
+  "Turn the BOOT_DISKS form (comma-separated path[:rw]) into ((path . writable-p) ...). Empty entries or 17 or more disks are an error."
   (let ((items (loop with start = 0 for p = (position #\, spec :start start)
                      collect (subseq spec start p)
                      while p do (setf start (1+ p)))))
@@ -587,7 +589,7 @@
   (setf *disks* (vector)))
 
 (defun attach-disks (spec)
-  "spec のディスクを開いて *disks* にする。前のディスクは閉じる。1つでも開けなければ、開いた分を閉じてエラー。"
+  "Open the disks in spec and set *disks*. Previous disks are closed. If any fails to open, close the ones opened and signal an error."
   (close-disks)
   (let ((opened nil))
     (handler-case
@@ -597,7 +599,8 @@
         (dolist (d opened) (ignore-errors (sb-posix:close (disk-fd d))))
         (error "BOOT_DISKS: ~a" c)))
     (setf opened (nreverse opened))
-    ;; 同じファイルを2度付けると、ゲストでは別々のページキャッシュを持つ2台になり、片方の内容が古くなる (go-linux も同じ)
+    ;; Attaching the same file twice gives the guest two devices with separate page caches, and one goes stale
+    ;; (go-linux too)
     (loop for (a . rest) on opened
           do (dolist (b rest)
                (let ((sa (sb-posix:fstat (disk-fd a))) (sb (sb-posix:fstat (disk-fd b))))
@@ -608,17 +611,17 @@
 (defun guest-range-p (addr n)
   (and (<= 0 addr) (<= 0 n) (<= (+ addr n) (* cl-linux.kernel::**mem-pages** 65536))))
 
-;;; ブロックの要求はアドレスを u64 で渡す。m32/m64 (32ビットに切り詰める) は使わず、guest-range-p で
-;;; 確かめたアドレスをそのまま使う (メモリが 4GiB 以上でも別の場所を読み書きしないように)。
+;;; Block requests pass addresses as u64. Instead of m32/m64 (which truncate to 32 bits), use the address as
+;;; checked by guest-range-p (so that nothing else is read or written even when memory is 4GiB or larger).
 (defun g32 (a) (sb-sys:sap-ref-32 cl-linux.kernel::**mem** a))
 (defun g64 (a) (sb-sys:sap-ref-64 cl-linux.kernel::**mem** a))
 (defun (setf g32) (v a) (setf (sb-sys:sap-ref-32 cl-linux.kernel::**mem** a) v))
 (defun (setf g64) (v a) (setf (sb-sys:sap-ref-64 cl-linux.kernel::**mem** a) v))
 
-(defconstant +max-rw+ (ash 1 30) "1回の pread/pwrite の上限 (macOS は INT_MAX を超える長さを EINVAL にする。Go も 1GiB ずつ)")
+(defconstant +max-rw+ (ash 1 30) "Maximum length of one pread/pwrite (macOS returns EINVAL for lengths over INT_MAX; Go also uses 1GiB chunks)")
 
 (defun file-io (write fd addr n off)
-  "ゲストのメモリ addr から n バイトを、ファイルの off との間で読み書きする。成功なら t。"
+  "Read or write n bytes between guest memory at addr and the file at off. Returns t on success."
   (loop while (> n 0)
         do (let* ((p (sb-sys:sap+ cl-linux.kernel::**mem** addr))
                   (k (min n +max-rw+))
@@ -633,9 +636,9 @@
                           (sb-alien:extern-alien "pread" (function sb-alien:long sb-alien:int sb-sys:system-area-pointer
                                                                    sb-alien:unsigned-long sb-alien:long))
                           fd p k off))
-                         ;; errno は呼び出しの直後に、割り込みを止めたまま読む
+                         ;; Read errno right after the call, with interrupts still disabled
                          (setf errno (sb-alien:get-errno))))))
-             (cond ((and (< r 0) (= errno +eintr-errno+)) (setf r 0)) ; 割り込まれたらやり直す
+             (cond ((and (< r 0) (= errno +eintr-errno+)) (setf r 0)) ; Retry if interrupted
                    ((<= r 0) (return-from file-io nil)))
              (incf addr r) (incf off r) (decf n r)))
   t)
@@ -644,7 +647,7 @@
   (cond ((or (< dev 0) (>= dev (length *disks*))) +enodev+)
         ((not (guest-range-p info 16)) +eio+)
         (t (let ((d (aref *disks* dev)))
-             ;; flags は読み取り専用 (1) だけ。discard などを名乗ると、カーネルが op 3, 4 を送ってくる
+             ;; The only flag is read-only (1). Advertising discard etc. makes the kernel send op 3, 4
              (setf (g64 info) (disk-size d)
                    (g32 (+ info 8)) (if (disk-writable d) 0 1)
                    (g32 (+ info 12)) +blk-sector+)
@@ -658,7 +661,7 @@
     (when (>= dev (length *disks*)) (return-from block-submit +enodev+))
     (let ((d (aref *disks* dev)))
       (case op
-        (2 0)                                ; flush: 書き込みは直接ファイルへ行くので何もしない
+        (2 0)                                ; flush: writes go straight to the file, so nothing to do
         ((0 1)
          (let ((size (disk-size d)))
            (cond ((and (= op 1) (not (disk-writable d))) +erofs-errno+)
@@ -673,13 +676,13 @@
         (t +eopnotsupp+)))))
 
 
-;;; ---- vsock の装置 ----
-(defvar *to-guest* nil "カーネルがまだ取っていないゲスト宛てのパケット (古い順)")
+;;; ---- vsock device ----
+(defvar *to-guest* nil "Packets for the guest that the kernel has not taken yet (oldest first)")
 (defvar *to-guest-tail* nil)
 (defvar *to-guest-lock* (sb-thread:make-mutex :name "vsock to guest"))
 
 (defun vsock-deliver (pkt)
-  "ゲスト宛てのパケットを列に入れ、割り込みを上げる。どのスレッドから呼んでもよい。"
+  "Queue a packet for the guest and raise an interrupt. May be called from any thread."
   (let ((cell (list pkt)))
     (sb-thread:with-mutex (*to-guest-lock*)
       (if *to-guest* (setf (cdr *to-guest-tail*) cell) (setf *to-guest* cell))
@@ -719,12 +722,12 @@
   (setf *pending-irqs* 0
         *to-guest* nil *to-guest-tail* nil
         *vsock* (make-vsock-host #'vsock-deliver)
-        ;; 輸入したグローバルは無い (無ければ export の番号がそのまま globals の位置)
+        ;; There are no imported globals (if there are none, the export index is the position in globals as is)
         *irq-word* (progn (assert (notany (lambda (im) (eq (import-kind im) :global)) (module-imports *m*)))
                           (ldb (byte 32 0) (aref cl-linux.kernel::**globals** (export-index "wasm_host_irqs" :global))))))
 
 (defun host-functions ()
-  "import 名 → 関数"
+  "Import name -> function"
   (let ((h (make-hash-table :test 'equal)))
     (macrolet ((def (name args &body body)
                  `(setf (gethash ,name h)
@@ -752,7 +755,7 @@
       (def "wasm_driver_console_size" () 0)
       (def "kw_host_jit_caps" () 0)
       (def "kw_host_jit_free" (slot) (declare (ignore slot)) (values))
-      ;; デバイスを付けない: probe は ENODEV / -1 を返す (go-linux と同じ)
+      ;; No devices attached: probes return ENODEV / -1 (same as go-linux)
       (def "wasm_driver_fb_init" () +enodev+)
       (def "wasm_driver_virtio_init" (x) (declare (ignore x)) +enodev+)
       (def "wasm_driver_serial_init" () +enodev+)
@@ -766,12 +769,12 @@
       (def "wasm_driver_block_info" (dev info) (block-info dev info))
       (def "wasm_driver_block_submit" (req) (block-submit req))
       (def "wasm_driver_block_reap" () 0)
-      ;; vsock (go-linux の internal/kernel/vsockdev.go と同じ)
+      ;; vsock (same as go-linux's internal/kernel/vsockdev.go)
       (def "wasm_driver_vsock_init" (cid maxp) (vsock-guest-ready *vsock* (u32 cid) (u32 maxp)) 0)
       (def "wasm_driver_vsock_send" (hdr data len) (vsock-dev-send hdr data len))
       (def "wasm_driver_vsock_rx_len" () (vsock-dev-rx-len))
       (def "wasm_driver_vsock_recv" (buf max) (vsock-dev-recv buf max))
-      ;; スナップショットから戻るときに残す接続は無い
+      ;; No connections to keep when resuming from a snapshot
       (def "wasm_driver_vsock_keep" (a b) (declare (ignore a b)) 0))
     h))
 
@@ -786,12 +789,12 @@
                       (error "kernel called ~a~a of a device the host does not provide" name args)))))
         (incf i)))))
 
-;;; ---- 全体 ----
+;;; ---- Top level ----
 
-(defvar *m-path* nil "*m* を読んだ wasm のパス")
+(defvar *m-path* nil "Path of the wasm that *m* was read from")
 
 (defun load-module (wasm-path)
-  "wasm を読み、全関数に遅延ロードのスタブを置く。コア (save-lisp-and-die) に入れられるのはここまで。"
+  "Read the wasm and install lazy-loading stubs for all functions: the part of instantiation that can be saved in a core (save-lisp-and-die)."
   (setf *m* (read-module wasm-path)
         *names* (function-names *m*)
         *m-path* wasm-path)
@@ -799,7 +802,7 @@
   (install-stubs))
 
 (defun preload (cache-dir)
-  "キャッシュにある fasl をすべて読み込む (コアを作るときに使う)。読み込んだ数を返す。"
+  "Load every fasl in the cache (used when building a core). Returns the number loaded."
   (setf *cache* cache-dir)
   (let ((n 0))
     (loop for f across (module-funcs *m*)
@@ -808,19 +811,20 @@
             do (ensure-compiled i) (incf n))
     n))
 
-;;; ---- 既定の置き場所 ----
+;;; ---- Default locations ----
 
 (defparameter *translator-version* "1"
-  "翻訳器の出力が変わったら上げる。既定のキャッシュの置き場所に入るので、古いキャッシュを使わずに済む。")
+  "Bump when the translator's output changes. It is part of the default cache location, so stale caches are not used.")
 
 (defun default-wasm ()
-  "カーネル (unkernel の wasm)。環境変数 UNKERNEL_WASM で指す。"
+  "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable."
   (or (sb-ext:posix-getenv "UNKERNEL_WASM")
       (error "cl-linux: set UNKERNEL_WASM to the kernel's wasm file (unkernel-up.wasm)")))
 
 (defun default-cache (&optional (wasm (default-wasm)))
-  "翻訳してコンパイルした関数の置き場所。環境変数 CL_LINUX_CACHE、なければ利用者のキャッシュの下に、
-   カーネルの MD5 と翻訳器の版ごとに分けて置く (別のカーネルや古い翻訳器の関数を使わないように)。"
+  "Where translated and compiled functions are stored: the CL_LINUX_CACHE environment variable, or else under the
+   user's cache directory, separated by kernel MD5 and translator version (so functions from another kernel or an
+   old translator are never used)."
   (let ((env (sb-ext:posix-getenv "CL_LINUX_CACHE")))
     (if (and env (plusp (length env)))
         (if (char= (char env (1- (length env))) #\/) env (concatenate 'string env "/"))
@@ -829,9 +833,9 @@
                               (format nil "~(~{~2,'0x~}~)-v~a/"
                                       (coerce (sb-md5:md5sum-file wasm) 'list) *translator-version*))))))
 
-;;; カーネルのタスクは深く再帰する (翻訳した関数は wasm のスタックを Lisp のスタックで持つ)。
-;;; SBCL は新しいスレッドのスタックの大きさを実行時の変数 thread_control_stack_size (32 ビット) で決める
-;;; (--control-stack-size で与えるもの)。コマンド行で与えなくても済むよう、タスクのスレッドを作る前に広げる。
+;;; Kernel tasks recurse deeply (translated functions keep the wasm stack on the Lisp stack).
+;;; SBCL sizes a new thread's stack from the runtime variable thread_control_stack_size (32 bits), which is what
+;;; --control-stack-size sets. Enlarge it before creating task threads so it need not be given on the command line.
 (defconstant +task-stack-bytes+ (* 256 1024 1024))
 (defun ensure-task-stack-size ()
   (let ((v (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32))))
@@ -839,10 +843,11 @@
       (setf (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32)) +task-stack-bytes+))))
 
 (defun instantiate (wasm-path cache-dir)
-  ;; コアに読み込み済みのモジュールがあれば、それを使う (関数もロード済み)
+  ;; If the core already has the module loaded, use it (its functions are loaded too)
   (unless (and *m* (equal *m-path* wasm-path))
     (load-module wasm-path))
-  ;; 前のマシンのスレッドが終わるのを待ってから、状態を作り直す (同じプロセスで何度でも起動できるように)
+  ;; Wait for the previous machine's threads to finish, then rebuild the state (so one process can boot any
+  ;; number of times)
   (when *result*
     (loop repeat 1000 until (zerop *busy-workers*) do (sleep 0.01))
     (unless (zerop *busy-workers*) (error "~d kernel tasks of the previous machine are still running" *busy-workers*)))
@@ -869,31 +874,31 @@
     cmdline))
 
 (defun initial-memory-bytes ()
-  "モジュールの初めのメモリの大きさ (カーネルのイメージが入る最小)。"
+  "The module's initial memory size (the minimum that holds the kernel image)."
   (let ((l (or (first (module-memories *m*))
                (let ((i (find :memory (module-imports *m*) :key #'import-kind))) (and i (import-desc i))))))
     (* 65536 (limits-min l))))
 
 (defun start-machine ()
-  "_start をカーネルの最初のタスクとして動かし始め、すぐ戻る。終わりは *done* / *result* で分かる。"
+  "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*."
   (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned"))))
 
 (defun stop-machine ()
-  "カーネルを止める。vsock の接続は閉じられ、待っているホスト側のスレッドは :closed で戻る。"
+  "Stop the kernel. vsock connections are closed, and waiting host-side threads return :closed."
   (finish-kernel (list :stopped)))
 
 (defun boot (&key (timeout nil))
-  "_start をカーネルの最初のタスクとして動かし、終わるまで待つ。"
+  "Run _start as the kernel's first task and wait until it finishes."
   (let ((first (make-task :id 0)))
     (spawn-task first (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned")))
     (if timeout
         (sb-thread:wait-on-semaphore *done* :timeout timeout)
         (sb-thread:wait-on-semaphore *done*))
     *result*))
-;;; ---- 観測 ----
+;;; ---- Observation ----
 
 (defun frame-names (thread n)
-  "thread を割り込みで止めて、上から n 個のフレーム名を返す。"
+  "Interrupt thread and return the names of its top n frames."
   (let ((out nil) (done (sb-thread:make-semaphore)))
     (handler-case
         (sb-thread:interrupt-thread

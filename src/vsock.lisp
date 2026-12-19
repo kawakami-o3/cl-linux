@@ -1,10 +1,11 @@
-;;;; vsock のホスト側: ホストとゲストの間の AF_VSOCK (stream だけ)。go-linux の internal/vsock と同じ取り決め。
-;;;; カーネルのことは知らない: ゲストのパケットを vsock-handle-packet で受け取り、ゲストへのパケットは
-;;;; 作るときに渡された関数 (deliver) に渡す。ホストの CID は 2、ゲストの CID はカーネルが知らせる。
+;;;; Host side of vsock: AF_VSOCK between host and guest (stream only). Same protocol as go-linux's
+;;;; internal/vsock. It knows nothing about the kernel: guest packets come in through vsock-handle-packet, and
+;;;; packets for the guest are passed to the function (deliver) given at creation. The host CID is 2; the
+;;;; guest CID is reported by the kernel.
 ;;;;
-;;;; パケット: 44 バイトのヘッダ (struct virtio_vsock_hdr、リトルエンディアン) と本体。
-;;;; 失敗は vsock-error (kind が :refused :reset :closed :peer-closed-receive :port-in-use :deadline)。
-;;;; 読み出しは相手が送り終えたら 0 を返す (Go の io.EOF)。
+;;;; Packet: a 44-byte header (struct virtio_vsock_hdr, little-endian) and a payload.
+;;;; Errors are vsock-error (kind is :refused :reset :closed :peer-closed-receive :port-in-use :deadline).
+;;;; A read returns 0 once the peer has finished sending (Go's io.EOF).
 (in-package :cl-linux)
 
 (defconstant +vsock-host-cid+ 2)
@@ -19,12 +20,12 @@
 (defconstant +vs-credit-request+ 7)
 (defconstant +vs-shutdown-receive+ 1)
 (defconstant +vs-shutdown-send+ 2)
-(defconstant +vs-receive-window+ (* 256 1024) "ホストが接続ごとにためる量: ゲストに与えるクレジット")
-(defconstant +vs-default-max-payload+ 4096 "カーネルが最大のパケットを知らせるまでの本体の上限")
+(defconstant +vs-receive-window+ (* 256 1024) "Per-connection host buffer: the credit given to the guest")
+(defconstant +vs-default-max-payload+ 4096 "Payload limit until the kernel reports its maximum packet size")
 (defconstant +vs-max-payload-limit+ (* 64 1024))
-(defconstant +vs-first-host-port+ 49152 "Dial に使うホスト側のポートの始まり")
-(defparameter *vs-close-timeout* 8 "Close のあと、ゲストのリセットを待つ秒数 (Linux の VSOCK_CLOSE_TIMEOUT)")
-(defparameter *vs-credit-retry* 0.5 "クレジットの無い書き手がゲストに聞き直す間隔 (秒)")
+(defconstant +vs-first-host-port+ 49152 "First host-side port used for Dial")
+(defparameter *vs-close-timeout* 8 "Seconds to wait for the guest's reset after Close (Linux VSOCK_CLOSE_TIMEOUT)")
+(defparameter *vs-credit-retry* 0.5 "Interval (seconds) at which a writer without credit asks the guest again")
 
 (define-condition vsock-error (error)
   ((kind :initarg :kind :reader vsock-error-kind))
@@ -34,16 +35,17 @@
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 
-;;; ---- ホスト側の短い仕事を動かすスレッドの溜め ----
-;;; スレッドを作るのは高い (制御スタック 256MB で 1 本 3〜4ms)。vsock・セッションは接続ごとに受信や
-;;; Close の待ちを別のスレッドで動かすので、終わったスレッドを溜めて使い回す (Go の goroutine に当たる)。
+;;; ---- Thread pool for short host-side jobs ----
+;;; Creating a thread is expensive (3-4ms each with a 256MB control stack). vsock and sessions run receiving
+;;; and waiting for Close on separate threads per connection, so finished threads are pooled and reused
+;;; (the equivalent of Go's goroutines).
 
 (defstruct (future (:constructor make-future ()))
   (sem (sb-thread:make-semaphore)) (values nil) (error nil))
 
-(defvar *pool-idle* nil "仕事を待っているスレッドごとの (セマフォ . 仕事の箱)")
+(defvar *pool-idle* nil "(semaphore . job slot) for each thread waiting for a job")
 (defvar *pool-lock* (sb-thread:make-mutex :name "host pool"))
-(defvar *pool-threads* 0 "溜めのために作ったスレッドの数")
+(defvar *pool-threads* 0 "Number of threads created for the pool")
 
 (defun pool-worker (cell)
   (loop
@@ -54,7 +56,8 @@
     (sb-thread:wait-on-semaphore (car cell))))
 
 (defun spawn (fn)
-  "fn を溜めのスレッドで動かし、future を返す。join で値 (fn の失敗はそこで投げ直す) を待てる。"
+  "Run fn on a pool thread and return a future. join waits for its values (an error from fn is
+   re-signaled there)."
   (let* ((f (make-future))
          (job (lambda ()
                 (handler-case (setf (future-values f) (multiple-value-list (funcall fn)))
@@ -69,14 +72,14 @@
     f))
 
 (defun join (f &key timeout)
-  "future の値を待つ。timeout 秒で終わらなければ (values nil :timeout)。"
+  "Wait for the future's values. If it does not finish within timeout seconds, return (values nil :timeout)."
   (unless (sb-thread:wait-on-semaphore (future-sem f) :timeout timeout)
     (return-from join (values nil :timeout)))
   (when (future-error f) (error (future-error f)))
   (values-list (future-values f)))
 (defun u32 (x) (ldb (byte 32 0) x))
 
-;;; ---- ヘッダ ----
+;;; ---- Header ----
 
 (defstruct (vhdr (:conc-name vh-))
   (src-cid 0) (dst-cid 0) (src-port 0) (dst-port 0) (len 0) (type 0) (op 0) (flags 0) (buf-alloc 0) (fwd-cnt 0))
@@ -90,7 +93,7 @@
              :buf-alloc (le-ref p 36 4) :fwd-cnt (le-ref p 40 4)))
 
 (defun encode-vpacket (h payload &optional (start 0) (end (length payload)))
-  "ヘッダ h と payload の start..end を1つのパケットにする (本体はここで1回だけ写す)。"
+  "Build one packet from header h and start..end of payload (the payload is copied only once, here)."
   (let* ((n (if payload (- end start) 0))
          (p (make-array (+ +vsock-header-size+ n) :element-type '(unsigned-byte 8) :initial-element 0)))
     (le-set p 0 8 (vh-src-cid h)) (le-set p 8 8 (vh-dst-cid h))
@@ -100,7 +103,7 @@
     (when payload (replace p payload :start1 +vsock-header-size+ :start2 start :end2 end))
     p))
 
-;;; ---- ホスト ----
+;;; ---- Host ----
 
 (defstruct (vsock-host (:constructor %make-vsock-host))
   deliver
@@ -109,17 +112,19 @@
   (guest-cid 0)
   (ready nil)
   (max-payload +vs-default-max-payload+)
-  (conns (make-hash-table :test 'equal)) ; (ホストのポート . ゲストのポート) → 接続
+  (conns (make-hash-table :test 'equal)) ; (host port . guest port) -> connection
   (listeners (make-hash-table))
   (next-port +vs-first-host-port+)
   (closed nil))
 
 (defun make-vsock-host (deliver)
-  "ゲストへのパケットを deliver に渡すホストを作る。deliver は待たず、ホストを呼び返さないこと。"
+  "Create a host that passes packets for the guest to deliver. deliver must not block or call back
+   into the host."
   (%make-vsock-host :deliver deliver))
 
 (defun vsock-guest-ready (h guest-cid max-packet)
-  "カーネルのドライバが起動時に知らせたこと: ゲストの CID と、受け取れる最大のパケット (ヘッダ込み)。"
+  "What the kernel driver reports at startup: the guest CID and the largest packet it can receive
+   (header included)."
   (sb-thread:with-mutex ((vsock-host-lock h))
     (setf (vsock-host-guest-cid h) guest-cid)
     (let ((payload (- max-packet +vsock-header-size+)))
@@ -133,17 +138,18 @@
   (lock (sb-thread:make-mutex :name "vsock conn"))
   (q (sb-thread:make-waitqueue))
   (connected nil)
-  (err nil) ; 接続が終わった理由 (キーワード)。生きている間は nil
-  ;; 受け取り: ゲストが送って、まだ読まれていないもの。かたまりの列 (古い順) と、先頭のかたまりの読んだ位置、
-  ;; 合計のバイト数 (かたまりをつなぎ直すと、たまった量に比例する写しがパケットごとに起きる)
+  (err nil) ; why the connection ended (a keyword); nil while alive
+  ;; receive: what the guest sent that has not been read yet. A list of chunks (oldest first), the read
+  ;; position in the first chunk, and the total byte count (concatenating the chunks would cost a copy
+  ;; proportional to the buffered amount on every packet)
   (rx nil) (rx-tail nil) (rx-head 0) (rx-size 0)
   (fwd-cnt 0) (fwd-cnt-sent 0) (peer-send-done nil)
-  ;; 送り: ゲストのクレジット
+  ;; send: the guest's credit
   (tx-cnt 0) (peer-buf-alloc 0) (peer-fwd-cnt 0) (peer-recv-done nil) (send-done nil) (closed nil)
   (read-deadline nil) (write-deadline nil))
 
 (defun vsock-host-close (h)
-  "すべての接続をリセットし、新しい接続を断る。"
+  "Reset all connections and refuse new ones."
   (let (conns)
     (sb-thread:with-mutex ((vsock-host-lock h))
       (loop for c being the hash-values of (vsock-host-conns h) do (push c conns))
@@ -157,8 +163,8 @@
 (defun now-seconds () (/ (get-internal-real-time) (float internal-time-units-per-second 1d0)))
 
 (defun timed-wait (q lock until)
-  "lock を持って q で待つ。until (now-seconds の時刻) があればそこまで。戻るときは必ず lock を持っている
-   (SBCL の condition-wait は時間切れのとき lock を持たずに nil を返すので、取り直す)。"
+  "Wait on q holding lock, until until (a now-seconds time) if given. Always returns holding lock
+   (SBCL's condition-wait returns nil without the lock on timeout, so it is re-acquired)."
   (if until
       (let ((left (- until (now-seconds))))
         (when (plusp left)
@@ -167,11 +173,12 @@
       (sb-thread:condition-wait q lock)))
 
 (defun vc-wait (c &optional until)
-  "c の条件変数で待つ (c のロックを持って呼ぶ)。"
+  "Wait on c's condition variable (call with c's lock held)."
   (timed-wait (vc-q c) (vc-lock c) until))
 
 (defun vsock-dial (h guest-port &key timeout)
-  "ゲストが待ち受けるポートにつなぐ。ドライバが上がるのとゲストの応答を待つ。timeout 秒で :deadline。"
+  "Connect to a port the guest listens on. Waits for the driver to come up and for the guest to respond.
+   :deadline after timeout seconds."
   (let ((until (and timeout (+ (now-seconds) timeout))) c)
     (sb-thread:with-mutex ((vsock-host-lock h))
       (loop until (or (vsock-host-ready h) (vsock-host-closed h))
@@ -201,7 +208,8 @@
     c))
 
 (defun vsock-listen (h port accept)
-  "ゲストからホストの port への接続を受ける: 接続ごとに別のスレッドで accept を呼ぶ。止める関数を返す。"
+  "Accept connections from the guest to host port port: accept is called on a separate thread per
+   connection. Returns a function that stops listening."
   (sb-thread:with-mutex ((vsock-host-lock h))
     (when (vsock-host-closed h) (vsock-fail-with :closed))
     (when (gethash port (vsock-host-listeners h)) (vsock-fail-with :port-in-use))
@@ -214,7 +222,7 @@
       (remhash (vc-key c) (vsock-host-conns h)))))
 
 (defun vsock-handle-packet (h pkt)
-  "ゲストが送った1パケットを受け取る。待たない。pkt は持ち続けない。"
+  "Receive one packet sent by the guest. Does not block. Does not keep pkt."
   (when (< (length pkt) +vsock-header-size+) (return-from vsock-handle-packet))
   (let ((hdr (decode-vhdr pkt)))
     (when (> (vh-len hdr) (- (length pkt) +vsock-header-size+)) (return-from vsock-handle-packet))
@@ -226,7 +234,7 @@
               guest-cid (vsock-host-guest-cid h))
         (let ((listener (gethash (vh-dst-port hdr) (vsock-host-listeners h))))
           (when (and (null c) listener (= (vh-type hdr) +vs-stream+) (= (vh-op hdr) +vs-request+))
-            ;; ゲストがホストの待ち受けるポートにつなぐ
+            ;; the guest connects to a port the host listens on
             (setf accept listener
                   c (make-vsock-conn :host h :key key :guest-cid (vh-src-cid hdr)
                                      :max-payload (vsock-host-max-payload h) :connected t
@@ -236,7 +244,7 @@
              (sb-thread:with-mutex ((vc-lock c)) (vc-send c +vs-response+ 0 nil))
              (spawn (lambda () (funcall accept c))))
             ((or (null c) (/= (vh-type hdr) +vs-stream+))
-             ;; その接続はここに無い: リセットで知らせる (リセットには返さない)
+             ;; no such connection here: report it with a reset (do not answer a reset)
              (unless (= (vh-op hdr) +vs-reset+)
                (funcall (vsock-host-deliver h)
                         (encode-vpacket (make-vhdr :src-cid +vsock-host-cid+ :dst-cid guest-cid
@@ -245,10 +253,10 @@
                                         nil))))
             ((vc-handle c hdr payload) (vsock-forget h c))))))
 
-;;; ---- 接続 ----
+;;; ---- Connection ----
 
 (defun vc-send (c op flags payload &optional (start 0) (end (and payload (length payload))))
-  "接続の1パケットをゲストへ (c のロックを持って呼ぶ)。"
+  "Send one packet of the connection to the guest (call with c's lock held)."
   (setf (vc-fwd-cnt-sent c) (vc-fwd-cnt c))
   (funcall (vsock-host-deliver (vc-host c))
            (encode-vpacket (make-vhdr :src-cid +vsock-host-cid+ :dst-cid (vc-guest-cid c)
@@ -258,13 +266,13 @@
                            payload start end)))
 
 (defun vc-fail (c err)
-  "接続を err で終え、待っているものを起こす (c のロックを持って呼ぶ)。最初の理由を残す。"
+  "End the connection with err and wake up waiters (call with c's lock held). The first reason is kept."
   (unless (vc-err c) (setf (vc-err c) err))
   (setf (vc-connected c) t)
   (sb-thread:condition-broadcast (vc-q c)))
 
 (defun vc-handle (c hdr payload)
-  "接続の1パケットを受け取る。接続が終わって忘れてよいなら真。"
+  "Receive one packet for the connection. True if the connection has ended and can be forgotten."
   (sb-thread:with-mutex ((vc-lock c))
     (setf (vc-peer-buf-alloc c) (vh-buf-alloc hdr)
           (vc-peer-fwd-cnt c) (vh-fwd-cnt hdr))
@@ -274,7 +282,7 @@
              (vc-fail c (if (vc-connected c) :reset :refused))
              (return-from vc-handle t))
             ((= op +vs-rw+)
-             ;; ゲストは与えたクレジットを守る。窓を超えるデータは誤りで、接続を終える
+             ;; the guest respects the credit given; data beyond the window is an error and ends the connection
              (when (> (+ (vc-rx-size c) (length payload)) +vs-receive-window+)
                (vc-send c +vs-reset+ 0 nil)
                (vc-fail c :reset)
@@ -288,7 +296,7 @@
              (when (logtest (vh-flags hdr) +vs-shutdown-send+) (setf (vc-peer-send-done c) t))
              (when (logtest (vh-flags hdr) +vs-shutdown-receive+) (setf (vc-peer-recv-done c) t))
              (when (and (vc-peer-send-done c) (vc-peer-recv-done c))
-               ;; ゲストがソケットを閉じた: リセットで閉じるのを終える。送られたものはここで読める
+               ;; the guest closed the socket: finish closing with a reset. What was sent can be read here
                (vc-send c +vs-reset+ 0 nil)
                (vc-fail c :eof)
                (return-from vc-handle t)))
@@ -297,7 +305,8 @@
     nil))
 
 (defun vsock-read (c buf &key (start 0) (end (length buf)))
-  "ゲストが送ったものを buf に読む。読んだバイト数を返す。相手が送り終え、すべて読んだら 0。"
+  "Read what the guest sent into buf. Returns the number of bytes read; 0 once the peer has finished
+   sending and everything has been read."
   (when (= start end) (return-from vsock-read 0))
   (sb-thread:with-mutex ((vc-lock c))
     (loop while (zerop (vc-rx-size c))
@@ -308,7 +317,7 @@
                    ((and (vc-read-deadline c) (<= (vc-read-deadline c) (now-seconds))) (vsock-fail-with :deadline)))
              (vc-wait c (vc-read-deadline c)))
     (let ((n 0))
-      ;; かたまりの列から、buf がいっぱいになるか列が空になるまで写す
+      ;; copy from the chunk list until buf is full or the list is empty
       (loop while (and (vc-rx c) (< (+ start n) end))
             do (let* ((chunk (car (vc-rx c))) (head (vc-rx-head c))
                       (k (min (- end start n) (- (length chunk) head))))
@@ -319,7 +328,8 @@
                      (setf (vc-rx-head c) (+ head k)))))
       (decf (vc-rx-size c) n)
       (setf (vc-fwd-cnt c) (u32 (+ (vc-fwd-cnt c) n)))
-      ;; 前に知らせてから窓の 1/4 を読んだら、空きをゲストに知らせる (流れ続けても知らせは少なく)
+      ;; after reading 1/4 of the window since the last report, report the free space to the guest
+      ;; (few reports even under steady flow)
       (when (and (null (vc-err c)) (>= (u32 (- (vc-fwd-cnt c) (vc-fwd-cnt-sent c))) (floor +vs-receive-window+ 4)))
         (vc-send c +vs-credit-update+ 0 nil))
       n)))
@@ -327,7 +337,7 @@
 (defun s32 (x) (if (>= x (expt 2 31)) (- x (expt 2 32)) x))
 
 (defun vsock-write (c data &key (start 0) (end (length data)))
-  "data をゲストへ送る。ゲストのクレジットを必要なだけ待つ。"
+  "Send data to the guest, waiting for the guest's credit as long as needed."
   (sb-thread:with-mutex ((vc-lock c))
     (loop while (< start end)
           do (cond ((or (vc-closed c) (vc-send-done c)) (vsock-fail-with :closed))
@@ -337,7 +347,7 @@
                    ((and (vc-write-deadline c) (<= (vc-write-deadline c) (now-seconds))) (vsock-fail-with :deadline)))
              (let ((credit (u32 (- (vc-peer-buf-alloc c) (u32 (- (vc-tx-cnt c) (vc-peer-fwd-cnt c)))))))
                (if (<= (s32 credit) 0)
-                   ;; クレジットが無い: ゲストの数を聞き、パケットが来るか、聞き直す時刻まで待つ
+                   ;; no credit: ask the guest for its counts; wait for a packet or until it is time to ask again
                    (progn (vc-send c +vs-credit-request+ 0 nil)
                           (vc-wait c (let ((retry (+ (now-seconds) *vs-credit-retry*)))
                                        (if (vc-write-deadline c) (min retry (vc-write-deadline c)) retry))))
@@ -348,7 +358,7 @@
     t))
 
 (defun vsock-close-write (c)
-  "ホストがもう送らないことをゲストに知らせる (ゲストの読み手はファイルの終わりを見る)。読むのは続けられる。"
+  "Tell the guest the host will send no more (the guest's reader sees end of file). Reading can continue."
   (sb-thread:with-mutex ((vc-lock c))
     (when (or (vc-closed c) (vc-send-done c)) (vsock-fail-with :closed))
     (setf (vc-send-done c) t)
@@ -357,7 +367,8 @@
     t))
 
 (defun vsock-close (c)
-  "両方向を閉じる。ゲストは両方の shutdown にリセットで答える。*vs-close-timeout* 秒で答えなければホストがリセット。"
+  "Close both directions. The guest answers a two-way shutdown with a reset; if it does not answer
+   within *vs-close-timeout* seconds, the host resets."
   (let (alive)
     (sb-thread:with-mutex ((vc-lock c))
       (when (vc-closed c) (vsock-fail-with :closed))
@@ -379,7 +390,7 @@
     t))
 
 (defun vsock-reset (c)
-  "ゲストの同意なしに、すぐ接続を終える。"
+  "End the connection immediately, without the guest's agreement."
   (sb-thread:with-mutex ((vc-lock c))
     (unless (vc-err c)
       (vc-send c +vs-reset+ 0 nil)
@@ -388,7 +399,7 @@
   (vsock-forget (vc-host c) c))
 
 (defun vsock-set-deadline (c &key (read nil read-p) (write nil write-p))
-  "読み書きの待ちをあきらめる時刻 (now-seconds の値、nil は無期限) を決める。"
+  "Set the times (now-seconds values; nil means no limit) at which waiting to read/write gives up."
   (sb-thread:with-mutex ((vc-lock c))
     (when read-p (setf (vc-read-deadline c) read))
     (when write-p (setf (vc-write-deadline c) write))

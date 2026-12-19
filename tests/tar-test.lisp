@@ -1,4 +1,4 @@
-;;;; tar.lisp のテスト。Go の archive/tar と互いに読み書きする (tools/tarx)。go が要る。
+;;;; Tests for tar.lisp. Reads and writes interchangeably with Go's archive/tar (tools/tarx). Requires go.
 ;;;;   sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp
 (in-package :cl-linux)
 
@@ -37,7 +37,7 @@
   (with-open-file (out path :element-type '(unsigned-byte 8) :direction :output :if-exists :supersede)
     (write-sequence b out)))
 
-;;; Go が書いたものを読む
+;;; Read what Go wrote
 (let* ((go-tar (format nil "~ago.tar" *dir*)))
   (go-tarx "gen" go-tar)
   (let ((want (lines (go-tarx "list" go-tar)))
@@ -46,14 +46,14 @@
            (equal got want))
     (unless (equal got want)
       (loop for g in got for w in want unless (equal g w) do (format t "  got  ~a~%  want ~a~%" g w)))
-    ;; 自分が書いたものを Go が読む
+    ;; Go reads what we wrote
     (let ((entries (tar-read (read-file-octets go-tar)))
           (cl-tar (format nil "~acl.tar" *dir*)))
       (write-file-octets cl-tar (tar-write entries))
       (check "Go reads what we wrote" (equal (lines (go-tarx "list" cl-tar)) want))
       (check "round trip" (equal (mapcar #'entry-line (tar-read (read-file-octets cl-tar))) want)))))
 
-;;; 長さ・名前の境目
+;;; Boundaries of lengths and names
 (let* ((names (list (make-string 100 :initial-element #\a)
                     (concatenate 'string (make-string 155 :initial-element #\p) "/" (make-string 100 :initial-element #\n))
                     (concatenate 'string (make-string 156 :initial-element #\p) "/n")

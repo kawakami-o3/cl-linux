@@ -3,9 +3,9 @@
 #|
 exec ros -Q -- $0 "$@"
 |#
-;;;; cl-linux: マシンを起動してプログラムを1つ動かし、その出力と終了コードを返す。
+;;;; cl-linux: start a machine, run one program, and return its output and exit code.
 ;;;;   cl-linux [--image PATH] [--memory MIB] [--user USER] [--timeout SECONDS] [--] PROGRAM [ARG...]
-;;;; カーネルは環境変数 UNKERNEL_WASM で指す。
+;;;; The kernel is given by the environment variable UNKERNEL_WASM.
 (progn
   (ros:ensure-asdf)
   #+quicklisp (ql:quickload '(:cl-linux) :silent t)

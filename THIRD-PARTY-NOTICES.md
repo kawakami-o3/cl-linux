@@ -1,7 +1,7 @@
-# 第三者のソフトウェア
+# Third-party notices
 
-cl-linux のホスト (カーネルの import、vsock、セッション、公開 API) は、go-linux の設計と取り決めに沿って
-書き直したもの。go-linux のライセンスを以下に示す。
+cl-linux's host (the kernel's imports, vsock, sessions and the public API) is a rewrite that follows go-linux's design
+and protocols. go-linux's license follows.
 
 ## go-linux (https://github.com/goccy/go-linux)
 
@@ -29,10 +29,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## 同梱しないもの
+## Not included
 
-- **カーネル** (unkernel の `unkernel-up.wasm`、GPL-2.0-or-later): このリポジトリには入っていない。利用者が用意し、
-  実行時に Common Lisp へ翻訳する。翻訳したもの (キャッシュの `.lisp` と `.fasl`) とそれを読み込んだコアは
-  カーネルから作られたものなので、配るなら GPL-2.0-or-later の条件に従う。
-- **go-linux のゲスト側のプログラム** (`internal/hostprog/guest.linux-arm64`、MIT): `CopyTo` / `CopyFrom` がゲストに
-  入れて使う。このリポジトリには入っていない (環境変数 `GO_LINUX_GUEST_END` でパスを渡す)。
+- **The kernel** (unkernel's `unkernel-up.wasm`, GPL-2.0-or-later) is not in this repository. Users provide it, and it
+  is translated to Common Lisp at run time. What is translated (the cache's `.lisp` and `.fasl` files) and a core with
+  it loaded are made from the kernel, so distributing them is subject to GPL-2.0-or-later.
+- **go-linux's guest program** (`internal/hostprog/guest.linux-arm64`, MIT), which `CopyTo` / `CopyFrom` put in the guest,
+  is not in this repository (its path is given in the environment variable `GO_LINUX_GUEST_END`).
