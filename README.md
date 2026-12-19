@@ -84,6 +84,9 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # needs go
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
+# The public API (machines, Cmd, Exec, copying, terminals); copying needs GO_LINUX_GUEST_END.
+# LINUX_TEST=exec,copy picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 
 A core with the cached functions loaded boots faster:

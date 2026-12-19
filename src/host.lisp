@@ -190,8 +190,8 @@
 (defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; Created in the task switching section
 
 (defun finish-kernel (result)
-  (unless *result*
-    (setf *result* result)
+  ;; The first end wins: a panic on a kernel thread can race machine-close's stop on the user's thread
+  (when (null (sb-ext:compare-and-swap (symbol-value '*result*) nil result))
     ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
     (when *vsock* (vsock-host-close *vsock*))
     (dolist (f *stop-hooks*) (funcall f))
@@ -480,6 +480,17 @@
       (error () nil))))
 
 (defvar *busy-workers* 0 "Number of threads running a task (after a stop, wait for 0 before the next boot)")
+(defvar *workers-idle* (sb-thread:make-waitqueue :name "workers idle") "Signaled when *busy-workers* reaches 0")
+
+(defun wait-workers-idle (&optional (timeout 10))
+  "Wait until no thread runs a kernel task (the previous machine's tasks have unwound). True if so, nil after
+   timeout seconds."
+  (let ((until (+ (now-seconds) timeout)))
+    (sb-thread:with-mutex (*idle-lock*)
+      (loop until (zerop *busy-workers*)
+            do (when (>= (now-seconds) until) (return-from wait-workers-idle nil))
+               (timed-wait *workers-idle* *idle-lock* until))
+      t)))
 
 (defun worker-loop (w)
   ;; When a task ends (even when the kernel stops and it is unwound), the thread returns to the idle queue and is
@@ -488,7 +499,9 @@
     (destructuring-bind (task . fn) (worker-job w)
       (setf (worker-job w) nil)
       (unwind-protect (run-task task fn)
-        (sb-thread:with-mutex (*idle-lock*) (decf *busy-workers*))))
+        (sb-thread:with-mutex (*idle-lock*)
+          (when (zerop (decf *busy-workers*))
+            (sb-thread:condition-broadcast *workers-idle*)))))
     (sb-thread:with-mutex (*idle-lock*) (push w *idle*))
     (sb-thread:wait-on-semaphore (worker-sem w))))
 
@@ -821,6 +834,18 @@
   (or (sb-ext:posix-getenv "UNKERNEL_WASM")
       (error "cl-linux: set UNKERNEL_WASM to the kernel's wasm file (unkernel-up.wasm)")))
 
+(defvar *kernel-digests* (make-hash-table :test 'equal :synchronized t)
+  "Kernel MD5s by (path size modification-time): hashing the kernel takes about 30ms, and every new-machine
+   asks")
+
+(defun kernel-digest (wasm)
+  "The kernel file's MD5 as hex, remembered while the file's path, size and modification time stay the same."
+  (let* ((st (sb-posix:stat wasm))
+         (key (list (namestring (truename wasm)) (sb-posix:stat-size st) (sb-posix:stat-mtime st))))
+    (or (gethash key *kernel-digests*)
+        (setf (gethash key *kernel-digests*)
+              (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-file wasm) 'list))))))
+
 (defun default-cache (&optional (wasm (default-wasm)))
   "Where translated and compiled functions are stored: the CL_LINUX_CACHE environment variable, or else under the
    user's cache directory, separated by kernel MD5 and translator version (so functions from another kernel or an
@@ -830,12 +855,14 @@
         (if (char= (char env (1- (length env))) #\/) env (concatenate 'string env "/"))
         (namestring
          (uiop:xdg-cache-home "cl-linux" "kernel"
-                              (format nil "~(~{~2,'0x~}~)-v~a/"
-                                      (coerce (sb-md5:md5sum-file wasm) 'list) *translator-version*))))))
+                              (format nil "~a-v~a/" (kernel-digest wasm) *translator-version*))))))
 
 ;;; Kernel tasks recurse deeply (translated functions keep the wasm stack on the Lisp stack).
-;;; SBCL sizes a new thread's stack from the runtime variable thread_control_stack_size (32 bits), which is what
+;;; SBCL sizes a new thread's stack from the runtime variable thread_control_stack_size, which is what
 ;;; --control-stack-size sets. Enlarge it before creating task threads so it need not be given on the command line.
+;;; It is read and written as 32 bits: in SBCL 2.6 on arm64 the 64 bits at its address are 0x10000000200000 by
+;;; default, whose upper half is a neighbouring variable. The setting is process-wide: every thread created
+;;; afterwards (the user's too) reserves this much address space for its stack, which costs memory only as it is used.
 (defconstant +task-stack-bytes+ (* 256 1024 1024))
 (defun ensure-task-stack-size ()
   (let ((v (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32))))
@@ -849,8 +876,8 @@
   ;; Wait for the previous machine's threads to finish, then rebuild the state (so one process can boot any
   ;; number of times)
   (when *result*
-    (loop repeat 1000 until (zerop *busy-workers*) do (sleep 0.01))
-    (unless (zerop *busy-workers*) (error "~d kernel tasks of the previous machine are still running" *busy-workers*)))
+    (unless (wait-workers-idle)
+      (error "~d kernel tasks of the previous machine are still running" *busy-workers*)))
   (setf *result* nil
         *done* (sb-thread:make-semaphore)
         *wake* (sb-thread:make-semaphore)

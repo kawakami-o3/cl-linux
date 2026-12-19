@@ -83,6 +83,9 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # go が要る
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
+# 公開 API (マシン、Cmd、Exec、コピー、端末)。コピーには GO_LINUX_GUEST_END が要る。
+# LINUX_TEST=exec,copy でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 
 キャッシュの関数を読み込んだコアを作ると、起動が速くなる:
