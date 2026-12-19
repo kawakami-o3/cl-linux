@@ -1,0 +1,640 @@
+;;;; 公開 API: マシン、Cmd、Exec、ファイルの出し入れ。go-linux の linux.go、cmd.go、signal.go、copy.go と
+;;;; program.go の一部と同じふるまい。
+;;;;
+;;;; Go の context は各呼び出しの :timeout (秒、nil は無期限) にした。内部では絶対時刻の期限 (now-seconds) で持つ。
+;;;; ゲストの状態は大域変数なので、同時に動くマシンは1台 (止まったマシンは自分の終わり方を写して持つ)。
+(in-package :cl-linux)
+
+;;; ---- 失敗 ----
+;;; go-linux の errors.Is / As の代わりに、原因 (cause) をたどる error-is を使う。
+
+(define-condition linux-error (error)
+  ((message :initarg :message :initform nil :reader linux-error-message)
+   (cause :initarg :cause :initform nil :reader linux-error-cause))
+  (:report (lambda (c s)
+             (format s "~a" (or (linux-error-message c) "linux error"))
+             (when (and (linux-error-cause c) (not (linux-error-message c)))
+               (format s ": ~a" (linux-error-cause c))))))
+
+(defun lerror (fmt &rest args) (error 'linux-error :message (apply #'format nil fmt args)))
+
+(define-condition machine-stopped (linux-error) ())
+(define-condition deadline-exceeded (linux-error) () (:default-initargs :message "context deadline exceeded"))
+
+(define-condition exit-error (linux-error)
+  ((code :initarg :code :initform -1 :reader exit-error-code)
+   (signal :initarg :signal :initform 0 :reader exit-error-signal)
+   (stderr :initarg :stderr :initform nil :accessor exit-error-stderr))
+  (:report (lambda (c s)
+             (if (plusp (exit-error-signal c))
+                 (format s "signal: ~a" (signal-string (exit-error-signal c)))
+                 (format s "exit status ~d" (exit-error-code c))))))
+
+(defstruct exec-result (stdout "") (stderr "") (exit-code 0) (signal 0))
+
+(define-condition output-limit (linux-error)
+  ((result :initarg :result :reader output-limit-result))
+  (:default-initargs :message "linux: the program's output exceeds Limits.MaxExecOutputBytes"))
+
+;;; Linux のエラー番号 (go-linux の Errno と同じ番号と文)
+(defparameter *errnos*
+  '((:eperm 1 "operation not permitted") (:enoent 2 "no such file or directory") (:esrch 3 "no such process")
+    (:eintr 4 "interrupted system call") (:eio 5 "input/output error") (:e2big 7 "argument list too long")
+    (:ebadf 9 "bad file descriptor") (:echild 10 "no child processes") (:eagain 11 "resource temporarily unavailable")
+    (:enomem 12 "cannot allocate memory") (:eacces 13 "permission denied") (:ebusy 16 "device or resource busy")
+    (:eexist 17 "file exists") (:exdev 18 "invalid cross-device link") (:enotdir 20 "not a directory")
+    (:eisdir 21 "is a directory") (:einval 22 "invalid argument") (:enfile 23 "too many open files in system")
+    (:emfile 24 "too many open files") (:enotty 25 "inappropriate ioctl for device") (:efbig 27 "file too large")
+    (:enospc 28 "no space left on device") (:espipe 29 "illegal seek") (:erofs 30 "read-only file system")
+    (:emlink 31 "too many links") (:epipe 32 "broken pipe") (:enametoolong 36 "file name too long")
+    (:enosys 38 "function not implemented") (:enotempty 39 "directory not empty")
+    (:eloop 40 "too many levels of symbolic links") (:enetunreach 101 "network is unreachable")
+    (:etimedout 110 "connection timed out") (:econnrefused 111 "connection refused") (:ehostunreach 113 "no route to host")))
+
+(defun errno-value (key) (or (second (assoc key *errnos*)) (error "unknown errno ~s" key)))
+
+(define-condition errno (linux-error)
+  ((number :initarg :number :reader errno-number))
+  (:report (lambda (c s)
+             (let ((e (find (errno-number c) *errnos* :key #'second)))
+               (if e (write-string (third e) s) (format s "Linux error ~d" (errno-number c)))))))
+
+(defun make-errno (key-or-number)
+  (make-condition 'errno :number (if (integerp key-or-number) key-or-number (errno-value key-or-number))))
+
+(defun error-is (c target)
+  "c か、その原因のどれかが target か。target は条件そのもの、条件の型、errno のキー (:enoent など)、
+   io/fs の分類 (:not-exist :exist :permission :invalid。go-linux の Errno.Is と同じ)、:stopped、:deadline。"
+  (loop while c
+        do (when (cond ((typep target 'condition) (eq c target))
+                       ((member target '(:not-exist :exist :permission :invalid))
+                        (and (typep c 'errno)
+                             (member (errno-number c)
+                                     (mapcar #'errno-value (ecase target (:not-exist '(:enoent)) (:exist '(:eexist))
+                                                             (:permission '(:eacces :eperm)) (:invalid '(:einval)))))))
+                       ((eq target :stopped) (typep c 'machine-stopped))
+                       ((eq target :deadline) (typep c 'deadline-exceeded))
+                       ((keywordp target) (and (typep c 'errno) (= (errno-number c) (errno-value target))))
+                       (t (typep c target)))
+             (return t))
+           (setf c (and (typep c 'linux-error) (linux-error-cause c)))))
+
+;;; ---- シグナル (Linux の番号。macOS とは違う: SIGUSR1 はここで 10) ----
+
+(defparameter *signal-names*
+  '((1 . "HUP") (2 . "INT") (3 . "QUIT") (4 . "ILL") (5 . "TRAP") (6 . "ABRT") (7 . "BUS") (8 . "FPE")
+    (9 . "KILL") (10 . "USR1") (11 . "SEGV") (12 . "USR2") (13 . "PIPE") (14 . "ALRM") (15 . "TERM")
+    (17 . "CHLD") (18 . "CONT") (19 . "STOP") (20 . "TSTP") (21 . "TTIN") (22 . "TTOU") (23 . "URG")
+    (24 . "XCPU") (25 . "XFSZ") (26 . "VTALRM") (27 . "PROF") (28 . "WINCH") (29 . "IO") (30 . "PWR") (31 . "SYS")))
+(defconstant +sighup+ 1) (defconstant +sigint+ 2) (defconstant +sigkill+ 9) (defconstant +sigterm+ 15)
+
+(defun signal-name (n) (cdr (assoc n *signal-names*)))
+(defun signal-string (n)
+  (let ((name (signal-name n))) (if name (format nil "SIG~a" name) (format nil "signal ~d" n))))
+
+(defun parse-signal (text)
+  "docker と OCI のイメージの書き方: 名前 (SIG はあってもなくても、大文字小文字は問わない) か番号。"
+  (let ((n (handler-case (parse-integer text) (error () nil))))
+    (cond (n (unless (<= 1 n 64) (lerror "linux: ~d is no signal of Linux" n)) n)
+          (t (let* ((up (string-upcase text))
+                    (name (if (and (>= (length up) 3) (string= "SIG" up :end2 3)) (subseq up 3) up)))
+               (or (car (rassoc name *signal-names* :test #'string=))
+                   (lerror "linux: ~s is no signal of Linux" text)))))))
+
+;;; ---- 期限 ----
+
+(defun deadline-from (timeout) (and timeout (+ (now-seconds) timeout)))
+(defun earlier (a b) (cond ((null a) b) ((null b) a) (t (min a b))))
+(defun remaining (deadline) (and deadline (max 0 (- deadline (now-seconds)))))
+(defun past-p (deadline) (and deadline (>= (now-seconds) deadline)))
+
+(defmacro with-deadline-action ((deadline fired) action &body body)
+  "deadline に達したら別のスレッドで action を動かす (body の間だけ)。fired はそのとき真になる場所の名前。"
+  (let ((timer (gensym "TIMER")) (d (gensym "D")))
+    `(let* ((,d ,deadline) (,fired nil)
+            (,timer (when ,d (sb-ext:make-timer (lambda () (setf ,fired t) ,action) :thread t))))
+       (when ,timer (sb-ext:schedule-timer ,timer (remaining ,d)))
+       (unwind-protect (progn ,@body)
+         (when ,timer (sb-ext:unschedule-timer ,timer))))))
+
+;;; ---- バイトのパイプ (Cmd の StdinPipe / StdoutPipe / StderrPipe) ----
+;;; Go の io.Pipe の代わり。書き手は +pipe-capacity+ までためられ、それを超えると読み手を待つ。
+
+(defstruct (bpipe (:constructor make-bpipe ()))
+  (lock (sb-thread:make-mutex :name "bpipe"))
+  (q (sb-thread:make-waitqueue))
+  (chunks nil) (tail nil) (head 0) (size 0)
+  (wclosed nil) (werr nil) (rclosed nil))
+
+(define-condition closed-pipe (linux-error) () (:default-initargs :message "io: read/write on closed pipe"))
+
+(defun bpipe-write (p data &optional (start 0) (end (length data)))
+  "data を書く。読み手が閉じていれば失敗。"
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (loop while (< start end)
+          do (when (or (bpipe-rclosed p) (bpipe-wclosed p)) (error 'closed-pipe))
+             (let ((room (- +pipe-capacity+ (bpipe-size p))))
+               (if (<= room 0)
+                   (sb-thread:condition-wait (bpipe-q p) (bpipe-lock p))
+                   (let* ((n (min room (- end start)))
+                          (cell (list (subseq data start (+ start n)))))
+                     (if (bpipe-tail p) (setf (cdr (bpipe-tail p)) cell) (setf (bpipe-chunks p) cell))
+                     (setf (bpipe-tail p) cell)
+                     (incf (bpipe-size p) n) (incf start n)
+                     (sb-thread:condition-broadcast (bpipe-q p))))))
+    (length data)))
+
+(defun bpipe-read-some (p buf &optional (start 0) (end (length buf)))
+  "来ている分を buf に読む (来るまで待つ)。終わりなら 0。書き手が失敗で閉じたならその条件を投げる。"
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (loop until (or (bpipe-chunks p) (bpipe-wclosed p) (bpipe-rclosed p))
+          do (sb-thread:condition-wait (bpipe-q p) (bpipe-lock p)))
+    (cond ((bpipe-rclosed p) (error 'closed-pipe))
+          ((bpipe-chunks p)
+           (let ((got 0))
+             (loop while (and (bpipe-chunks p) (< (+ start got) end))
+                   do (let* ((c (first (bpipe-chunks p)))
+                             (n (min (- (length c) (bpipe-head p)) (- end start got))))
+                        (replace buf c :start1 (+ start got) :start2 (bpipe-head p) :end2 (+ (bpipe-head p) n))
+                        (incf got n) (incf (bpipe-head p) n)
+                        (when (= (bpipe-head p) (length c))
+                          (pop (bpipe-chunks p)) (setf (bpipe-head p) 0)
+                          (unless (bpipe-chunks p) (setf (bpipe-tail p) nil)))))
+             (decf (bpipe-size p) got)
+             (sb-thread:condition-broadcast (bpipe-q p))
+             got))
+          ((bpipe-werr p) (error (bpipe-werr p)))
+          (t 0))))
+
+(defun bpipe-read-all (p)
+  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (buf (make-array 32768 :element-type '(unsigned-byte 8))))
+    (loop for n = (bpipe-read-some p buf) until (zerop n)
+          do (append-octets out (subseq buf 0 n)))
+    (coerce out 'octets)))
+
+(defun bpipe-close-write (p &optional err)
+  "書き手を閉じる: 読み手はためた分を読んだあと、終わり (err があればその失敗) を受ける。"
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (unless (bpipe-wclosed p) (setf (bpipe-wclosed p) t (bpipe-werr p) err))
+    (sb-thread:condition-broadcast (bpipe-q p))))
+
+(defun bpipe-close-read (p)
+  "読み手を閉じる: 書き手 (待っているものも) は失敗する。"
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (setf (bpipe-rclosed p) t (bpipe-chunks p) nil (bpipe-tail p) nil (bpipe-size p) 0)
+    (sb-thread:condition-broadcast (bpipe-q p))))
+
+;;; ---- 錠つきのバイトの溜め ----
+
+(defstruct (obuf (:constructor make-obuf ()))
+  (lock (sb-thread:make-mutex :name "obuf"))
+  (bytes (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+
+(defun obuf-add (b data start end)
+  (sb-thread:with-mutex ((obuf-lock b)) (append-octets (obuf-bytes b) (subseq data start end))))
+(defun obuf-octets (b) (sb-thread:with-mutex ((obuf-lock b)) (coerce (obuf-bytes b) 'octets)))
+(defun obuf-string (b) (from-utf8 (obuf-octets b)))
+(defun obuf-sink (b) (lambda (data start end) (obuf-add b data start end)))
+
+;;; ---- マシン ----
+
+(defconstant +default-memory-bytes+ (* 256 1024 1024))
+
+(defstruct (image-file (:constructor %make-image-file)) path size)
+
+(defun open-image-file (path)
+  "ディストリビューションのイメージのファイルを開く。無ければ not-exist の errno。"
+  (let ((st (handler-case (sb-posix:stat path)
+              (sb-posix:syscall-error (e)
+                (error 'linux-error :message (format nil "open ~a: ~a" path (make-errno (sb-posix:syscall-errno e)))
+                                    :cause (make-errno (sb-posix:syscall-errno e)))))))
+    (%make-image-file :path (namestring path) :size (sb-posix:stat-size st))))
+
+(defstruct (machine (:constructor %make-machine))
+  env work-dir user exec-timeout max-output
+  (ended nil)            ; 止まったあとの終わり方 (*result* の写し)
+  (closed nil)
+  (guest-lock (sb-thread:make-mutex :name "guest end"))
+  (guest-done nil))
+
+(defvar *current-machine* nil "いま (最後に) 起動したマシン")
+(defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
+
+(defun machine-result (m)
+  "止まっていれば終わり方、動いていれば nil。"
+  (or (machine-ended m)
+      (if (eq m *current-machine*) *result* '(:stopped))))
+
+(defun stopped-condition (m)
+  (let ((r (machine-result m)))
+    (make-condition 'machine-stopped
+                    :message (case (first r)
+                               (:halt "linux: the machine has stopped: the guest powered off")
+                               (:panic (format nil "linux: the machine has stopped: kernel panic: ~a" (third r)))
+                               (:error (format nil "linux: the machine has stopped: ~a" (second r)))
+                               (t "linux: the machine has stopped")))))
+
+(defun check-live (m) (when (machine-result m) (error (stopped-condition m))))
+
+
+(defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
+                      randomize-addresses console (wasm (default-wasm)) (cache (default-cache)))
+  "マシンを起動して、カーネルが動き始めたら戻る (最初のプログラムがゲストの起動を待つ。go-linux の New と同じ)。
+   image はイメージのパスか open-image-file の結果。env・work-dir・user はプログラムの既定 (go-linux の ProcessConfig)、
+   exec-timeout (秒) と max-exec-output-bytes は Limits。console はカーネルのコンソールの出力先 (nil は捨てる)。"
+  (sb-thread:with-mutex (*machine-lock*)
+    (let ((cur *current-machine*))
+      (when (and cur (null (machine-result cur)))
+        (lerror "linux: another machine runs in this process (one at a time: its kernel state is global)"))
+      (when cur (setf (machine-ended cur) (machine-result cur))))
+    (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
+    (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
+          (min (initial-memory-bytes)))
+      (when (< size min)
+        (lerror "linux: kernel: MemoryBytes ~d is below the kernel image size ~d" size min))
+      (setf *ram-bytes* (* 65536 (ceiling size 65536))))
+    (if image
+        (let ((path (if (image-file-p image) (image-file-path image) (namestring image))))
+          (handler-case (attach-disks path)
+            (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
+        (progn (close-disks) (setf *disks* (vector))))
+    (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" ""))
+    (instantiate wasm cache)
+    (setf *console* (or console (make-broadcast-stream)))
+    (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
+                            :max-output max-exec-output-bytes)))
+      (setf *current-machine* m)
+      (start-machine)
+      m)))
+
+(defun machine-close (m)
+  "マシンを止めて手放す。動いていたプログラムも終わる。何度呼んでもよい。"
+  (sb-thread:with-mutex (*machine-lock*)
+    (unless (machine-closed m)
+      (setf (machine-closed m) t)
+      (when (and (eq m *current-machine*) (null (machine-ended m)))
+        (stop-machine)
+        ;; カーネルのタスクが手を離すまで待つ (次の new-machine が待たずに済むように)
+        (loop repeat 1000 until (zerop *busy-workers*) do (sleep 0.01))
+        (setf (machine-ended m) *result*))))
+  nil)
+
+(defun machine-stopped-p (m) (and (machine-result m) t))
+
+;;; ---- Cmd ----
+
+(defstruct (terminal (:constructor make-terminal (&key (rows 0) (cols 0) (term ""))))
+  rows cols term)
+
+(defstruct (cmd (:constructor %make-cmd))
+  machine args env dir user terminal stdin stdout stderr
+  process (copies nil) (copy-err nil) (copy-lock (sb-thread:make-mutex :name "cmd copy")) (started nil)
+  own-stdin own-stdout own-stderr) ; Cmd 自身のパイプ (StdinPipe などで作ったもの)
+
+(defun machine-command (m name &rest args)
+  "name を args で動かす Cmd (os/exec の Cmd の形)。1度だけ動かせる。"
+  (%make-cmd :machine m :args (cons name args)))
+
+(defun cmd-string (c) (format nil "~{~a~^ ~}" (cmd-args c)))
+
+(defun cmd-copy-failed (c err)
+  (sb-thread:with-mutex ((cmd-copy-lock c))
+    (unless (cmd-copy-err c) (setf (cmd-copy-err c) err))))
+
+(defun sink-writer (sink)
+  "出力先 → (data start end) を受ける関数。nil は捨てる。"
+  (etypecase sink
+    (null nil)
+    (function sink)
+    (bpipe (lambda (d s e) (bpipe-write sink d s e)))
+    (stream (lambda (d s e) (write-sequence d sink :start s :end e) (force-output sink)))))
+
+(defun source-reader (src)
+  "入力 → (buf start end) → 読んだ数 (終わりは 0)。"
+  (etypecase src
+    (function src)
+    (bpipe (lambda (b s e) (bpipe-read-some src b s e)))
+    (stream (lambda (b s e) (- (read-sequence b src :start s :end e) s)))))
+
+(defun cmd-copy-out (c sink spipe own-pipe)
+  "1本の出力を、流れが終わるまで sink へ写す。sink が失敗すればプログラムを切る (出力の行き場がない)。
+   終わったら Cmd 自身のパイプを閉じる。"
+  (let ((w (sink-writer sink)) (p (cmd-process c)))
+    (push (spawn (lambda ()
+                   (unwind-protect
+                        (loop for chunk = (handler-case (spipe-read spipe) (error () nil))
+                              while chunk
+                              do (when w
+                                   (handler-case (funcall w chunk 0 (length chunk))
+                                     (error (e)
+                                       (cmd-copy-failed c e)
+                                       (spawn (lambda () (session-close p)))
+                                       (return)))))
+                     (when own-pipe (bpipe-close-write own-pipe)))))
+          (cmd-copies c))))
+
+(defun cmd-copy-in (c src)
+  "標準入力を写し、終わったら入力の終わりを送る。書けなかったこと (読まずに終わったプログラム) は失敗ではない。
+   読めなかったことは、プログラムがまだ動いていれば Wait の失敗 (os/exec と同じ)。"
+  (let ((p (cmd-process c)))
+    (spawn (lambda ()
+             (block copy
+               (typecase src
+                 (null)
+                 ((or string vector)
+                  (ignore-errors (session-write p (if (stringp src) (utf8 src) (coerce src 'octets)))))
+                 (t
+                  (let ((read (source-reader src))
+                        (buf (make-array 32768 :element-type '(unsigned-byte 8))))
+                    (loop (let ((n (handler-case (funcall read buf 0 (length buf))
+                                     (error (e)
+                                       (unless (sp-finished p) (cmd-copy-failed c e))
+                                       (return-from copy)))))
+                            (when (zerop n) (return-from copy))
+                            (handler-case (session-write p (if (= n (length buf)) buf (subseq buf 0 n)))
+                              (error () (return-from copy)))))))))
+             (session-close-stdin p)))))
+
+(defun session-terminal (c)
+  (let ((tm (cmd-terminal c)))
+    (when tm
+      (if (and (plusp (terminal-rows tm)) (plusp (terminal-cols tm)))
+          (list (terminal-rows tm) (terminal-cols tm) (terminal-term tm))
+          (list 24 80 (terminal-term tm))))))
+
+(defun cmd-start-session (c args env dir user terminal deadline)
+  "args をゲストでこの Cmd のプログラムとして動かし始める (go-linux の Cmd.start)。"
+  (setf (cmd-started c) t)
+  (let ((m (cmd-machine c)))
+    (check-live m)
+    (let ((conn (handler-case (dial-session :timeout (or (remaining deadline) (* 30 86400)))
+                  (error (e)
+                    (cond ((machine-result m) (error (stopped-condition m)))
+                          ((past-p deadline) (error 'deadline-exceeded))
+                          (t (error e)))))))
+      (let ((p (with-deadline-action (deadline fired) (vsock-close conn)
+                 (handler-case (session-start (vsock-conn-ops conn) args :env env :dir dir :user (or user "")
+                                              :terminal terminal)
+                   (session-too-long ()
+                     (error 'linux-error :message (format nil "linux: cannot run ~s: ~a" (first args) (make-errno :e2big))
+                                         :cause (make-errno :e2big)))
+                   (error (e)
+                     (cond (fired (error 'deadline-exceeded))
+                           ((machine-result m) (error (stopped-condition m)))
+                           ((and (typep e 'session-error) (eq (session-error-kind e) :protocol))
+                            (lerror "linux: cannot run ~s: ~a" (first args) (session-error-message e)))
+                           (t (error e))))))))
+        (setf (cmd-process c) p)
+        (cmd-copy-out c (cmd-stdout c) (sp-stdout p) (cmd-own-stdout c))
+        (cmd-copy-out c (cmd-stderr c) (sp-stderr p) (cmd-own-stderr c))
+        (cmd-copy-in c (cmd-stdin c))
+        c))))
+
+(defun %cmd-start (c deadline)
+  (when (cmd-started c) (lerror "linux: Cmd already started"))
+  (let ((m (cmd-machine c)))
+    (unless (cmd-args c) (lerror "linux: no program to run"))
+    (cmd-start-session c (cmd-args c) (append (machine-env m) (cmd-env c))
+                       (or (cmd-dir c) (machine-work-dir m)) (or (cmd-user c) (machine-user m))
+                       (session-terminal c) deadline)))
+
+(defun cmd-start (c &key timeout)
+  "プログラムを動かし始める。cmd-wait で終わりを待って手放すこと。"
+  (%cmd-start c (deadline-from timeout)))
+
+(defun %cmd-wait (c deadline)
+  (let ((p (cmd-process c)) (m (cmd-machine c)))
+    (unwind-protect
+         (progn
+           (unless (wait-done p (remaining deadline))
+             ;; 期限: プログラムを見捨てる (接続を切れば SIGHUP を受ける)
+             (session-close p)
+             (mapc #'join (cmd-copies c))
+             (error 'deadline-exceeded))
+           (mapc #'join (cmd-copies c))
+           (let ((copy-err (sb-thread:with-mutex ((cmd-copy-lock c)) (cmd-copy-err c)))
+                 (err (sp-err p)) (status (sp-status p)))
+             (cond (copy-err (error copy-err))
+                   (err (if (machine-result m) (error (stopped-condition m)) (error err)))
+                   ((getf status :signaled) (error 'exit-error :code -1 :signal (getf status :code)))
+                   ((/= (getf status :code) 0) (error 'exit-error :code (getf status :code)))
+                   (t nil))))
+      ;; StdinPipe に終わったあとで書いたものは失敗する
+      (when (cmd-own-stdin c) (bpipe-close-read (cmd-own-stdin c))))))
+
+(defun cmd-wait (c &key timeout)
+  "始めたプログラムの終わりを待つ。コード 0 なら nil、ほかは exit-error を投げる。"
+  (unless (cmd-process c) (lerror "linux: Cmd not started"))
+  (%cmd-wait c (deadline-from timeout)))
+
+(defun cmd-run (c &key timeout)
+  "動かして終わりを待つ。timeout と Limits の exec-timeout の早いほうが期限 (来たらプログラムを切り、deadline-exceeded)。"
+  (let ((deadline (earlier (deadline-from timeout) (deadline-from (machine-exec-timeout (cmd-machine c))))))
+    (%cmd-start c deadline)
+    (%cmd-wait c deadline)))
+
+(defun cmd-output (c &key timeout)
+  "動かして標準出力 (バイト列) を返す。Stderr が nil なら、exit-error の stderr に標準エラーの最初の 32KiB を入れる。"
+  (when (cmd-stdout c) (lerror "linux: Stdout already set"))
+  (let ((out (make-obuf)) (first nil))
+    (setf (cmd-stdout c) (obuf-sink out))
+    (unless (cmd-stderr c)
+      (setf first (make-obuf)
+            (cmd-stderr c) (lambda (d s e)
+                             (let ((room (- 32768 (length (obuf-bytes first)))))
+                               (when (plusp room) (obuf-add first d s (min e (+ s room))))))))
+    (handler-case (cmd-run c :timeout timeout)
+      (exit-error (e)
+        (when first (setf (exit-error-stderr e) (obuf-octets first)))
+        (error e)))
+    (obuf-octets out)))
+
+(defun cmd-combined-output (c &key timeout)
+  "動かして標準出力と標準エラーを合わせて返す。"
+  (when (cmd-stdout c) (lerror "linux: Stdout already set"))
+  (when (cmd-stderr c) (lerror "linux: Stderr already set"))
+  (let ((both (make-obuf)))
+    (setf (cmd-stdout c) (obuf-sink both) (cmd-stderr c) (obuf-sink both))
+    (cmd-run c :timeout timeout)
+    (obuf-octets both)))
+
+(defun cmd-stdin-pipe (c)
+  "標準入力へのパイプ (bpipe-write で書き、bpipe-close-write で入力を終える)。Start の前に。"
+  (when (cmd-stdin c) (lerror "linux: Stdin already set"))
+  (when (cmd-started c) (lerror "linux: StdinPipe after the Cmd started"))
+  (let ((p (make-bpipe))) (setf (cmd-stdin c) p (cmd-own-stdin c) p) p))
+
+(defun cmd-stdout-pipe (c)
+  "標準出力のパイプ (bpipe-read-some / bpipe-read-all で読む)。出力が終わると終わる。Wait の前に読み切ること。"
+  (when (cmd-stdout c) (lerror "linux: Stdout already set"))
+  (when (cmd-started c) (lerror "linux: StdoutPipe after the Cmd started"))
+  (let ((p (make-bpipe))) (setf (cmd-stdout c) p (cmd-own-stdout c) p) p))
+
+(defun cmd-stderr-pipe (c)
+  (when (cmd-stderr c) (lerror "linux: Stderr already set"))
+  (when (cmd-started c) (lerror "linux: StderrPipe after the Cmd started"))
+  (let ((p (make-bpipe))) (setf (cmd-stderr c) p (cmd-own-stderr c) p) p))
+
+(defun cmd-signal (c sig)
+  "動いているプログラムにシグナルを送る (名前のあるもの。実時間シグナルは送れない)。"
+  (unless (cmd-process c) (lerror "linux: Cmd not started"))
+  (let ((name (signal-name sig)))
+    (unless name (lerror "linux: ~a cannot be sent to a program" (signal-string sig)))
+    (session-signal (cmd-process c) name)
+    nil))
+
+(defun cmd-stop (c &key timeout)
+  "docker stop と同じ: SIGTERM を送って終わりを待ち、timeout が来たら SIGKILL。答えは Wait と同じ。"
+  (unless (cmd-process c) (lerror "linux: Cmd not started"))
+  (cmd-signal c +sigterm+)
+  (unless (wait-done (cmd-process c) timeout)
+    (cmd-signal c +sigkill+))
+  (%cmd-wait c nil))
+
+(defun cmd-resize (c rows cols)
+  "端末の窓の大きさを伝える (プログラムは SIGWINCH を受ける)。"
+  (unless (cmd-process c) (lerror "linux: Cmd not started"))
+  (unless (cmd-terminal c) (lerror "linux: the Cmd's program runs on no terminal"))
+  (session-resize (cmd-process c) rows cols)
+  nil)
+
+;;; ---- Exec ----
+
+(defun machine-exec (m args &key timeout)
+  "args を終わりまで動かし、exec-result (出力は文字列) を返す。0 以外のコードで終わっても失敗ではない。
+   出力が Limits の max-exec-output-bytes を超えればプログラムを切り、output-limit (結果つき) を投げる。"
+  (let* ((c (apply #'machine-command m args))
+         (limit (machine-max-output m))
+         (left (or limit 0)) (over nil) (lock (sb-thread:make-mutex :name "output budget"))
+         (out (make-obuf)) (err (make-obuf)))
+    (flet ((limited (buf)
+             (if (and limit (plusp limit))
+                 (lambda (d s e)
+                   (let ((n (sb-thread:with-mutex (lock)
+                              (let ((n (min (- e s) left)))
+                                (when (< n (- e s)) (setf over t))
+                                (decf left n)
+                                n))))
+                     (obuf-add buf d s (+ s n))
+                     (when (sb-thread:with-mutex (lock) over) (lerror "output budget spent"))))
+                 (obuf-sink buf))))
+      (setf (cmd-stdout c) (limited out) (cmd-stderr c) (limited err)))
+    (let* ((failure (handler-case (progn (cmd-run c :timeout timeout) nil) (error (e) e)))
+           (res (make-exec-result :stdout (obuf-string out) :stderr (obuf-string err))))
+      (cond ((sb-thread:with-mutex (lock) over) (error 'output-limit :result res))
+            ((typep failure 'exit-error)
+             (setf (exec-result-exit-code res) (exit-error-code failure)
+                   (exec-result-signal res) (exit-error-signal failure))
+             res)
+            (failure (error failure))
+            (t res)))))
+
+;;; ---- ゲストの道具 (root で / から。マシンの環境・期限の外) ----
+
+(defun run-system (m args &key stdin deadline)
+  "ゲストの道具を root で動かす。失敗した道具は、標準エラーに何か書いていればその文で (原因は exit-error)。"
+  (let* ((stderr (make-obuf))
+         (c (%make-cmd :machine m :args args :stdin stdin :stderr (obuf-sink stderr))))
+    (cmd-start-session c args nil "/" "root" nil deadline)
+    (handler-case (%cmd-wait c deadline)
+      (exit-error (e)
+        (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return) (obuf-string stderr))))
+          (if (plusp (length text))
+              (error 'linux-error :message text :cause e)
+              (error e)))))))
+
+;;; ---- ゲスト側の端 (go-linux の internal/hostprog/guest。ゲスト用の aarch64 の Go の実行ファイル) ----
+
+(defparameter +guest-end+ "/usr/lib/go-linux/hostprog")
+(defparameter +guest-end-rule+ "go-linux")
+(defparameter +guest-copy+ "/usr/lib/go-linux/copy")
+(defparameter +guest-magic+ (format nil "~cgo-linux-program~%" (code-char 127)))
+(defconstant +copy-errno-base+ 64)
+(defconstant +copy-without-errno+ 255)
+(defconstant +max-guest-path+ 4096)
+
+(defparameter +install-guest-end+
+  "set -e
+d=/proc/sys/fs/binfmt_misc
+mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d
+[ ! -e \"$d/$2\" ] || echo -1 > \"$d/$2\"
+mkdir -p \"$(dirname \"$1\")\"
+rm -f \"$1\"
+cat > \"$1\"
+chmod 755 \"$1\"
+for name in enter forward init copy killall; do ln -sf \"$(basename \"$1\")\" \"$(dirname \"$1\")/$name\"; done
+printf '%s' \"$3\" > $d/register")
+
+(defvar *guest-end-bytes* nil "ゲスト側の端の実行ファイル (コアを作るときに読んでおけばコアに入る)")
+
+(defun guest-end-bytes ()
+  (or *guest-end-bytes*
+      (let ((path (or (sb-ext:posix-getenv "GO_LINUX_GUEST_END")
+                      (lerror "linux: GO_LINUX_GUEST_END names no file (go-linux's internal/hostprog/guest.linux-arm64)"))))
+        (setf *guest-end-bytes*
+              (with-open-file (in path :element-type '(unsigned-byte 8))
+                (let ((b (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                  (read-sequence b in) b))))))
+
+(defun guest-end-registration ()
+  "binfmt_misc の規則: 印で始まるファイルをゲスト側の端で動かす。P (呼ばれた名前を保つ)、F (今から開いておく)。"
+  (format nil ":~a:M::~{\\x~(~2,'0x~)~}::~a:PF" +guest-end-rule+ (coerce (utf8 +guest-magic+) 'list) +guest-end+))
+
+(defun install-guest-end (m deadline)
+  "ゲスト側の端をマシンに1度だけ入れる。"
+  (sb-thread:with-mutex ((machine-guest-lock m))
+    (unless (machine-guest-done m)
+      (handler-case
+          (run-system m (list "sh" "-c" +install-guest-end+ "sh" +guest-end+ +guest-end-rule+ (guest-end-registration))
+                      :stdin (guest-end-bytes) :deadline deadline)
+        (machine-stopped (e) (error e))
+        (error (e) (error 'linux-error :message (format nil "linux: install the guest's end: ~a" e) :cause e)))
+      (setf (machine-guest-done m) t))))
+
+;;; ---- CopyTo / CopyFrom ----
+
+(define-condition copy-error (linux-error)
+  ((path :initarg :path :reader copy-error-path)
+   (said :initarg :said :reader copy-error-said))
+  (:report (lambda (c s)
+             (if (and (string= (copy-error-said c) "") (linux-error-cause c))
+                 (format s "linux: copy ~a: ~a" (copy-error-path c) (linux-error-cause c))
+                 (format s "linux: copy ~a: ~a" (copy-error-path c) (copy-error-said c))))))
+
+(defun path-error (name)
+  (cond ((string= name "") (make-errno :enoent))
+        ((>= (length (utf8 name)) +max-guest-path+) (make-errno :enametoolong))
+        ((find (code-char 0) name) (make-errno :einval))))
+
+(defun machine-copy (m way name in out timeout)
+  (let ((perr (path-error name)))
+    (when perr (error 'copy-error :path name :said (princ-to-string perr) :cause perr)))
+  (check-live m)
+  (let ((deadline (deadline-from timeout)))
+    (install-guest-end m deadline)
+    (let* ((stderr (make-obuf))
+           (args (list +guest-copy+ "" way name))
+           (c (%make-cmd :machine m :args args :stdin in :stdout out :stderr (obuf-sink stderr))))
+      (cmd-start-session c args nil "/" "root" nil deadline)
+      (handler-case (%cmd-wait c deadline)
+        (exit-error (e)
+          (let ((code (exit-error-code e)))
+            (error 'copy-error :path name
+                               :said (string-trim '(#\Space #\Tab #\Newline #\Return) (obuf-string stderr))
+                               :cause (if (< +copy-errno-base+ code +copy-without-errno+)
+                                          (make-errno (- code +copy-errno-base+))
+                                          e))))))))
+
+(defun machine-copy-to (m dir archive &key timeout)
+  "tar のアーカイブ (バイト列、bpipe、読む関数、バイナリのストリーム) をマシンの dir に展開する (docker cp と同じ。
+   dir は無ければ作る。モード・所有者・時刻はアーカイブのまま。書くのは root)。"
+  (machine-copy m "in" dir archive nil timeout)
+  nil)
+
+(defun machine-copy-from (m name &key sink timeout)
+  "マシンのファイルかディレクトリ (中身ごと) を tar で書き出す。sink が nil ならバイト列で返す。
+   アーカイブの中の名前は name の最後の要素から (docker cp と同じ)。"
+  (let ((buf (unless sink (make-obuf))))
+    (machine-copy m "out" name nil (or sink (obuf-sink buf)) timeout)
+    (when buf (obuf-octets buf))))

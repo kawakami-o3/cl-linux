@@ -1,0 +1,30 @@
+;;;; go-linux の BenchmarkExec と同じ計測: 起動したマシン (BOOT_DISKS のイメージ) で `true` を繰り返し動かす。
+;;;; EXEC_BENCH_N 回 (既定 200) の平均。go-linux の BenchmarkBootToFirstExec と同じく、起動から最初の true の結果を経て
+;;;; 止めるまでを EXEC_BENCH_BOOTS 回 (既定 10) 繰り返した平均も出す。
+;;;; sbcl --core kernel.core --non-interactive --load bench/bench-exec.lisp
+(in-package :cl-linux)
+(let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
+  (when (and spec (plusp (length spec))) (attach-disks spec)))
+(instantiate (default-wasm) (default-cache))
+(setf *console* (make-broadcast-stream))
+;; BootToFirstExec: 起動 → 最初の true → 止める、を EXEC_BENCH_BOOTS 回 (既定 10) の平均 (go-linux の New〜Close)
+(let ((boots (parse-integer (or (sb-ext:posix-getenv "EXEC_BENCH_BOOTS") "10"))) (t0 (now-seconds)))
+  (dotimes (i boots)
+    (unless (zerop i)
+      (instantiate (default-wasm) (default-cache))
+      (setf *console* (make-broadcast-stream)))
+    (start-machine)
+    (exec '("true"))
+    (stop-machine))
+  (format t "~&boot to first exec: ~,1f ms/op (~d boots)~%" (/ (* 1000 (- (now-seconds) t0)) boots) boots))
+(instantiate (default-wasm) (default-cache))
+(setf *console* (make-broadcast-stream))
+(start-machine)
+(exec '("true"))
+(let* ((n (parse-integer (or (sb-ext:posix-getenv "EXEC_BENCH_N") "200")))
+       (t0 (now-seconds)) (th0 *threads-created*))
+  (dotimes (i n) (exec '("true")))
+  (format t "~&exec true: ~,3f ms/op (~d runs, ~d kernel threads created)~%"
+          (/ (* 1000 (- (now-seconds) t0)) n) n (- *threads-created* th0)))
+(finish-output)
+(sb-ext:exit :code 0 :abort t)

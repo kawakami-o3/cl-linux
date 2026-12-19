@@ -1,0 +1,19 @@
+;;;; cl-linux: Linux (unkernel の wasm) を SBCL のプロセスの中で動かす。go-linux の Common Lisp 版。
+
+(defsystem "cl-linux"
+  :description "Run a Linux kernel (unkernel's wasm, translated to Common Lisp) inside an SBCL process: a port of go-linux"
+  :author "Hayato Mikami"
+  :license "MIT OR Apache-2.0"
+  :version "0.1.0"
+  :depends-on ((:require "sb-posix") (:require "sb-md5") "uiop")
+  :pathname "src/"
+  :serial t
+  :components ((:file "package")
+               (:file "wasm")
+               (:file "rt")
+               (:file "translate")
+               (:file "vsock")
+               (:file "host")
+               (:file "session")
+               (:file "tar")
+               (:file "linux")))
