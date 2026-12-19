@@ -1,7 +1,7 @@
-# SBCL のコンパイル結果とコア
+# SBCL compilation output and cores
 *.fasl
 *.core
-# カーネル、ディスクイメージ
+# Kernel and disk images
 *.wasm
 *.erofs
 *.img

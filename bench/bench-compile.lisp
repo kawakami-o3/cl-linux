@@ -1,4 +1,4 @@
-;;;; 生成コードのコンパイル時間の計測。
+;;;; Measures compile time of the generated code.
 ;;;; sbcl --load scripts/load.lisp --load bench/bench-compile.lisp
 (in-package :cl-linux)
 
@@ -9,11 +9,11 @@
 
 (defun form-size (x) (if (consp x) (+ 1 (form-size (car x)) (form-size (cdr x))) 0))
 
-;;; 制約伝播を止めるか (CL_LINUX_CP=1 で有効のまま)
+;;; Whether to disable constraint propagation (CL_LINUX_CP=1 keeps it enabled)
 (defparameter *cp* (equal (sb-ext:posix-getenv "CL_LINUX_CP") "1"))
 
 (defun compile-one (f)
-  "f を翻訳してコンパイルし、(秒 wasmバイト数 フォーム大きさ 変数の数) を返す。"
+  "Translate and compile f, and return (seconds wasm-bytes form-size variable-count)."
   (let* ((form (translate-function *m* f))
          (t0 (now)))
     (let ((*error-output* (make-broadcast-stream)) (sb-c::*constraint-propagate* *cp*))
@@ -34,7 +34,7 @@
                     :key (lambda (f) (- (func-body-end f) (func-body-start f)))))
        (all-bytes (reduce #'+ funcs :key (lambda (f) (- (func-body-end f) (func-body-start f))))))
   (format t "~&total code bytes: ~d, constraint propagation ~a~%" all-bytes *cp*)
-  ;; 無作為標本 (乱数の種を固定)。巨大な関数は別に測る。
+  ;; A random sample (with a fixed random seed). Huge functions are measured separately.
   (let* ((*random-state* (sb-ext:seed-random-state 42))
          (sample (loop repeat 300 collect (aref funcs (random (length funcs)))))
          (rows (mapcar #'compile-one sample))

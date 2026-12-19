@@ -1,4 +1,4 @@
-;;;; カーネルを _start から起動する。
+;;;; Boot the kernel from _start.
 ;;;; sbcl --load scripts/load.lisp --load scripts/boot.lisp
 (in-package :cl-linux)
 
@@ -6,8 +6,8 @@
 (defparameter *cache-dir* (default-cache))
 (defparameter *timeout* (let ((s (sb-ext:posix-getenv "BOOT_TIMEOUT"))) (if s (parse-integer s) 3600)))
 
-;; BOOT_DISKS: ゲストに付けるディスク (ファイル)。カンマ区切りで /dev/wda, /dev/wdb, ... の順 (16 枚まで)。
-;; 末尾に :rw で書き込み可。パスにカンマは使えない
+;; BOOT_DISKS: disks (files) to attach to the guest. Comma-separated, in the order /dev/wda, /dev/wdb, ... (up
+;; to 16). Append :rw to make one writable. Paths cannot contain commas
 (let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
   (when (and spec (plusp (length spec)))
     (attach-disks spec)
@@ -15,8 +15,10 @@
 (format t "~&cmdline: ~a~%" (instantiate *wasm* *cache-dir*))
 (finish-output)
 (start-monitor (let ((s (sb-ext:posix-getenv "BOOT_MONITOR"))) (if s (parse-integer s) 20)))
-;; BOOT_INPUT: コンソールへ送る文字列 (\n は改行)。BOOT_INPUT_DELAY 秒後から 1 行ずつ、BOOT_INPUT_GAP 秒おきに送る。
-;; BOOT_INPUT_FILE: 送る行をファイルから読む (BOOT_INPUT より優先)。BOOT_STOP_MARKER: これが出力されたら終える。
+;; BOOT_INPUT: a string to send to the console (\n is a newline). Sent one line at a time, starting after
+;; BOOT_INPUT_DELAY seconds, every BOOT_INPUT_GAP seconds.
+;; BOOT_INPUT_FILE: read the lines to send from a file (takes precedence over BOOT_INPUT). BOOT_STOP_MARKER: stop
+;; when this is output.
 (setf *stop-marker* (sb-ext:posix-getenv "BOOT_STOP_MARKER"))
 (let ((in (let ((f (sb-ext:posix-getenv "BOOT_INPUT_FILE")))
             (if f

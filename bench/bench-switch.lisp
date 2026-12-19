@@ -1,5 +1,5 @@
-;;;; wasm_switch_to をスレッド + セマフォで実現した場合の切り替えコスト。
-;;;; カーネルは CPU 1つなので、同時に走るスレッドは常に1本。実行権をセマフォで渡す。
+;;;; Switching cost when wasm_switch_to is implemented with threads + semaphores. The kernel has one CPU, so
+;;;; exactly one thread runs at a time. The right to run is passed with semaphores.
 ;;;; sbcl --load bench-switch.lisp
 
 (defpackage :switch-bench (:use :cl))
@@ -8,7 +8,7 @@
 (defstruct task (sem (sb-thread:make-semaphore)) thread)
 
 (defun ping-pong (n)
-  "2つのタスクの間で n 回実行権を行き来させ、1回あたりの切り替え時間 (ns) を返す。"
+  "Pass the right to run back and forth n times between two tasks, and return the time per switch (ns)."
   (let* ((a (make-task)) (b (make-task))
          (done (sb-thread:make-semaphore)))
     (setf (task-thread b)
@@ -27,7 +27,8 @@
          (* 2 n)))))
 
 (defun many-tasks (ntasks rounds)
-  "ntasks 本のスレッドを輪にして実行権を回す (カーネルのタスク数が多い場合の近似)。"
+  "Pass the right to run around a ring of ntasks threads (an approximation for when the kernel has many
+   tasks)."
   (let* ((tasks (loop repeat ntasks collect (make-task)))
          (ring (coerce tasks 'vector))
          (done (sb-thread:make-semaphore)))
@@ -52,14 +53,15 @@
 (format t "~&ring of 100 threads: ~,0f ns/switch~%" (many-tasks 100 2000))
 (format t "~&thread stack: default control stack ~a bytes~%"
         (sb-ext:posix-getenv "SBCL_CONTROL_STACK"))
-;; スレッドごとの制御スタックの大きさは sb-thread::*default-control-stack-size* などで変えられるか確認
+;; Check whether the per-thread control stack size can be changed (via sb-thread::*default-control-stack-size*,
+;; etc.)
 (format t "~&internal stack size var: ~a~%"
         (ignore-errors (symbol-value (find-symbol "THREAD-EPHEMERAL-P" :sb-thread))))
 (let ((th (sb-thread:make-thread (lambda () (handler-case (deep 1000000) (sb-sys:interactive-interrupt () :int) (storage-condition () :exhausted))))))
   (format t "~&recursion 1e6 in thread: ~a~%" (sb-thread:join-thread th)))
 
-;;; スピン方式: 実行権を持つタスクの番号を1語に置き、待つ側はそれを見て回る。
-;;; OS のスケジューラを通らない代わりに、待っている間も CPU を使う (タスク数ぶんのコア)。
+;;; Spin approach: keep the number of the task holding the right to run in one word; waiters poll it. It
+;;; avoids the OS scheduler, but uses CPU while waiting (one core per task).
 (defstruct box (turn 0 :type sb-ext:word))
 
 (defun spin-ping-pong (n)

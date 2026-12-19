@@ -1,16 +1,16 @@
-;;;; セッション: ゲストのセッションサービス (kwtty、vsock の 1022 番) にプログラムを動かしてもらう。
-;;;; go-linux の internal/session と同じ取り決め。1つの接続が1つのプログラム。ここでは pipes で動かす。
+;;;; Sessions: have the guest's session service (kwtty, vsock port 1022) run programs. Same protocol as
+;;;; go-linux's internal/session. One connection is one program. Here programs run with pipes.
 ;;;;
-;;;; フレーム (両方向): type u8、flags u8 (bit 0: critical。知らない種類なら読み飛ばさず失敗する)、
-;;;; 本体の長さ u16、本体。整数はリトルエンディアン。
-;;;; 接続は読み書き閉じの3つの関数を持つもの (conn-ops)。vsock の接続でもテスト用の偽物でもよい。
+;;;; Frame (both directions): type u8, flags u8 (bit 0: critical; an unknown type is a failure instead of
+;;;; being skipped), payload length u16, payload. Integers are little-endian. A connection is anything with
+;;;; three functions: read, write and close (conn-ops). Either a vsock connection or a fake for tests will do.
 (in-package :cl-linux)
 
 (defconstant +session-port+ 1022)
 (defconstant +frame-header-size+ 4)
 (defconstant +max-frame-payload+ #xffff)
 (defconstant +flag-critical+ 1)
-;; ホスト→ゲスト: OPEN DATA RESIZE SIGNAL EOF。ゲスト→ホスト: OPENED DATA EXIT ERROR STDERR
+;; Host->guest: OPEN DATA RESIZE SIGNAL EOF. Guest->host: OPENED DATA EXIT ERROR STDERR
 (defconstant +f-open+ 1) (defconstant +f-opened+ 1) (defconstant +f-data+ 2) (defconstant +f-resize+ 3)
 (defconstant +f-exit+ 4) (defconstant +f-error+ 5) (defconstant +f-signal+ 6) (defconstant +f-eof+ 7)
 (defconstant +f-stderr+ 8)
@@ -18,13 +18,14 @@
 (defconstant +opt-critical+ #x80)
 (defconstant +opt-term+ 1) (defconstant +opt-env+ 2) (defconstant +opt-arg+ 3) (defconstant +opt-cwd+ 4)
 (defconstant +opt-pipes+ 5) (defconstant +opt-user+ 7)
-(defconstant +feature-pipes+ 1 "OPENED の features: pipes で動かせる")
-(defconstant +feature-user+ 4 "OPENED の features: USER を守る")
+(defconstant +feature-pipes+ 1 "OPENED features: can run with pipes")
+(defconstant +feature-user+ 4 "OPENED features: honors USER")
 (defconstant +exited-by-signal+ 1)
 (defconstant +pipe-capacity+ (* 256 1024))
 
-;;; kind: :protocol (ゲストが断った・壊した。go-linux の ProtocolError)、:eof (接続が終わった)、
-;;; :unexpected-eof (フレームの途中で終わった)、:too-long (フレームに入らない)、:closed (Close のあと)
+;;; kind: :protocol (the guest refused or broke the protocol; go-linux's ProtocolError), :eof (the connection
+;;; ended), :unexpected-eof (ended in the middle of a frame), :too-long (does not fit in a frame), :closed
+;;; (after Close)
 (define-condition session-error (error)
   ((message :initarg :message :reader session-error-message)
    (kind :initarg :kind :initform :protocol :reader session-error-kind))
@@ -34,7 +35,7 @@
 
 (defun session-fail (fmt &rest args) (error 'session-error :message (apply #'format nil fmt args)))
 
-;;; 接続: read (buf start end → 読んだ数、終わりは 0)、write (octets)、close
+;;; Connection: read (buf start end -> number read, 0 at the end), write (octets), close
 (defstruct conn-ops read write close)
 
 (defun vsock-conn-ops (c)
@@ -43,7 +44,7 @@
                  :close (lambda () (handler-case (vsock-close c) (vsock-error () nil)))))
 
 (defun conn-read-full (conn n)
-  "n バイトを読む。1バイトも読めずに終われば :eof、途中で終われば :unexpected-eof を返す。"
+  "Read n bytes. Returns :eof if it ends before reading a single byte, :unexpected-eof if it ends partway."
   (let ((buf (make-array n :element-type '(unsigned-byte 8))) (got 0))
     (loop while (< got n)
           do (let ((k (funcall (conn-ops-read conn) buf got n)))
@@ -51,9 +52,10 @@
                (incf got k)))
     buf))
 
-;;; ---- 出力の流れ (pipe) ----
-;;; 1本の出力をフレームの読み手から利用者へ。+pipe-capacity+ までためる: いっぱいならフレームの読み手が止まり、
-;;; 接続のクレジットでゲストが止まり、プログラムは自分の書き込みで待つ (本物の pipe と同じ)。
+;;; ---- Output stream (pipe) ----
+;;; Carries one output stream from the frame reader to the user. Buffers up to +pipe-capacity+: when full, the
+;;; frame reader stops, the guest stops on the connection credit, and the program waits on its own write (like
+;;; a real pipe).
 
 (defstruct (spipe (:constructor make-spipe ()))
   (lock (sb-thread:make-mutex :name "session pipe"))
@@ -73,13 +75,14 @@
                        (sb-thread:condition-broadcast (spipe-q p)))))))))
 
 (defun spipe-close (p err)
-  "流れを終える。ためた分は読め、そのあと読み手は err (nil なら終わり) を受ける。最初の理由を残す。"
+  "End the stream. Buffered data can still be read; after that the reader gets err (nil means end). Keeps the
+   first reason."
   (sb-thread:with-mutex ((spipe-lock p))
     (unless (spipe-done p) (setf (spipe-done p) t (spipe-err p) err))
     (sb-thread:condition-broadcast (spipe-q p))))
 
 (defun spipe-read (p)
-  "次のかたまりを返す。終わりなら nil。失敗で終わったならその条件を投げる。"
+  "Return the next chunk, or nil at the end. If it ended with a failure, signal that condition."
   (sb-thread:with-mutex ((spipe-lock p))
     (loop until (spipe-chunks p)
           do (when (spipe-done p)
@@ -94,7 +97,7 @@
   (let ((parts (loop for c = (spipe-read p) while c collect c)))
     (apply #'concatenate 'octets parts)))
 
-;;; ---- プロセス ----
+;;; ---- Process ----
 
 (defstruct (sprocess (:conc-name sp-))
   conn (pid 0)
@@ -121,15 +124,16 @@
 (defun known-from-guest-p (typ) (member typ (list +f-opened+ +f-data+ +f-exit+ +f-error+ +f-stderr+)))
 
 (defun read-frame (conn)
-  "(values type payload)。フレームの前で接続が終わっていれば :eof。フレームの途中で終われば失敗。"
+  "(values type payload). :eof if the connection ended before a frame. A failure if it ended in the middle of
+   a frame."
   (let ((head (conn-read-full conn +frame-header-size+)))
     (when (eq head :eof) (return-from read-frame :eof))
     (when (eq head :unexpected-eof) (error 'session-error :kind :unexpected-eof :message "a frame cut short"))
     (let ((payload (conn-read-full conn (le-ref head 2 2))))
-      ;; 本体の前で終われば、Go の io.ReadFull と同じく接続の終わり
+      ;; Ending before the payload is the end of the connection, like Go's io.ReadFull
       (when (eq payload :eof) (return-from read-frame :eof))
       (when (symbolp payload) (error 'session-error :kind :unexpected-eof :message "a frame cut short"))
-      ;; 知らない種類は呼ぶ側が読み飛ばす。critical なら失敗
+      ;; The caller skips unknown types. Fail if critical
       (when (and (logtest (aref head 1) +flag-critical+) (not (known-from-guest-p (aref head 0))))
         (session-fail "the guest sent a critical frame of unknown type ~d" (aref head 0)))
       (values (aref head 0) payload))))
@@ -137,14 +141,14 @@
 (defun utf8 (s) (sb-ext:string-to-octets s :external-format :utf-8))
 
 (defun session-start (conn args &key env dir (user "") terminal)
-  "conn でセッションを開き、args を動かす。ここから conn はプロセスのもの。
-   terminal は (rows cols term) か nil (pipes)。"
+  "Open a session on conn and run args. From here on, conn belongs to the process. terminal is (rows cols
+   term) or nil (pipes)."
   (flet ((give-up (c) (ignore-errors (funcall (conn-ops-close conn))) (error c)))
     (when (null args) (give-up (make-condition 'session-error :message "no program to run")))
     (let ((open (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
       (flet ((u8 (x) (vector-push-extend x open))
              (u16 (x) (vector-push-extend (ldb (byte 8 0) x) open) (vector-push-extend (ldb (byte 8 8) x) open)))
-        ;; OPEN: 版、窓の大きさ (文字と画素。pipes は無視する)
+        ;; OPEN: version, window size (characters and pixels; ignored for pipes)
         (u16 +protocol-version+)
         (u16 (if terminal (first terminal) 0)) (u16 (if terminal (second terminal) 0)) (u16 0) (u16 0)
         (flet ((option (tag value)
@@ -178,7 +182,7 @@
         p))))
 
 (defun sp-receive (p)
-  "プログラムの終わりか接続の終わりまで、ゲストのフレームを読む。"
+  "Read guest frames until the program ends or the connection ends."
   (let ((err (handler-case (sp-receive-frames p) (error (e) e))))
     (setf (sp-err p) err)
     (spipe-close (sp-stdout p) err)
@@ -201,7 +205,7 @@
             ((= typ +f-error+) (session-fail "~a" (sb-ext:octets-to-string payload :external-format :utf-8)))))))
 
 (defun session-write (p data)
-  "プログラムの標準入力へ送る (64KiB 未満のフレームに分けて)。"
+  "Send to the program's standard input (split into frames under 64KiB)."
   (loop with start = 0 while (< start (length data))
         do (let ((n (min (- (length data) start) +max-frame-payload+)))
              (sp-write-frame p +f-data+ data start (+ start n))
@@ -214,36 +218,37 @@
     (sp-write-frame p +f-resize+ v)))
 
 (defun session-close-stdin (p)
-  "標準入力を閉じる。もう終わったプログラムなら何もしない (壊れたセッションは wait が知らせる)。"
+  "Close standard input. Does nothing if the program has already ended (wait reports a broken session)."
   (ignore-errors (sp-write-frame p +f-eof+ (make-array 0 :element-type '(unsigned-byte 8)))))
 
 (defun session-signal (p name)
-  "シグナルを名前 (SIG を除いたもの、TERM など) で送る。ゲストは知らない名前を無視する。"
+  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names."
   (sp-write-frame p +f-signal+ (utf8 name)))
 
 (defun wait-done (p &optional timeout)
-  "受信が終わるのを待つ。何本のスレッドが待ってもよい (起きたら次の待ち手のために上げ直す)。時間切れなら nil。"
+  "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).
+   nil on timeout."
   (when (sb-thread:wait-on-semaphore (sp-done p) :timeout timeout)
     (sb-thread:signal-semaphore (sp-done p))
     t))
 
 (defun session-wait (p &key timeout)
-  "プログラムの終わりを待ち、(:signaled 真偽 :code 数) を返す。セッションが壊れたならその条件を投げる。
-   timeout 秒で終わらなければ :timeout の session-error。"
+  "Wait for the program to end and return (:signaled boolean :code number). If the session broke, signal that
+   condition. A session-error of kind :timeout if it does not end within timeout seconds."
   (unless (wait-done p timeout)
     (error 'session-error :kind :timeout :message "the program did not exit in time"))
   (when (sp-err p) (error (sp-err p)))
   (sp-status p))
 
 (defun session-close (p)
-  "セッションを切る: まだ動いているプログラムは SIGHUP を受ける。"
+  "Cut the session: a program that is still running receives SIGHUP."
   (ignore-errors (funcall (conn-ops-close (sp-conn p))))
   (spipe-close (sp-stdout p) (make-condition 'session-closed))
   (spipe-close (sp-stderr p) (make-condition 'session-closed))
   (wait-done p))
 
-;;; 動いているセッション。カーネルが止まったら出力を閉じる (読まれない出力で受信のスレッドが止まったままに
-;;; ならないように。vsock の接続はカーネルが止まると閉じられ、受信はそこで終わる)
+;;; Running sessions. Close their outputs when the kernel stops (so the receiving thread does not stay stuck
+;;; on unread output; vsock connections are closed when the kernel stops, and receiving ends there)
 (defvar *sessions* nil)
 (defvar *sessions-lock* (sb-thread:make-mutex :name "sessions"))
 (defun remember-session (p) (sb-thread:with-mutex (*sessions-lock*) (push p *sessions*)))
@@ -254,10 +259,10 @@
     (spipe-close (sp-stderr p) (make-condition 'session-closed))))
 (pushnew 'close-sessions-on-stop *stop-hooks*)
 
-;;; ---- マシンで動かす (go-linux の dialSession と Exec) ----
+;;; ---- Running on the machine (go-linux's dialSession and Exec) ----
 
 (defun dial-session (&key (timeout 60))
-  "ゲストのセッションサービスにつなぐ。まだ上がっていなければ (拒否されれば) 2ms おきにやり直す。"
+  "Connect to the guest's session service. If it is not up yet (connection refused), retry every 2ms."
   (let ((until (+ (now-seconds) timeout)))
     (when *result* (session-fail "the machine stopped: ~s" *result*))
     (loop
@@ -271,10 +276,12 @@
             (t (error e))))))))
 
 (defun exec (args &key env dir (user "") stdin (timeout 60) run-timeout binary)
-  "ゲストで args を動かし、(values 標準出力 標準エラー 終了状態) を返す。出力は文字列 (UTF-8)。
-   stdin は文字列かバイト列。timeout はサービスにつなぐまで、run-timeout (秒、nil は無期限) はプログラムの終わりまで。
-   binary が真なら出力はバイト列のまま返す。出力は別々のスレッドで先に読み始める (読まないと流れが止まる)。標準入力も別のスレッドで書き、書けなかったことは
-   無視する (go-linux の Cmd と同じ。入力を読み切らずに終わるプログラムは失敗ではない)。"
+  "Run args in the guest and return (values stdout stderr exit-status). Output is strings (UTF-8). stdin is a
+   string or bytes. timeout covers connecting to the service; run-timeout (seconds, nil means no limit) covers
+   until the program ends. If binary is true, output is returned as bytes. Output is read on separate threads
+   from the start (unread output stalls the stream). Standard input is also written on a separate thread, and
+   failing to write it is ignored (same as go-linux's Cmd; a program that ends without reading all its input
+   is not a failure)."
   (let ((p (session-start (vsock-conn-ops (dial-session :timeout timeout)) args :env env :dir dir :user user))
         (done nil))
     (unwind-protect
@@ -294,5 +301,5 @@
                  (values (sb-ext:octets-to-string o :external-format '(:utf-8 :replacement #\?))
                          (sb-ext:octets-to-string e :external-format '(:utf-8 :replacement #\?))
                          status))))
-      ;; 途中で失敗・時間切れなら切る (動いているプログラムは SIGHUP を受ける)
+      ;; On a failure or timeout partway, cut the session (a running program receives SIGHUP)
       (unless done (session-close p)))))

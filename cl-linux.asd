@@ -1,4 +1,4 @@
-;;;; cl-linux: Linux (unkernel の wasm) を SBCL のプロセスの中で動かす。go-linux の Common Lisp 版。
+;;;; cl-linux: run Linux (unkernel's wasm) inside an SBCL process. A Common Lisp port of go-linux.
 
 (defsystem "cl-linux"
   :description "Run a Linux kernel (unkernel's wasm, translated to Common Lisp) inside an SBCL process: a port of go-linux"

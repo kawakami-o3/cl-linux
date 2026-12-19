@@ -1,7 +1,7 @@
-// tarx は tar.lisp のテストの相手: Go の archive/tar で書き (gen)、読む (list)。
+// tarx is the counterpart for the tar.lisp tests: it writes (gen) and reads (list) with Go's archive/tar.
 //
-//	go run ./tools/tarx gen out.tar   # 長い名前・PAX・GNU・大きな uid などを含むアーカイブを作る
-//	go run ./tools/tarx list in.tar   # 項目を1行ずつ書く (tar-test.lisp と同じ書式)
+//	go run ./tools/tarx gen out.tar   # build an archive with long names, PAX, GNU, large uids, etc.
+//	go run ./tools/tarx list in.tar   # write one line per entry (same format as tar-test.lisp)
 package main
 
 import (

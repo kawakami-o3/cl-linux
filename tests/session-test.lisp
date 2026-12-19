@@ -1,5 +1,5 @@
-;;;; セッションの単体テスト。go-linux の internal/session/session_test.go と同じケース。
-;;;; 接続は偽物 (net.Pipe と同じく、片方を閉じると相手は終わりを読み、書き込みは失敗する)。
+;;;; Unit tests for sessions. Same cases as go-linux's internal/session/session_test.go. The connection is a
+;;;; fake (like net.Pipe: closing one end makes the other read the end, and writes fail).
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 (in-package :cl-linux)
 
@@ -10,7 +10,7 @@
       (progn (incf *fails*) (format t "~&FAIL ~a: ~s, want ~s~%" name got want)))
   (finish-output))
 
-;;; 一方向のバイトの流れ
+;;; A one-way byte stream
 (defstruct (bstream (:constructor make-bstream ()))
   (lock (sb-thread:make-mutex)) (q (sb-thread:make-waitqueue))
   (buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)) (closed nil))
@@ -38,7 +38,7 @@
     (sb-thread:condition-broadcast (bstream-q s))))
 
 (defun conn-pair ()
-  "(values ホストの端 ゲストの端)。どちらかを閉じると両方向が終わる。"
+  "(values host-end guest-end). Closing either ends both directions."
   (let ((h2g (make-bstream)) (g2h (make-bstream)))
     (flet ((end (in out)
              (make-conn-ops :read (lambda (buf s e) (bs-read in buf s e))
@@ -46,7 +46,7 @@
                             :close (lambda () (bs-close in) (bs-close out)))))
       (values (end g2h h2g) (end h2g g2h)))))
 
-;;; 偽のゲスト
+;;; Fake guest
 (defun g-send (g typ flags payload)
   (handler-case (progn (funcall (conn-ops-write g) (concatenate 'octets (vector typ flags (ldb (byte 8 0) (length payload)) (ldb (byte 8 8) (length payload))) payload)) t)
     (error () nil)))
@@ -63,11 +63,11 @@
     (le-set v 0 2 1) (le-set v 2 4 features) (le-set v 6 4 pid) v))
 (defun g-opened (g pid) (and (g-open g) (g-send g +f-opened+ 0 (opened-payload (logior +feature-pipes+ +feature-user+) pid))))
 (defun g-hung-up-p (g)
-  "ホストが切ったか: ゲストの端から読むと終わりになる。"
+  "Whether the host hung up: reading from the guest end returns the end."
   (zerop (funcall (conn-ops-read g) (make-array 1 :element-type '(unsigned-byte 8)) 0 1)))
 
 (defun start-with (args guest &rest keys)
-  "(values プロセスか条件 ゲストのスレッド)"
+  "(values process-or-condition guest-thread)"
   (multiple-value-bind (host g) (conn-pair)
     (let ((th (sb-thread:make-thread (lambda () (funcall guest g)))))
       (values (handler-case (apply #'session-start host args keys) (error (e) e)) th))))

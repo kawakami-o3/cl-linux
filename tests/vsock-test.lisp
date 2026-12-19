@@ -1,4 +1,4 @@
-;;;; vsock のホスト側の単体テスト。go-linux の internal/vsock/vsock_test.go と同じケース。
+;;;; Unit tests for the host side of vsock. Same cases as go-linux's internal/vsock/vsock_test.go.
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 (in-package :cl-linux)
 
@@ -10,7 +10,7 @@
 
 (defconstant +test-guest-cid+ 3)
 
-;;; 偽のゲスト: ホストのパケットを記録し、テストが言うパケットを送る
+;;; Fake guest: records the host's packets and sends the packets the test asks for
 (defstruct fguest host (lock (sb-thread:make-mutex)) (packets nil) (arrived (sb-thread:make-semaphore)))
 
 (defun new-guest ()
@@ -26,7 +26,7 @@
     g))
 
 (defun g-next (g)
-  "ホストの次のパケット (ヘッダ . 本体) を待つ。10 秒で来なければ nil。"
+  "Wait for the host's next packet (header . payload). nil if none arrives within 10 seconds."
   (loop (sb-thread:with-mutex ((fguest-lock g))
           (when (fguest-packets g) (return (pop (fguest-packets g)))))
         (unless (sb-thread:wait-on-semaphore (fguest-arrived g) :timeout 10) (return nil))))
@@ -38,7 +38,7 @@
     p))
 
 (defun g-send (g req op &key (flags 0) (buf-alloc 0) (fwd-cnt 0) payload)
-  "ホストが req で開いた接続の1パケットをホストに渡す。"
+  "Hand the host one packet of the connection the host opened with req."
   (vsock-handle-packet (fguest-host g)
                        (encode-vpacket (make-vhdr :src-cid +test-guest-cid+ :dst-cid +vsock-host-cid+
                                                   :src-port (vh-dst-port (car req)) :dst-port (vh-src-port (car req))
@@ -49,7 +49,7 @@
 (defun text (b) (sb-ext:octets-to-string (coerce b 'octets) :external-format :latin-1))
 
 (defmacro in-thread (&body body)
-  "body を別のスレッドで動かす。join-thread で (値 . 条件) を得る。"
+  "Run body in another thread. join-thread yields (value . condition)."
   `(sb-thread:make-thread (lambda () (handler-case (cons (progn ,@body) nil) (error (e) (cons nil e))))))
 
 (defun result-kind (th)

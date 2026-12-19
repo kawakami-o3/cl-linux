@@ -1,8 +1,10 @@
 # cl-linux
 
-[go-linux](https://github.com/goccy/go-linux) の Common Lisp (SBCL) 版。Linux カーネル
-([unkernel](https://github.com/pithings/unkernel) の wasm) を Common Lisp に翻訳し、SBCL のプロセスの中で動かす。
-ゲストでプログラムを動かし、標準入出力と終了コードを受け取り、ファイルを出し入れできる。
+English | [日本語](README.ja.md)
+
+A Common Lisp (SBCL) port of [go-linux](https://github.com/goccy/go-linux). It translates a Linux kernel (the wasm
+build of [unkernel](https://github.com/pithings/unkernel)) to Common Lisp and runs it inside an SBCL process. You can
+run programs in the guest, get their standard output, standard error and exit status, and copy files in and out.
 
 ```lisp
 (let ((m (cl-linux:new-machine)))
@@ -12,92 +14,96 @@
 ;;    " :STDERR "" :EXIT-CODE 0 :SIGNAL 0)
 ```
 
-**開発の初期段階。** API は変わる。
+**Early development.** The API will change.
 
-## できること
+## What it does
 
-- マシン: 起動と停止、メモリの大きさ、ディスクイメージ (erofs / ext4 のディストリビューション)、プログラムの既定の
-  環境変数・作業ディレクトリ・ユーザ、実行時間と出力の上限。
-- プログラム: `machine-exec` (終わりまで動かして出力を返す) と `machine-command` / `cmd-*` (os/exec の Cmd の形。
-  パイプ、シグナル、Stop、端末)。
-- ファイルの出し入れ: `machine-copy-to` / `machine-copy-from` (tar、docker cp と同じ)。
-- 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
+- Machines: boot and stop, memory size, a disk image (an erofs or ext4 distribution), the programs' default
+  environment, working directory and user, and limits on run time and output.
+- Programs: `machine-exec` (runs a program to its end and returns its output) and `machine-command` / `cmd-*` (in the
+  shape of os/exec's Cmd: pipes, signals, Stop, terminals).
+- Files: `machine-copy-to` / `machine-copy-from` (tar archives, as docker cp).
+- Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
 
-まだないもの: ネットワーク、ホストのディレクトリのマウント、ホストのプログラム、OCI イメージ、スナップショット、JIT。
+Not yet: networking, mounting host directories, host programs, OCI images, snapshots, a JIT.
 
-## 要るもの
+## Requirements
 
-- SBCL (2.6 で確かめている)。ほかの処理系では動かない。
-- カーネル: go-linux が使う unkernel の `unkernel-up.wasm`。このリポジトリには入っていない。環境変数
-  `UNKERNEL_WASM` でそのパスを指す。
-- (`machine-copy-to` / `machine-copy-from` を使うなら) go-linux のゲスト側のプログラム
-  `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。
+- SBCL (tested with 2.6). Other implementations are not supported.
+- The kernel: unkernel's `unkernel-up.wasm`, the one go-linux uses. It is not in this repository. Point the
+  environment variable `UNKERNEL_WASM` at it.
+- For `machine-copy-to` / `machine-copy-from`: go-linux's guest program `internal/hostprog/guest.linux-arm64`. Point
+  the environment variable `GO_LINUX_GUEST_END` at it.
 
-カーネルの関数は初めて使われたときに翻訳・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
-カーネルと翻訳器の版ごと) に置く。最初の起動は数分かかり、2回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる。
+The kernel's functions are translated and compiled when first used, and kept in the user's cache
+(`~/.cache/cl-linux/kernel/`, one directory per kernel and translator version). The first boot takes minutes; later
+ones are fast. `CL_LINUX_CACHE` sets another place.
 
-## 入れ方
+## Installation
 
-Roswell:
+With Roswell:
 
 ```sh
-ros install <owner>/cl-linux
+ros install kawakami-o3/cl-linux
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
 ```
 
-Quicklisp (`local-projects` に置く):
+With Quicklisp (in `local-projects`):
 
 ```sh
-git clone https://github.com/<owner>/cl-linux ~/quicklisp/local-projects/cl-linux
+git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-linux
 ```
 
 ```lisp
 (ql:quickload :cl-linux)
 ```
 
-## 配置
+## Layout
 
-| パス | 内容 |
+| Path | Contents |
 |---|---|
-| `cl-linux.asd` | システムの定義 |
-| `src/wasm.lisp` `translate.lisp` `rt.lisp` | wasm の読み込みと Common Lisp への翻訳、実行時のヘルパー |
-| `src/host.lisp` | カーネルのホスト (WASI の import、カーネルタスクのスレッド、割り込み、ブロックデバイス、vsock のデバイス) |
-| `src/vsock.lisp` `session.lisp` | vsock とセッション (go-linux の `internal/vsock`、`internal/session` と同じ取り決め) |
-| `src/linux.lisp` `tar.lisp` | 公開 API と tar |
-| `tests/` | テスト (go-linux の同名のテストと同じ確認) |
-| `bench/` | 計測 |
-| `scripts/` | 開発用: リポジトリから読み込む、コアを作る、コンソールで起動する |
-| `tools/` | テスト用の道具 (Go) |
-| `roswell/` | Roswell のスクリプト (`cl-linux` コマンド) |
+| `cl-linux.asd` | The system definition |
+| `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
+| `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
+| `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
+| `src/linux.lisp` `tar.lisp` | The public API, and tar |
+| `tests/` | Tests (the same checks as go-linux's tests of the same names) |
+| `bench/` | Benchmarks |
+| `scripts/` | For development: load from the repository, build a core, boot on the console |
+| `tools/` | Helpers for the tests (Go) |
+| `roswell/` | The Roswell script (the `cl-linux` command) |
 
-## テスト
+## Tests
 
 ```sh
 export UNKERNEL_WASM=/path/to/unkernel-up.wasm
-# カーネルを起動しないもの
+# Without booting the kernel
 sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
-sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # go が要る
-# ゲストでプログラムを動かす
+sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # needs go
+# Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 ```
 
-キャッシュの関数を読み込んだコアを作ると、起動が速くなる:
+A core with the cached functions loaded boots faster:
 
 ```sh
 CORE_OUT=kernel.core sbcl --non-interactive --load scripts/load.lisp --load scripts/build-core.lisp
 EXEC_TEST=base sbcl --core kernel.core --non-interactive --load tests/exec-test.lisp
 ```
 
-## ライセンス
+## License
 
-次のどちらかを選んで使える。
+Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-このリポジトリへの貢献は、特に断りがない限り、上の二つのライセンスの下で出されたものとする。
+at your option.
 
-go-linux のライセンスと、同梱しないもの (カーネルは GPL-2.0-or-later) の扱いは
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) にある。
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as
+defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+go-linux's license, and what this repository does not include (the kernel is GPL-2.0-or-later), are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

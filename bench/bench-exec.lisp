@@ -1,13 +1,15 @@
-;;;; go-linux の BenchmarkExec と同じ計測: 起動したマシン (BOOT_DISKS のイメージ) で `true` を繰り返し動かす。
-;;;; EXEC_BENCH_N 回 (既定 200) の平均。go-linux の BenchmarkBootToFirstExec と同じく、起動から最初の true の結果を経て
-;;;; 止めるまでを EXEC_BENCH_BOOTS 回 (既定 10) 繰り返した平均も出す。
+;;;; Same measurement as go-linux's BenchmarkExec: run `true` repeatedly on a started machine (the BOOT_DISKS
+;;;; image). The average over EXEC_BENCH_N runs (default 200). Like go-linux's BenchmarkBootToFirstExec, it
+;;;; also reports the average of EXEC_BENCH_BOOTS rounds (default 10) of booting, getting the result of the
+;;;; first true, and stopping.
 ;;;; sbcl --core kernel.core --non-interactive --load bench/bench-exec.lisp
 (in-package :cl-linux)
 (let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
   (when (and spec (plusp (length spec))) (attach-disks spec)))
 (instantiate (default-wasm) (default-cache))
 (setf *console* (make-broadcast-stream))
-;; BootToFirstExec: 起動 → 最初の true → 止める、を EXEC_BENCH_BOOTS 回 (既定 10) の平均 (go-linux の New〜Close)
+;; BootToFirstExec: boot -> first true -> stop, averaged over EXEC_BENCH_BOOTS rounds (default 10) (go-linux's
+;; New..Close)
 (let ((boots (parse-integer (or (sb-ext:posix-getenv "EXEC_BENCH_BOOTS") "10"))) (t0 (now-seconds)))
   (dotimes (i boots)
     (unless (zerop i)
