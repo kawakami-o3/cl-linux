@@ -1830,6 +1830,67 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                  (b (machine-run m '("sh" "-c" "head -c 16 /dev/urandom | od -An -tx1") :output :string)))
              (and (> (length a) 30) (string/= a b))))))
 
+;;; ---- kwemu's JIT (M5) ----
+
+(defparameter *jit-workloads*
+  ;; go-linux's jit_test.go: programs whose output depends only on themselves
+  '(("shell arithmetic" "i=0; s=0; while [ $i -lt 20000 ]; do s=$(( (s * 31 + i) % 1000003 )); i=$((i+1)); done; echo $s")
+    ("sort" "seq 1 30000 | awk '{ print ($1 * 7919) % 100003 }' | sort -n | md5sum")
+    ("sha256" "dd if=/dev/zero bs=64k count=64 2>/dev/null | tr '\\0' 'a' | sha256sum")
+    ("awk" "awk 'BEGIN { s = 0; for (i = 0; i < 100000; i++) { s = (s + i * i) % 2147483647; if (i % 10 == 0) x = x i % 10 } print s, length(x) }'")
+    ("gzip" "seq 1 50000 | gzip -c | gzip -dc | md5sum; seq 1 50000 | gzip -c | wc -c")
+    ("text" "seq 1 20000 | sed 's/1/one/g' | grep -c one; seq 1 5000 | tr '0-9' 'a-j' | sort -r | head -3 | od -c | md5sum")
+    ("files" "mkdir -p /tmp/d && i=0; while [ $i -lt 200 ]; do echo $i > /tmp/d/f$i; i=$((i+1)); done; cat /tmp/d/* | sort -n | tail -1; ls /tmp/d | wc -l; rm -r /tmp/d")))
+
+(defun run-jit-workloads (m)
+  (loop for (nil script) in *jit-workloads* collect (machine-run m (list "sh" "-c" script) :output :string)))
+
+(deftest test-jit-prints-what-the-interpreter-does "jit"
+  (let ((plain (with-test-machine (m) (run-jit-workloads m))))
+    (with-test-machine (m :jit t)
+      ;; Twice: the second run is the one that meets the compiled code
+      (let* ((first (run-jit-workloads m)) (second (run-jit-workloads m)) (stats (machine-jit-stats m)))
+        (loop for (name) in *jit-workloads* for p in plain for a in first for b in second
+              do (check (format nil "~a: the same with the JIT" name) (and (string= p a) (string= p b))))
+        (check (format nil "modules were compiled and installed ~s" stats)
+               (and (plusp (getf stats :installed)) (zerop (getf stats :refused)))))))
+  (with-test-machine (m)
+    (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))
+
+(defun wasm-module (body)
+  "A module of the form kwemu's JIT makes, f's body (after its locals) the octets body."
+  (let ((code (append '(0) body '(#x0b))))
+    (coerce (append '(0 #x61 #x73 #x6d 1 0 0 0)
+                    '(1 9 1 #x60 4 #x7e #x7e #x7e #x7e 1 #x7e)                      ; (i64 i64 i64 i64) -> i64
+                    '(2 15 1 3 #x65 #x6e #x76 6 #x6d #x65 #x6d #x6f #x72 #x79 2 0 0) ; env.memory, 32-bit
+                    '(3 2 1 0)
+                    '(7 5 1 1 #x66 0 0)                                              ; export f
+                    (list 10 (+ 2 (length code)) 1 (length code)) code)
+            '(vector (unsigned-byte 8)))))
+
+(deftest test-jit-takes-only-modules-of-its-form "jit"
+  (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
+    (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22))))
+  (check "a call is refused: its index would name a kernel function"
+         (null (jit-module-form (wasm-module '(#x20 0 #x20 0 #x20 0 #x20 0 #x10 0)))))
+  (check "a global is refused" (null (ignore-errors (jit-module-form (wasm-module '(#x23 0))))))
+  (check "bytes that are no module are refused, not an error"
+         (null (handler-case (jit-module-form (make-array 40 :element-type '(unsigned-byte 8) :initial-element 7))
+                 (error () nil))))
+  (with-test-machine (m :jit t)
+    (machine-run m '("true"))
+    (let* ((n (length cl-linux.kernel::**table**)) (slot (1- n)))
+      (check "only kwemu's slots, the table's last 1024, are taken"
+             (and (jit-slot-usable-p (- n 1024)) (jit-slot-usable-p (1- n))
+                  (not (jit-slot-usable-p (- n 1025))) (not (jit-slot-usable-p n))
+                  (= (jit-host-compile 0 100 (- n 2000) 0) -1)))
+      (let ((stub (sb-thread:with-mutex (*jit-lock*) (jit-slot-stub (jit-slot-of slot)))))
+        (setf (svref cl-linux.kernel::**table** slot) #'identity)
+        (jit-host-free slot)
+        (check "a free puts back kwemu's stub, compiled (not the stub that compiles itself on its first call)"
+               (and (eq (svref cl-linux.kernel::**table** slot) stub)
+                    (gethash (gethash slot *slot-funcs*) *compiled*)))))))
+
 ;;; ---- console (M3) ----
 
 (defclass collecting-octet-stream (octet-stream)

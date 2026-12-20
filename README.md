@@ -77,8 +77,16 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - The guest's files from the host: `machine-fs` gives an object with the `fs-*` methods, which works on the guest's
   files in place, as root.
 - Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
+- A JIT (`new-machine :jit t`, go-linux's `RegionJIT`): the kernel's interpreter of the guest's code hands hot code
+  over as small wasm modules, which go through the same translator as the kernel and SBCL's `compile`, on threads
+  of their own while the guest goes on. Once compiled, a shell loop runs 1.8 times as fast, `sort` 1.9 times and
+  `sha256sum` 5 times; the first run, while it compiles, is faster too. Compiled modules are kept in the process
+  for later machines; `machine-jit-stats` says what it did. While such a machine runs, the garbage collector runs
+  less often (`bytes-consed-between-gcs` is raised to a quarter of the heap, at most 1 GiB, and set back when it
+  ends): each compile makes tens of megabytes of garbage.
 
-Not yet: the guest's own network (to the outside), Linux hosts for host directories, OCI images, snapshots, a JIT.
+Not yet: the guest's own network (to the outside), Linux hosts for host directories, OCI images, snapshots, a JIT
+that translates the guest's code directly (go-linux's `BasicBlockJIT`).
 
 ## Requirements
 
@@ -120,6 +128,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `cl-linux.asd` | The system definition |
 | `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
+| `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
@@ -148,7 +157,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # The public API (machines, Cmd, Exec, copying, terminals, mounts, host programs, machine-fs); copying, host
-# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api,connect,console picks groups (console's terminal tests need a pseudo-terminal, and are skipped where none can be opened); LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api,connect,console,robust,jit picks groups (console's terminal tests need a pseudo-terminal, and are skipped where none can be opened); LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

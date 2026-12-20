@@ -78,8 +78,14 @@
 - ホストからゲストのファイル: `machine-fs` が `fs-*` のメソッドを持つオブジェクトを返す。ゲストのファイルをその場で、
   root として読み書きする。
 - 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
+- JIT (`new-machine :jit t`、go-linux の `RegionJIT`): カーネルの中のゲストのコードの解釈器が、熱いコードを
+  小さな wasm のモジュールにして渡してくる。カーネルと同じ翻訳器と SBCL の `compile` で、ゲストを止めずに別の
+  スレッドでコンパイルする。コンパイルの後は、shell のループ 1.8 倍、`sort` 1.9 倍、`sha256sum` 5 倍の速さ。
+  コンパイル中の 1 回目も、JIT なしより速い。コンパイルしたモジュールはプロセスの中で次のマシンにも使う。
+  `machine-jit-stats` で数が見られる。このマシンが動く間は GC の間隔を広げる (`bytes-consed-between-gcs` を
+  ヒープの 1/4、最大 1 GiB に。終わったら戻す)。1 回のコンパイルが数十 MB のごみを出すため。
 
-まだないもの: ゲスト自身のネットワーク (外への通信)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
+まだないもの: ゲスト自身のネットワーク (外への通信)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、ゲストのコードを直接訳す JIT (go-linux の `BasicBlockJIT`)。
 
 ## 要るもの
 
@@ -148,7 +154,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # 公開 API (マシン、Cmd、Exec、コピー、端末、マウント、ホストのプログラム、machine-fs)。コピー、ホストのプログラム、
-# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api,connect,console でグループを選ぶ (console の端末のテストは疑似端末を要し、開けないところでは飛ばす)。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api,connect,console,robust,jit でグループを選ぶ (console の端末のテストは疑似端末を要し、開けないところでは飛ばす)。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 
