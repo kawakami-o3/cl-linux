@@ -471,6 +471,245 @@
       (bpipe-close-write keys)
       (check "the shell has job control" (not (search "job control" (obuf-string screen)))))))
 
+;;; ---- mount_test.go, hostdir_test.go, machine_errors_test.go: mounts ----
+
+(defvar *temp-dirs* nil)
+
+(defun temp-dir (name)
+  "A new empty directory, removed when the tests end."
+  (let ((path (format nil "~a/linux-test-~d-~a-~d/" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp"))
+                      (sb-posix:getpid) name (length *temp-dirs*))))
+    (ensure-directories-exist path)
+    (push path *temp-dirs*)
+    (string-right-trim "/" path)))
+
+(defun host-file (dir name content &optional (perm #o644))
+  (let ((path (format nil "~a/~a" dir name)))
+    (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+      (write-string content out))
+    (sb-posix:chmod path perm)
+    path))
+
+(defun host-content (path)
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8))))
+      (read-sequence v in)
+      (from-utf8 v))))
+
+(defun host-names (dir)
+  "The names in a host directory."
+  (sort (mapcar (lambda (p) (car (last (pathname-directory (uiop:ensure-directory-pathname p)))))
+                (append (uiop:directory-files (uiop:ensure-directory-pathname dir))
+                        (uiop:subdirectories (uiop:ensure-directory-pathname dir))))
+        #'string<))
+
+(defun sh (m script)
+  "Run a shell script in the guest: its standard output; a check fails unless it exits with code 0."
+  (let ((r (machine-exec m (list "sh" "-c" script) :timeout 300)))
+    (unless (zerop (exec-result-exit-code r))
+      (incf *fails*)
+      (format t "~&FAIL ~a: exit code ~d, stderr ~s~%" script (exec-result-exit-code r) (exec-result-stderr r)))
+    (exec-result-stdout r)))
+
+(defmacro with-host-dir ((d path) &body body)
+  `(let ((,d (open-host-dir ,path)))
+     (unwind-protect (progn ,@body) (host-dir-close ,d))))
+
+;;; A read-only file system in memory, as fstest.MapFS: names to (data . mode) or (:dir . mode); the directories of
+;;; a name are there without being named.
+(defclass map-fs () ((files :initarg :files :accessor map-files)))
+
+(defun map-fs (&rest names-and-contents)
+  (let ((h (make-hash-table :test 'equal)))
+    (loop for (name content) on names-and-contents by #'cddr
+          do (setf (gethash name h) (cons (utf8 content) #o644)))
+    (make-instance 'map-fs :files h)))
+
+(defun map-dir-p (fs name)
+  (or (string= name ".")
+      (let ((e (gethash name (map-files fs)))) (and e (eq (car e) :dir)))
+      (loop for k being the hash-keys of (map-files fs)
+            thereis (and (> (length k) (length name)) (string= name k :end2 (length name))
+                         (char= (char k (length name)) #\/)))))
+
+(defmethod fs-stat ((fs map-fs) name)
+  (let ((e (gethash name (map-files fs))))
+    (cond ((and e (not (eq (car e) :dir)))
+           (make-file-info :name name :type :file :mode (cdr e) :size (length (car e))))
+          ((map-dir-p fs name) (make-file-info :name name :type :directory :mode #o755))
+          (t (fs-error :enoent)))))
+
+(defmethod fs-read-dir ((fs map-fs) name)
+  (unless (map-dir-p fs name) (fs-error :enoent))
+  (let ((prefix (if (string= name ".") "" (concatenate 'string name "/"))) (seen nil))
+    (loop for k being the hash-keys of (map-files fs)
+          do (when (and (> (length k) (length prefix)) (string= prefix k :end2 (length prefix)))
+               (let* ((rest (subseq k (length prefix))) (child (subseq rest 0 (position #\/ rest))))
+                 (pushnew child seen :test #'string=))))
+    (mapcar (lambda (child) (fs-stat fs (concatenate 'string prefix child))) seen)))
+
+(defmethod fs-open-file ((fs map-fs) name)
+  (let ((e (gethash name (map-files fs))))
+    (cond ((and e (not (eq (car e) :dir))) (copy-seq (car e)))
+          ((map-dir-p fs name) (fs-error :eisdir))
+          (t (fs-error :enoent)))))
+
+;;; A writable one, as the test's memFS: only the standard methods Mount.FS documents.
+(defclass mem-fs (map-fs) ((lock :initform (sb-thread:make-mutex :name "mem-fs") :reader mem-lock)))
+
+(defmacro with-mem ((fs) &body body) `(sb-thread:with-mutex ((mem-lock ,fs)) ,@body))
+
+(defmethod fs-stat ((fs mem-fs) name) (with-mem (fs) (call-next-method)))
+(defmethod fs-read-dir ((fs mem-fs) name) (with-mem (fs) (call-next-method)))
+(defmethod fs-open-file ((fs mem-fs) name) (with-mem (fs) (call-next-method)))
+(defmethod fs-write-file ((fs mem-fs) name octets perm)
+  (with-mem (fs) (setf (gethash name (map-files fs)) (cons (copy-seq octets) perm))))
+(defmethod fs-mkdir ((fs mem-fs) name perm)
+  (with-mem (fs) (setf (gethash name (map-files fs)) (cons :dir perm))))
+(defmethod fs-remove ((fs mem-fs) name) (with-mem (fs) (remhash name (map-files fs))))
+(defmethod fs-rename ((fs mem-fs) old new)
+  (with-mem (fs)
+    (let ((moved nil))
+      (maphash (lambda (k v)
+                 (when (or (string= k old)
+                           (and (> (length k) (length old)) (string= old k :end2 (length old))
+                                (char= (char k (length old)) #\/)))
+                   (push (cons k v) moved)))
+               (map-files fs))
+      (loop for (k . v) in moved
+            do (remhash k (map-files fs))
+               (setf (gethash (concatenate 'string new (subseq k (length old))) (map-files fs)) v)))))
+
+(defun mem-read (fs name)
+  (with-mem (fs) (let ((e (gethash name (map-files fs)))) (if (and e (not (eq (car e) :dir))) (str (car e)) ""))))
+
+(deftest test-host-dir-mount-reads-and-writes-the-host-directory "mount"
+  (let ((root (temp-dir "rw")))
+    (host-file root "hello.txt" (nl "from the host"))
+    (ensure-directories-exist (format nil "~a/sub/" root))
+    (with-host-dir (d root)
+      (with-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
+        (check "the guest reads the host's file" (string= (sh m "cat /mnt/host/hello.txt") (nl "from the host")))
+        (check "the guest lists the directory" (string= (sh m "ls /mnt/host") (nl "hello.txt" "sub")))
+        (sh m "cd /mnt/host &&
+		echo from the guest > sub/new.txt &&
+		echo more >> sub/new.txt &&
+		mkdir -p deep/er &&
+		mv hello.txt deep/er/moved.txt &&
+		ln -s moved.txt deep/er/link &&
+		chmod 600 sub/new.txt &&
+		cat deep/er/link")
+        (check "the host sees the guest's file" (string= (host-content (format nil "~a/sub/new.txt" root)) (nl "from the guest" "more")))
+        (check "the host sees the guest's mode"
+               (= (logand #o777 (sb-posix:stat-mode (sb-posix:stat (format nil "~a/sub/new.txt" root)))) #o600))
+        (check "the renamed file" (string= (host-content (format nil "~a/deep/er/moved.txt" root)) (nl "from the host")))
+        (check "the link's target" (string= (sb-posix:readlink (format nil "~a/deep/er/link" root)) "moved.txt"))
+        (sh m "rm -r /mnt/host/deep /mnt/host/sub")
+        (check "after rm -r the host directory is empty" (null (host-names root)))
+        ;; A large file crosses many messages in both directions.
+        (sh m "dd if=/dev/urandom of=/tmp/big bs=1024 count=3000 2>/dev/null && cp /tmp/big /mnt/host/big && cmp /tmp/big /mnt/host/big")
+        (check "the large file on the host" (= (sb-posix:stat-size (sb-posix:stat (format nil "~a/big" root))) (* 3000 1024)))))))
+
+(deftest test-host-dir-mount-keeps-the-guest-inside-the-directory "mount"
+  (let* ((outside (temp-dir "outside"))
+         (root (format nil "~a/shared" outside)))
+    (host-file outside "secret" "host secret")
+    (ensure-directories-exist (format nil "~a/" root))
+    ;; Links out of the directory, made on the host and by the guest.
+    (sb-posix:symlink (format nil "~a/secret" outside) (format nil "~a/absolute" root))
+    (sb-posix:symlink ".." (format nil "~a/up" root))
+    (with-host-dir (d root)
+      (with-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
+        (dolist (script '("cat /mnt/host/absolute" "cat /mnt/host/up/secret" "cat /mnt/host/../secret"
+                          "ln -s ../secret /mnt/host/mine && cat /mnt/host/mine"))
+          (let ((r (machine-exec m (list "sh" "-c" script) :timeout 120)))
+            (check (format nil "~a does not reach the host's file" script)
+                   (and (/= 0 (exec-result-exit-code r)) (not (search "host secret" (exec-result-stdout r)))))))))))
+
+(deftest test-read-only-mount-refuses-changes "mount"
+  (let ((root (temp-dir "ro")))
+    (host-file root "file" "kept")
+    (with-host-dir (d root)
+      (with-machine (m :mounts (list (make-mount :path "/ro" :fs d :read-only t)))
+        (check "the guest reads" (string= (sh m "cat /ro/file") "kept"))
+        (dolist (script '("echo x > /ro/file" "echo x > /ro/new" "rm /ro/file" "mkdir /ro/dir" "mv /ro/file /ro/other"))
+          (check (format nil "~a fails on a read-only mount" script)
+                 (/= 0 (exec-result-exit-code (machine-exec m (list "sh" "-c" script) :timeout 120)))))))
+    (check "the host file is kept" (string= (host-content (format nil "~a/file" root)) "kept"))
+    (check "the host directory is unchanged" (equal (host-names root) '("file")))))
+
+(deftest test-iofs-mount-is-read-only-without-write-methods "mount"
+  (with-machine (m :mounts (list (make-mount :path "/data" :fs (map-fs "a.txt" (nl "alpha") "dir/b.txt" (nl "beta")))))
+    (check "the guest sees the file system"
+           (string= (sh m "cat /data/a.txt /data/dir/b.txt && ls /data") (nl "alpha" "beta" "a.txt" "dir")))
+    (let ((r (machine-exec m '("sh" "-c" "echo x > /data/new") :timeout 120)))
+      (check "a write fails as read-only"
+             (and (/= 0 (exec-result-exit-code r)) (search "Read-only" (exec-result-stderr r)))))))
+
+(deftest test-iofs-mount-writes-through-standard-methods "mount"
+  (let ((fs (make-instance 'mem-fs :files (make-hash-table :test 'equal))))
+    (fs-write-file fs "seed.txt" (utf8 (nl "seed")) #o644)
+    (with-machine (m :mounts (list (make-mount :path "/work" :fs fs)))
+      (sh m "cd /work &&
+		echo one > out.txt && echo two >> out.txt &&
+		echo more >> seed.txt &&
+		mkdir d && mv out.txt d/moved.txt &&
+		dd if=/dev/urandom of=/tmp/big bs=1024 count=600 2>/dev/null && cp /tmp/big big && cmp /tmp/big big")
+      (check "the moved file" (string= (mem-read fs "d/moved.txt") (nl "one" "two")))
+      (check "the appended file" (string= (mem-read fs "seed.txt") (nl "seed" "more")))
+      (check "the large file" (= (length (with-mem (fs) (car (gethash "big" (map-files fs))))) (* 600 1024)))
+      ;; A file renamed while the guest has it open keeps its new name.
+      (sh m "cd /work && exec 3> held.txt && echo a >&3 && mv held.txt renamed.txt && echo b >&3 && exec 3>&- && test ! -e held.txt")
+      (check "a file renamed while open" (string= (mem-read fs "renamed.txt") (nl "a" "b")))
+      (sh m "rm /work/renamed.txt && test ! -e /work/renamed.txt"))))
+
+(deftest test-mount-policy-is-validated-before-boot "mount"
+  (let ((fs (map-fs)))
+    (loop for (name mounts) in (list (list "relative path" (list (make-mount :path "mnt" :fs fs)))
+                                     (list "root" (list (make-mount :path "/" :fs fs)))
+                                     (list "no fs" (list (make-mount :path "/mnt")))
+                                     (list "twice" (list (make-mount :path "/mnt" :fs fs) (make-mount :path "/mnt/" :fs fs))))
+          do (let ((m nil))
+               (check (format nil "New refuses ~a" name)
+                      (handler-case (progn (setf m (boot-machine :mounts mounts)) nil)
+                        (linux-error () t)))
+               (when m (machine-close m))))))
+
+(deftest test-new-reports-a-mount-the-guest-cannot-make "mount"
+  ;; A file of the base system, where no directory can be.
+  (let ((m nil))
+    (let ((e (handler-case (progn (setf m (boot-machine :mounts (list (make-mount :path "/etc/passwd" :fs (map-fs))))) nil)
+               (linux-error (e) e))))
+      (when m (machine-close m))
+      (check "a mount at a file fails New with the tool's exit"
+             (and e (loop for c = e then (linux-error-cause c) while c
+                          thereis (and (typep c 'exit-error) (/= 0 (exit-error-code c)))))))))
+
+(deftest test-host-dir-is-an-fs-of-its-directory "mount"
+  (let ((root (temp-dir "iofs")))
+    (ensure-directories-exist (format nil "~a/sub/" root))
+    (host-file root "sub/file" (nl "on the host"))
+    (with-host-dir (d root)
+      ;; In place of fstest.TestFS: what fs-stat, fs-read-dir and fs-open-file say of each name agrees.
+      (let ((top (fs-read-dir d ".")) (sub (fs-read-dir d "sub")) (file (fs-stat d "sub/file")))
+        (check "the root lists sub as a directory"
+               (equal (mapcar (lambda (i) (list (file-info-name i) (file-info-type i))) top) '(("sub" :directory))))
+        (check "sub lists file" (equal (mapcar #'file-info-name sub) '("file")))
+        (check "the listing and stat agree"
+               (equalp (list (file-info-type (first sub)) (file-info-size (first sub)) (file-info-mode (first sub)))
+                       (list (file-info-type file) (file-info-size file) (file-info-mode file))))
+        (check "the content and the size agree"
+               (let ((content (with-open-stream (in (fs-open-file d "sub/file"))
+                                (let ((v (make-array 64 :element-type '(unsigned-byte 8))))
+                                  (subseq v 0 (read-sequence v in))))))
+                 (and (string= (str content) (nl "on the host")) (= (length content) (file-info-size file)))))
+        (check "stat of the directory" (eq (file-info-type (fs-stat d "sub")) :directory))
+        (check "a name that is not an io/fs name is refused" (failure (fs-stat d "/sub")))))
+    (check "a directory that is not there cannot be opened"
+           (error-is (failure (open-host-dir (format nil "~a/absent" root))) :not-exist))))
+
+(dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
+
 (format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)
 (sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)

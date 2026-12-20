@@ -434,6 +434,19 @@
 (defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil))
 
 (defvar *parked* (make-hash-table :synchronized t) "Tasks waiting to be switched to")
+
+(defparameter *switch-spin-us* 200
+  "Microseconds a task that gave up the CPU watches for its turn before it sleeps. Waking a sleeping thread takes
+   macOS tens of microseconds, and work that crosses the host and the guest (a 9p read, say) switches between the
+   same few tasks every few microseconds.")
+
+(defun wait-turn (sem)
+  "Wait until sem is signaled: watch it for a while first, then sleep."
+  (let ((until (+ (get-internal-real-time)
+                  (* *switch-spin-us* (/ internal-time-units-per-second 1000000)))))
+    (loop until (or (plusp (sb-thread:semaphore-count sem)) (> (get-internal-real-time) until))
+          do (dotimes (i 32) (sb-ext:spin-loop-hint))))
+  (sb-thread:wait-on-semaphore sem))
 (defvar *from* 0 "The task that most recently gave up the CPU")
 (defvar *self* nil "The task this thread runs (bound per thread)")
 (defvar *switches* 0)
@@ -551,7 +564,7 @@
           (sb-thread:signal-semaphore (task-sem nt))))
     (when (/= prev-dead 0)
       (error 'stack-dropped))
-    (sb-thread:wait-on-semaphore (task-sem self))
+    (wait-turn (task-sem self))
     (incf *handoff-total* (- (get-internal-real-time) *handoff-at*))
     (when (or (task-dropped self) *result*)
       (error 'stack-dropped))

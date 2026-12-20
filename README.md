@@ -4,7 +4,8 @@ English | [日本語](README.ja.md)
 
 A Common Lisp (SBCL) port of [go-linux](https://github.com/goccy/go-linux). It translates a Linux kernel (the wasm
 build of [unkernel](https://github.com/pithings/unkernel)) to Common Lisp and runs it inside an SBCL process. You can
-run programs in the guest, get their standard output, standard error and exit status, and copy files in and out.
+run programs in the guest, get their standard output, standard error and exit status, copy files in and out, and
+mount host directories.
 
 ```lisp
 (let ((m (cl-linux:new-machine)))
@@ -12,6 +13,14 @@ run programs in the guest, get their standard output, standard error and exit st
     (cl-linux:machine-close m)))
 ;; => #S(CL-LINUX:EXEC-RESULT :STDOUT "Linux aarch64
 ;;    " :STDERR "" :EXIT-CODE 0 :SIGNAL 0)
+```
+
+```lisp
+(let* ((dir (cl-linux:open-host-dir "/tmp/shared"))
+       (m (cl-linux:new-machine :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))))
+  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest"))
+    (cl-linux:machine-close m)
+    (cl-linux:host-dir-close dir)))
 ```
 
 **Early development.** The API will change.
@@ -23,9 +32,12 @@ run programs in the guest, get their standard output, standard error and exit st
 - Programs: `machine-exec` (runs a program to its end and returns its output) and `machine-command` / `cmd-*` (in the
   shape of os/exec's Cmd: pipes, signals, Stop, terminals).
 - Files: `machine-copy-to` / `machine-copy-from` (tar archives, as docker cp).
+- Mounts: a host directory (`open-host-dir`, macOS hosts only) or any Lisp object with `fs-*` methods, seen by the
+  guest at a path of its own (`new-machine :mounts`), served over 9P. The guest cannot leave a host directory,
+  through `..` or through a symbolic link.
 - Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
 
-Not yet: networking, mounting host directories, host programs, OCI images, snapshots, a JIT.
+Not yet: networking, host programs, reading the guest's files from the host (`FS`), Linux hosts for host directories, OCI images, snapshots, a JIT.
 
 ## Requirements
 
@@ -67,6 +79,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
+| `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
 | `scripts/` | For development: load from the repository, build a core, boot on the console |
@@ -82,10 +95,12 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # needs go
+sbcl --non-interactive --load scripts/load.lisp --load tests/p9-test.lisp
+sbcl --non-interactive --load scripts/load.lisp --load tests/hostfs-test.lisp
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
-# The public API (machines, Cmd, Exec, copying, terminals); copying needs GO_LINUX_GUEST_END.
-# LINUX_TEST=exec,copy picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# The public API (machines, Cmd, Exec, copying, terminals, mounts); copying needs GO_LINUX_GUEST_END.
+# LINUX_TEST=exec,copy,mount picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

@@ -146,7 +146,8 @@
   (fwd-cnt 0) (fwd-cnt-sent 0) (peer-send-done nil)
   ;; send: the guest's credit
   (tx-cnt 0) (peer-buf-alloc 0) (peer-fwd-cnt 0) (peer-recv-done nil) (send-done nil) (closed nil)
-  (read-deadline nil) (write-deadline nil))
+  (read-deadline nil) (write-deadline nil)
+  (waiters 0 :type fixnum)) ; threads in vc-wait
 
 (defun vsock-host-close (h)
   "Reset all connections and refuse new ones."
@@ -174,7 +175,15 @@
 
 (defun vc-wait (c &optional until)
   "Wait on c's condition variable (call with c's lock held)."
-  (timed-wait (vc-q c) (vc-lock c) until))
+  (incf (vc-waiters c))
+  (unwind-protect (timed-wait (vc-q c) (vc-lock c) until)
+    (decf (vc-waiters c))))
+
+(declaim (inline vc-wake))
+(defun vc-wake (c)
+  "Wake c's waiters (call with c's lock held). Only when there are any: SBCL's broadcast is a system call on
+   macOS even when no thread waits, and it would be made for every packet."
+  (when (plusp (vc-waiters c)) (sb-thread:condition-broadcast (vc-q c))))
 
 (defun vsock-dial (h guest-port &key timeout)
   "Connect to a port the guest listens on. Waits for the driver to come up and for the guest to respond.
@@ -269,7 +278,7 @@
   "End the connection with err and wake up waiters (call with c's lock held). The first reason is kept."
   (unless (vc-err c) (setf (vc-err c) err))
   (setf (vc-connected c) t)
-  (sb-thread:condition-broadcast (vc-q c)))
+  (vc-wake c))
 
 (defun vc-handle (c hdr payload)
   "Receive one packet for the connection. True if the connection has ended and can be forgotten."
@@ -301,7 +310,7 @@
                (vc-fail c :eof)
                (return-from vc-handle t)))
             ((= op +vs-credit-request+) (vc-send c +vs-credit-update+ 0 nil))))
-    (sb-thread:condition-broadcast (vc-q c))
+    (vc-wake c)
     nil))
 
 (defun vsock-read (c buf &key (start 0) (end (length buf)))
@@ -363,7 +372,7 @@
     (when (or (vc-closed c) (vc-send-done c)) (vsock-fail-with :closed))
     (setf (vc-send-done c) t)
     (unless (vc-err c) (vc-send c +vs-shutdown+ +vs-shutdown-send+ nil))
-    (sb-thread:condition-broadcast (vc-q c))
+    (vc-wake c)
     t))
 
 (defun vsock-close (c)
@@ -375,7 +384,7 @@
       (setf (vc-closed c) t
             alive (null (vc-err c)))
       (when alive (vc-send c +vs-shutdown+ (logior +vs-shutdown-receive+ +vs-shutdown-send+) nil))
-      (sb-thread:condition-broadcast (vc-q c)))
+      (vc-wake c))
     (if alive
         (spawn
          (lambda ()
@@ -403,4 +412,4 @@
   (sb-thread:with-mutex ((vc-lock c))
     (when read-p (setf (vc-read-deadline c) read))
     (when write-p (setf (vc-write-deadline c) write))
-    (sb-thread:condition-broadcast (vc-q c))))
+    (vc-wake c)))
