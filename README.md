@@ -36,6 +36,19 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 ;; ", NIL, 0
 ```
 
+```lisp
+;; A server of the guest, from the host: a Lisp stream to it, and its port published on the host
+(cl-linux:with-machine (m)
+  (cl-linux:machine-run m '("sh" "-c" "nc -lk -p 8080 -e sh -c 'read l; echo \"guest heard: $l\"' &"))
+  (cl-linux:machine-wait-for m "tcp" "127.0.0.1:8080" :timeout 10)
+  (cl-linux:with-guest-connection (c m "tcp" "127.0.0.1:8080")
+    (format c "hello~%")
+    (finish-output c)
+    (read-line c))                      ; => "guest heard: hello"
+  (cl-linux:with-published-port (p m "tcp" "127.0.0.1:0" "127.0.0.1:8080")
+    (cl-linux:published-port-port p)))  ; `echo hi | nc 127.0.0.1 <port>` reaches the guest
+```
+
 **Early development.** The API will change.
 
 ## What it does
@@ -46,6 +59,9 @@ host directories, run Lisp functions as programs of the guest, and read and writ
   failing exit status signals `exit-error` with the restarts `continue`, `use-value` and `retry`), `machine-exec`
   (the result as a structure, as go-linux's Exec), and `machine-command` / `cmd-*` (in the shape of os/exec's Cmd:
   pipes and Lisp streams to standard input and output, signals, Stop, terminals).
+- Connections: `machine-dial` gives a Lisp stream to an address of the guest (tcp, unix; udp with `datagram-send` /
+  `datagram-receive`), `machine-wait-for` waits for a server of the guest, and `machine-publish` makes an address of
+  the guest reachable on the host (as `docker run -p`). The machine needs no network for any of them.
 - Lisp forms: `with-machine`, `with-host-dir`, `with-machine-fs`, `with-guest-file` and `with-open-guest-file`
   close what they open however their body is left; the library's objects print what they are at the REPL.
 - Files: `machine-copy-to` / `machine-copy-from` (tar archives, as docker cp).
@@ -59,7 +75,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
   files in place, as root.
 - Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
 
-Not yet: networking, Linux hosts for host directories, OCI images, snapshots, a JIT.
+Not yet: the guest's own network (to the outside), Linux hosts for host directories, OCI images, snapshots, a JIT.
 
 ## Requirements
 
@@ -103,6 +119,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
 | `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
+| `src/connect.lisp` | Connections to the guest's servers and published ports (go-linux's `forward.go`, `ready.go`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
@@ -125,7 +142,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # The public API (machines, Cmd, Exec, copying, terminals, mounts, host programs, machine-fs); copying, host
-# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api,connect picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

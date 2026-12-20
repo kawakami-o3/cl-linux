@@ -5,7 +5,7 @@
   :author "Hayato Mikami"
   :license "MIT OR Apache-2.0"
   :version "0.1.0"
-  :depends-on ((:require "sb-posix") (:require "sb-md5") "uiop")
+  :depends-on ((:require "sb-posix") (:require "sb-md5") (:require "sb-bsd-sockets") "uiop")
   :pathname "src/"
   :serial t
   :components ((:file "package")
@@ -20,4 +20,5 @@
                (:file "stream")
                (:file "p9")
                (:file "hostfs") (:file "hostprog")
+               (:file "connect")
                (:file "api")))

@@ -252,7 +252,20 @@
   (programs (make-hash-table :test 'equal))
   (running 0) (max-programs 32)
   (fs-waiters (make-hash-table :test 'equal))
-  (serving nil))
+  (serving nil)
+  ;; What machine-close closes too (published ports), and its lock
+  (closers nil) (closers-lock (sb-thread:make-mutex :name "machine closers")))
+
+(defun add-machine-closer (m fn)
+  "Have machine-close call fn (once the machine has stopped). False, and fn not kept, if the machine is closed."
+  (sb-thread:with-mutex ((machine-closers-lock m))
+    (unless (or (machine-closed m) (machine-ended m))
+      (push fn (machine-closers m))
+      t)))
+
+(defun remove-machine-closer (m fn)
+  (sb-thread:with-mutex ((machine-closers-lock m))
+    (setf (machine-closers m) (remove fn (machine-closers m)))))
 
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
@@ -342,6 +355,8 @@
         ;; Wait until the kernel task lets go (so the next new-machine need not wait)
         (wait-workers-idle)
         (setf (machine-ended m) *result*))))
+  (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m)) (shiftf (machine-closers m) nil)))
+    (ignore-errors (funcall fn)))
   nil)
 
 (defun machine-stopped-p (m) (and (machine-result m) t))

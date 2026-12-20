@@ -50,6 +50,16 @@
     `(closing (,f (open-guest-file ,process ,path (list ,@open-args)) close-guest-file-once)
        (closing (,s (guest-file-stream ,f) close) ,@body))))
 
+(defmacro with-guest-connection ((c m network address &rest args) &body body)
+  "Run body with c bound to a connection to address of the guest (machine-dial's arguments), and close it however
+   body is left."
+  `(closing (,c (machine-dial ,m ,network ,address ,@args) close) ,@body))
+
+(defmacro with-published-port ((p m network host-address guest-address) &body body)
+  "Run body with p bound to an address of the guest published on the host (machine-publish), and stop listening
+   however body is left."
+  `(closing (,p (machine-publish ,m ,network ,host-address ,guest-address) published-port-close) ,@body))
+
 ;;; ---- A Cmd's standard streams ----
 
 (defun cmd-stdin-stream (c)
@@ -253,6 +263,15 @@
 (defmethod print-object ((fs guest-fs) stream)
   (printing (fs stream)
     (format stream "~:[open~;closed~]" (guest-fs-closed fs))))
+
+(defmethod print-object ((c guest-connection) stream)
+  (printing (c stream)
+    (format stream "~a ~a~:[ closed~;~]" (guest-connection-network c) (guest-connection-address c) (open-stream-p c))))
+
+(defmethod print-object ((p published-port) stream)
+  (printing (p stream)
+    (format stream "~a ~a:~d -> ~a~:[~; closed~]" (published-port-network p) (published-port-host p)
+            (published-port-port p) (published-port-guest p) (published-port-closed p))))
 
 (defmethod print-object ((c child) stream)
   (printing (c stream)
