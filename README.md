@@ -4,8 +4,8 @@ English | [日本語](README.ja.md)
 
 A Common Lisp (SBCL) port of [go-linux](https://github.com/goccy/go-linux). It translates a Linux kernel (the wasm
 build of [unkernel](https://github.com/pithings/unkernel)) to Common Lisp and runs it inside an SBCL process. You can
-run programs in the guest, get their standard output, standard error and exit status, copy files in and out, and
-mount host directories.
+run programs in the guest, get their standard output, standard error and exit status, copy files in and out, mount
+host directories, run Lisp functions as programs of the guest, and read and write the guest's files from the host.
 
 ```lisp
 (let ((m (cl-linux:new-machine)))
@@ -23,6 +23,19 @@ mount host directories.
     (cl-linux:host-dir-close dir)))
 ```
 
+```lisp
+;; A Lisp function the guest runs as /usr/bin/greet: it works on the guest's files as the process that ran it.
+(let ((m (cl-linux:new-machine
+          :programs (list (cl-linux:make-program
+                           :path "/usr/bin/greet"
+                           :run (lambda (p)
+                                  (cl-linux:guest-file-write (cl-linux:process-stdout p)
+                                                             (format nil "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
+                                  0))))))
+  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z"))
+    (cl-linux:machine-close m)))
+```
+
 **Early development.** The API will change.
 
 ## What it does
@@ -35,16 +48,21 @@ mount host directories.
 - Mounts: a host directory (`open-host-dir`, macOS hosts only) or any Lisp object with `fs-*` methods, seen by the
   guest at a path of its own (`new-machine :mounts`), served over 9P. The guest cannot leave a host directory,
   through `..` or through a symbolic link.
+- Host programs: Lisp functions the guest runs as programs at paths of its own (`new-machine :programs`,
+  `make-program`). The function gets the guest process (`process-*`): its arguments, environment and standard files,
+  and the guest's files, child processes, pipes and connections, all as that process and with its permissions.
+- The guest's files from the host: `machine-fs` gives an object with the `fs-*` methods, which works on the guest's
+  files in place, as root.
 - Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
 
-Not yet: networking, host programs, reading the guest's files from the host (`FS`), Linux hosts for host directories, OCI images, snapshots, a JIT.
+Not yet: networking, Linux hosts for host directories, OCI images, snapshots, a JIT.
 
 ## Requirements
 
 - SBCL (tested with 2.6). Other implementations are not supported.
 - The kernel: unkernel's `unkernel-up.wasm`, the one go-linux uses. It is not in this repository. Point the
   environment variable `UNKERNEL_WASM` at it.
-- For `machine-copy-to` / `machine-copy-from`: go-linux's guest program `internal/hostprog/guest.linux-arm64`. Point
+- For `machine-copy-to` / `machine-copy-from`, host programs and `machine-fs`: go-linux's guest program `internal/hostprog/guest.linux-arm64`. Point
   the environment variable `GO_LINUX_GUEST_END` at it.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
@@ -80,6 +98,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
+| `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
 | `scripts/` | For development: load from the repository, build a core, boot on the console |
@@ -97,10 +116,11 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # needs go
 sbcl --non-interactive --load scripts/load.lisp --load tests/p9-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/hostfs-test.lisp
+GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load tests/hostprog-test.lisp
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
-# The public API (machines, Cmd, Exec, copying, terminals, mounts); copying needs GO_LINUX_GUEST_END.
-# LINUX_TEST=exec,copy,mount picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# The public API (machines, Cmd, Exec, copying, terminals, mounts, host programs, machine-fs); copying, host
+# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

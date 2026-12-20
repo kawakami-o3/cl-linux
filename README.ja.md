@@ -4,7 +4,8 @@
 
 [go-linux](https://github.com/goccy/go-linux) の Common Lisp (SBCL) 版。Linux カーネル
 ([unkernel](https://github.com/pithings/unkernel) の wasm) を Common Lisp に翻訳し、SBCL のプロセスの中で動かす。
-ゲストでプログラムを動かし、標準入出力と終了コードを受け取り、ファイルを出し入れし、ホストのディレクトリをマウントできる。
+ゲストでプログラムを動かし、標準入出力と終了コードを受け取り、ファイルを出し入れし、ホストのディレクトリをマウントし、Lisp の関数をゲストのプログラムとして動かし、
+ホストからゲストのファイルを読み書きできる。
 
 ```lisp
 (let ((m (cl-linux:new-machine)))
@@ -22,6 +23,19 @@
     (cl-linux:host-dir-close dir)))
 ```
 
+```lisp
+;; ゲストが /usr/bin/greet として動かす Lisp の関数。動かしたプロセスとして、ゲストのファイルを扱う。
+(let ((m (cl-linux:new-machine
+          :programs (list (cl-linux:make-program
+                           :path "/usr/bin/greet"
+                           :run (lambda (p)
+                                  (cl-linux:guest-file-write (cl-linux:process-stdout p)
+                                                             (format nil "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
+                                  0))))))
+  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z"))
+    (cl-linux:machine-close m)))
+```
+
 **開発の初期段階。** API は変わる。
 
 ## できること
@@ -34,16 +48,21 @@
 - マウント: ホストのディレクトリ (`open-host-dir`。ホストは macOS のみ) や `fs-*` のメソッドを持つ Lisp のオブジェクトを、
   ゲストの好きなパスに見せる (`new-machine :mounts`、9P)。ゲストは `..` でもシンボリックリンクでもホストのディレクトリの
   外へ出られない。
+- ホストのプログラム: Lisp の関数を、ゲストの好きなパスのプログラムとして動かす (`new-machine :programs`、
+  `make-program`)。関数はゲストのプロセス (`process-*`) を受け取り、引数・環境・標準入出力と、ゲストのファイル・
+  子プロセス・パイプ・接続を、そのプロセスとしてその権限で扱う。
+- ホストからゲストのファイル: `machine-fs` が `fs-*` のメソッドを持つオブジェクトを返す。ゲストのファイルをその場で、
+  root として読み書きする。
 - 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
 
-まだないもの: ネットワーク、ホストのプログラム、ホストからゲストのファイルを読む (`FS`)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
+まだないもの: ネットワーク、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
 
 ## 要るもの
 
 - SBCL (2.6 で確かめている)。ほかの処理系では動かない。
 - カーネル: go-linux が使う unkernel の `unkernel-up.wasm`。このリポジトリには入っていない。環境変数
   `UNKERNEL_WASM` でそのパスを指す。
-- (`machine-copy-to` / `machine-copy-from` を使うなら) go-linux のゲスト側のプログラム
+- (`machine-copy-to` / `machine-copy-from`、ホストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム
   `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに翻訳・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
@@ -78,6 +97,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/vsock.lisp` `session.lisp` | vsock とセッション (go-linux の `internal/vsock`、`internal/session` と同じ取り決め) |
 | `src/linux.lisp` `tar.lisp` | 公開 API と tar |
 | `src/p9.lisp` `hostfs.lisp` | 9P2000.L のファイルサーバ、ホストのディレクトリ、`fs-*` のファイルシステムとマウント (go-linux の `internal/p9`、`internal/hostfs`、`mount.go`) |
+| `src/hostprog.lisp` | ホストのプログラムと `machine-fs` (go-linux の `internal/hostprog`、`program.go`、`fs.go`) |
 | `tests/` | テスト (go-linux の同名のテストと同じ確認) |
 | `bench/` | 計測 |
 | `scripts/` | 開発用: リポジトリから読み込む、コアを作る、コンソールで起動する |
@@ -95,10 +115,11 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # go が要る
 sbcl --non-interactive --load scripts/load.lisp --load tests/p9-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/hostfs-test.lisp
+GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load tests/hostprog-test.lisp
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
-# 公開 API (マシン、Cmd、Exec、コピー、端末、マウント)。コピーには GO_LINUX_GUEST_END が要る。
-# LINUX_TEST=exec,copy,mount でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# 公開 API (マシン、Cmd、Exec、コピー、端末、マウント、ホストのプログラム、machine-fs)。コピー、ホストのプログラム、
+# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 
