@@ -14,6 +14,7 @@
                (:file "translate")
                (:file "vsock")
                (:file "host")
+               (:file "jit")
                (:file "session")
                (:file "tar")
                (:file "linux")

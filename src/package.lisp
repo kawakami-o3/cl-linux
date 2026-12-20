@@ -8,7 +8,7 @@
   (:shadow #:import)
   (:export
    ;; Machine
-   #:new-machine #:machine-close
+   #:new-machine #:machine-close #:machine-jit-stats
    #:make-mount #:mount #:mount-path #:mount-fs #:mount-read-only #:open-host-dir #:host-dir-close #:host-dir
    #:fs-stat #:fs-read-dir #:fs-open-file #:fs-read-link #:fs-write-file #:fs-mkdir #:fs-remove #:fs-rename
    #:fs-symlink #:fs-link #:fs-chmod #:fs-chtimes #:fs-error

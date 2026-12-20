@@ -145,8 +145,11 @@
       v)))
 
 (defun read-module (path)
-  (let* ((bytes (read-file-octets path))
-         (r (make-rd bytes))
+  (read-module-octets (read-file-octets path)))
+
+(defun read-module-octets (bytes)
+  "Parse a wasm module from a vector of octets."
+  (let* ((r (make-rd bytes))
          (m (make-module :bytes bytes))
          (func-types nil))
     (assert (= (rd-u32le r) #x6d736100) () "not a wasm module")

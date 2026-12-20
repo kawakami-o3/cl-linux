@@ -288,7 +288,7 @@
 
 
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses mounts programs max-host-programs console (wasm (default-wasm)) cache)
+                      randomize-addresses mounts programs max-host-programs console (wasm (default-wasm)) cache jit)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
    are program defaults (go-linux's ProcessConfig), exec-timeout (seconds), max-exec-output-bytes and
@@ -296,11 +296,13 @@
    list of make-program, put in place once the guest has booted and mounted the mounts. mounts is a list of
    make-mount: with mounts, this waits for the guest to boot and mount them (as
    go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
-   translated kernel is kept: by default a directory named after wasm's contents (default-cache)."
+   translated kernel is kept: by default a directory named after wasm's contents (default-cache). jit true offers
+   the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
+   their own while it goes on interpreting (machine-jit-stats)."
   (let* ((mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                               randomize-addresses console wasm cache)))
+                               randomize-addresses console wasm cache jit)))
     ;; Outside *machine-lock*: a failure closes the machine, which takes it. It is closed once the failure has
     ;; unwound, so that no lock taken where it was signaled is held while the machine stops.
     (let ((ok nil))
@@ -315,7 +317,7 @@
     m))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                          randomize-addresses console wasm cache)
+                          randomize-addresses console wasm cache jit)
   (sb-thread:with-mutex (*machine-lock*)
     (let ((cur *current-machine*))
       (when (and cur (null (machine-result cur)))
@@ -336,7 +338,8 @@
           (handler-case (attach-disks path)
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))
-    (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" ""))
+    (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
+          *jit* (and jit t))
     (instantiate wasm (or cache (default-cache wasm)))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
@@ -352,6 +355,7 @@
       (setf (machine-closed m) t)
       (when (and (eq m *current-machine*) (null (machine-ended m)))
         (stop-machine)
+        (stop-jit)
         ;; Wait until the kernel task lets go (so the next new-machine need not wait)
         ;; The memory goes back once no task can touch it (go-linux's Close does the same)
         (when (wait-workers-idle) (release-memory))
@@ -361,6 +365,15 @@
   nil)
 
 (defun machine-stopped-p (m) (and (machine-result m) t))
+
+(defun machine-jit-stats (m)
+  "What kwemu's JIT did on machine m since it started, as a plist: :requests (modules kwemu handed over),
+   :compiled, :memo-hits (compiled before, by this or an earlier machine), :installed, :stale (compiled after
+   kwemu let the slot go), :refused (not of kwemu's form, or not compiled), :queue-full (refused: too many
+   waiting), :frees, :compile-seconds and :pending. All
+   zeros without :jit."
+  (unless (eq m *current-machine*) (lerror "linux: the machine is not the current one"))
+  (jit-stats))
 
 ;;; ---- Cmd ----
 

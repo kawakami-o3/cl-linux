@@ -20,7 +20,8 @@
 ;;; ---- Lazy loading ----
 
 (defvar *table-slots* (make-hash-table) "Function index -> the table slots it was placed in")
-(defvar *compiled* (make-hash-table) "Indices of compiled functions")
+(defvar *slot-funcs* (make-hash-table) "Table slot -> the function index placed in it")
+(defvar *compiled* (make-hash-table :synchronized t) "Indices of compiled functions")
 (defvar *cp-limit* (let ((s (sb-ext:posix-getenv "CL_LINUX_CP_LIMIT"))) (if s (parse-integer s) 1500))
   "Functions of at most this many bytes are compiled with constraint propagation enabled")
 
@@ -143,11 +144,13 @@
          (tab (make-array n :initial-element #'trap-slot)))
     ;; Built again at every boot: the slots of the last one are the same, and would pile up
     (clrhash *table-slots*)
+    (clrhash *slot-funcs*)
     (dolist (e (module-elems *m*))
       (when (eq (elem-mode e) :active)
         (loop for fi in (elem-funcs e)
               for slot from (eval-const (elem-offset e))
               do (push slot (gethash fi *table-slots*))
+                 (setf (gethash slot *slot-funcs*) fi)
                  (setf (svref tab slot) (fdefinition (func-name fi))))))
     (setf cl-linux.kernel::**table** tab)))
 
@@ -829,8 +832,10 @@
       (def "fd_close" (fd) (wasi-fd-close fd))
       (def "fd_filestat_get" (fd buf) (wasi-fd-filestat-get fd buf))
       (def "wasm_driver_console_size" () 0)
-      (def "kw_host_jit_caps" () 0)
-      (def "kw_host_jit_free" (slot) (declare (ignore slot)) (values))
+      ;; kwemu's JIT (jit.lisp)
+      (def "kw_host_jit_caps" () (jit-caps))
+      (def "kw_host_jit_compile" (ptr len slot flags) (jit-host-compile ptr len slot flags))
+      (def "kw_host_jit_free" (slot) (jit-host-free slot))
       ;; No devices attached: probes return ENODEV / -1 (same as go-linux)
       (def "wasm_driver_fb_init" () +enodev+)
       (def "wasm_driver_virtio_init" (x) (declare (ignore x)) +enodev+)
@@ -957,7 +962,10 @@
   (ensure-directories-exist *cache*)
   (init-memory)
   (init-globals)
+  ;; Jobs of the JIT on the last boot's table must not reach this one's
+  (reset-jit)
   (init-table)
+  (start-jit)
   (init-imports)
   (init-devices)
   (let ((cmdline (concatenate 'string (map 'string #'code-char (custom-bytes "unkernel.cmdline")) *cmdline-extra*)))
