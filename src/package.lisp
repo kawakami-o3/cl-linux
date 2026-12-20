@@ -13,7 +13,29 @@
    #:fs-stat #:fs-read-dir #:fs-open-file #:fs-read-link #:fs-write-file #:fs-mkdir #:fs-remove #:fs-rename
    #:fs-symlink #:fs-link #:fs-chmod #:fs-chtimes #:fs-error
    #:file-info #:make-file-info #:file-info-name #:file-info-type #:file-info-mode #:file-info-size
-   #:file-info-mtime #:file-info-ino #:machine-stopped-p #:machine-exec #:machine-command
+   #:file-info-mtime #:file-info-ino
+   ;; Host programs
+   #:make-program #:program #:program-path #:program-run #:+default-max-host-programs+
+   #:process #:process-args #:process-env #:process-pid #:process-parent-pid #:process-uid #:process-gid
+   #:process-stdin #:process-stdout #:process-stderr #:process-gone-p #:process-wait-gone
+   #:process-dir #:process-chdir #:process-umask #:process-open #:process-open-file
+   #:process-stat #:process-lstat #:process-mkdir #:process-unlink #:process-rmdir #:process-remove
+   #:process-rename #:process-link #:process-symlink #:process-readlink #:process-chmod #:process-chown
+   #:process-lchown #:process-chtimes #:process-lchtimes #:process-pipe #:process-dial #:process-start
+   #:guest-file #:guest-file-name #:guest-file-read #:guest-file-read-at #:guest-file-read-all
+   #:guest-file-write #:guest-file-write-at #:guest-file-seek #:guest-file-close #:guest-file-stat
+   #:guest-file-sync #:guest-file-truncate #:guest-file-chmod #:guest-file-chown #:guest-file-read-dir
+   #:guest-file-stream
+   #:dir-entry #:dir-entry-name #:dir-entry-type #:dir-entry-info
+   #:child #:child-pid #:child-wait #:child-signal
+   #:guest-stat #:guest-stat-name #:guest-stat-type #:guest-stat-mode #:guest-stat-perm #:guest-stat-uid
+   #:guest-stat-gid #:guest-stat-size #:guest-stat-nlink #:guest-stat-ino #:guest-stat-dev #:guest-stat-rdev
+   #:guest-stat-blksize #:guest-stat-blocks #:guest-stat-atime #:guest-stat-mtime #:guest-stat-ctime
+   #:+o-rdonly+ #:+o-wronly+ #:+o-rdwr+ #:+o-create+ #:+o-excl+ #:+o-trunc+ #:+o-append+ #:+o-nonblock+
+   #:+o-dsync+ #:+o-directory+ #:+o-nofollow+ #:+o-sync+
+   #:machine-fs #:guest-fs #:guest-fs-stat #:guest-fs-lstat #:guest-fs-read-dir #:guest-fs-process
+   #:guest-fs-close
+   #:machine-stopped-p #:machine-exec #:machine-command
    #:machine-copy-to #:machine-copy-from #:open-image-file #:image-file
    #:exec-result #:exec-result-stdout #:exec-result-stderr #:exec-result-exit-code #:exec-result-signal
    ;; Cmd
@@ -32,6 +54,7 @@
    #:exit-error #:exit-error-code #:exit-error-signal #:exit-error-stderr
    #:output-limit #:output-limit-result
    #:errno #:errno-number #:make-errno
+   #:path-error #:path-error-op #:path-error-path #:path-error-new-path #:process-gone #:file-closed
    #:copy-error #:copy-error-path #:copy-error-said
    ;; tar
    #:tar-read #:tar-write #:tar-error #:tar-entry #:make-tar-entry

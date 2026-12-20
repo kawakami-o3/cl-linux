@@ -18,4 +18,4 @@
                (:file "tar")
                (:file "linux")
                (:file "p9")
-               (:file "hostfs")))
+               (:file "hostfs") (:file "hostprog")))

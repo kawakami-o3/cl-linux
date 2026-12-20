@@ -63,13 +63,31 @@
              (let ((e (find (errno-number c) *errnos* :key #'second)))
                (if e (write-string (third e) s) (format s "Linux error ~d" (errno-number c)))))))
 
+(define-condition path-error (linux-error)
+  ((op :initarg :op :reader path-error-op)
+   (path :initarg :path :reader path-error-path)
+   (new-path :initarg :new-path :initform nil :reader path-error-new-path))
+  (:report (lambda (c s)
+             (format s "~a ~a~@[ ~a~]: ~a" (path-error-op c) (path-error-path c) (path-error-new-path c)
+                     (linux-error-cause c))))
+  (:documentation "An operation on a guest path failed: op names it (open, stat, rename...), and the cause is why
+   (an errno, process-gone or file-closed). go-linux's fs.PathError and os.LinkError."))
+
+(define-condition process-gone (linux-error) ()
+  (:default-initargs :message "linux: the guest process is gone")
+  (:documentation "The guest process of a host program or a guest-fs has ended (it was killed, or its machine
+   stopped)."))
+
+(define-condition file-closed (linux-error) ()
+  (:default-initargs :message "file already closed"))
+
 (defun make-errno (key-or-number)
   (make-condition 'errno :number (if (integerp key-or-number) key-or-number (errno-value key-or-number))))
 
 (defun error-is (c target)
   "Whether c, or any of its causes, is target. target is a condition itself, a condition type, an errno key
    (:enoent etc.), an io/fs category (:not-exist :exist :permission :invalid; same as go-linux's Errno.Is),
-   :stopped or :deadline."
+   :stopped, :deadline, :closed (a closed guest-file) or :gone (an ended host program's process)."
   (loop while c
         do (when (cond ((typep target 'condition) (eq c target))
                        ((member target '(:not-exist :exist :permission :invalid))
@@ -79,6 +97,8 @@
                                                              (:permission '(:eacces :eperm)) (:invalid '(:einval)))))))
                        ((eq target :stopped) (typep c 'machine-stopped))
                        ((eq target :deadline) (typep c 'deadline-exceeded))
+                       ((eq target :closed) (typep c 'file-closed))
+                       ((eq target :gone) (typep c 'process-gone))
                        ((keywordp target) (and (typep c 'errno) (= (errno-number c) (errno-value target))))
                        (t (typep c target)))
              (return t))
@@ -225,7 +245,14 @@
   (ended nil)            ; how it ended after stopping (a copy of *result*)
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
-  (guest-done nil))
+  (guest-done nil)
+  ;; Host programs (hostprog.lisp): the programs by the content of their files, how many run and may run, the
+  ;; guest-fs processes waited for by the content of their files, and whether the host program port is served.
+  (hp-lock (sb-thread:make-mutex :name "host programs"))
+  (programs (make-hash-table :test 'equal))
+  (running 0) (max-programs 32)
+  (fs-waiters (make-hash-table :test 'equal))
+  (serving nil))
 
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
@@ -248,14 +275,17 @@
 
 
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses mounts console (wasm (default-wasm)) cache)
+                      randomize-addresses mounts programs max-host-programs console (wasm (default-wasm)) cache)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
-   are program defaults (go-linux's ProcessConfig), exec-timeout (seconds) and max-exec-output-bytes are
-   Limits. mounts is a list of make-mount: with mounts, this waits for the guest to boot and mount them (as
+   are program defaults (go-linux's ProcessConfig), exec-timeout (seconds), max-exec-output-bytes and
+   max-host-programs (how many processes may run a host program at once; nil is 32) are Limits. programs is a
+   list of make-program, put in place once the guest has booted and mounted the mounts. mounts is a list of
+   make-mount: with mounts, this waits for the guest to boot and mount them (as
    go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
    translated kernel is kept: by default a directory named after wasm's contents (default-cache)."
   (let* ((mounts (resolve-mounts mounts))
+         (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                                randomize-addresses console wasm cache)))
     ;; Outside *machine-lock*: a failure closes the machine, which takes it. It is closed once the failure has
@@ -266,6 +296,7 @@
                                    (unless (typep e 'linux-error)
                                      (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
              (mount-all m mounts)
+             (install-programs m programs max-host-programs)
              (setf ok t))
         (unless ok (machine-close m))))
     m))
@@ -652,13 +683,14 @@ printf '%s' \"$3\" > $d/register")
                  (format s "linux: copy ~a: ~a" (copy-error-path c) (linux-error-cause c))
                  (format s "linux: copy ~a: ~a" (copy-error-path c) (copy-error-said c))))))
 
-(defun path-error (name)
+(defun guest-path-problem (name)
+  "Why name cannot be a guest path (an errno), or nil."
   (cond ((string= name "") (make-errno :enoent))
         ((>= (length (utf8 name)) +max-guest-path+) (make-errno :enametoolong))
         ((find (code-char 0) name) (make-errno :einval))))
 
 (defun machine-copy (m way name in out timeout)
-  (let ((perr (path-error name)))
+  (let ((perr (guest-path-problem name)))
     (when perr (error 'copy-error :path name :said (princ-to-string perr) :cause perr)))
   (check-live m)
   (let ((deadline (deadline-from timeout)))

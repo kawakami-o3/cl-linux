@@ -141,8 +141,12 @@
   (error (make-errno key)))
 
 (defun errno-of (c)
-  "The Linux error number a failure of a file system is answered with: an errno's own, else EIO."
-  (if (typep c 'errno) (errno-number c) (errno-value :eio)))
+  "The Linux error number a failure of a file system is answered with: its errno, or that of its first cause
+   that is one, else EIO."
+  (loop while c
+        do (when (typep c 'errno) (return (errno-number c)))
+           (setf c (and (typep c 'linux-error) (linux-error-cause c)))
+        finally (return (errno-value :eio))))
 
 ;;; ---- The connection ----
 
