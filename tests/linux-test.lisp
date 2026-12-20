@@ -1489,9 +1489,9 @@
                                       :output out :error-output :output))))
              ;; the ü of standard output, cut in two, is not mixed with the é of standard error
              (and (find #\é text) (find #\ü text) (not (find (code-char #xfffd) text)))))
-    (check "error-output :output"
-           (string= (machine-run m '("sh" "-c" "echo a; echo b >&2") :output :string :error-output :output)
-                    (format nil "a~%b~%")))
+    (check "error-output :output (the two pipes' order between them is not kept)"
+           (member (machine-run m '("sh" "-c" "echo a; echo b >&2") :output :string :error-output :output)
+                   (list (format nil "a~%b~%") (format nil "b~%a~%")) :test #'string=))
     (let ((e (failure (machine-run m '("sh" "-c" "echo why >&2; exit 3")))))
       (check "a nonzero status signals exit-error with the start of standard error"
              (and (typep e 'exit-error) (= (exit-error-code e) 3)
@@ -1731,6 +1731,104 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (check "shutdown waits no longer than its time limit for a guest's side that does not end"
                (typep (failure (published-port-shutdown p :timeout 0.3)) 'deadline-exceeded))
         (sb-bsd-sockets:socket-close s)))))
+
+;;; ---- robustness (M4) ----
+
+(defun heap-mib () (sb-ext:gc :full t) (/ (sb-kernel:dynamic-usage) 1048576.0))
+(defun open-fds () (length (directory "/dev/fd/*")))
+
+(deftest test-machines-leave-nothing-behind "robust"
+  (dotimes (i 3) (with-test-machine (m) (machine-run m '("true"))))
+  ;; The heap first: its full GC also closes what earlier tests left to finalizers, before the fds are counted
+  (let* ((heap (heap-mib)) (threads (length (sb-thread:list-all-threads))) (created *threads-created*)
+         (fds (open-fds)) (n 40))
+    (dotimes (i n) (with-test-machine (m) (machine-run m '("true"))))
+    ;; The pool grows only when more tasks run at once than ever before: a few, not one a machine
+    (check "no thread is left (the kernel's are reused)"
+           (and (<= (length (sb-thread:list-all-threads)) (+ threads 8)) (<= (- *threads-created* created) 8)))
+    (let* ((grown (/ (- (heap-mib) heap) n)) (now (open-fds)))
+      (check (format nil "no file descriptor is left (~d, then ~d)" fds now) (<= now fds))
+      ;; The leak this guards against was 0.13 MiB a machine
+      (check (format nil "the heap does not grow with each machine (~,3f MiB a machine)" grown) (< grown 0.05)))
+    (check "a closed machine's memory is a guard: touching it faults"
+           ;; The read's value is used, or the compiler drops the read
+           (typep (failure (print (m8 16) (make-broadcast-stream))) 'sb-sys:memory-fault-error))))
+
+(deftest test-guest-floats-never-trap "robust"
+  (with-test-machine (m)
+    (let ((out (machine-run m '("awk" "BEGIN{x=-1; print sqrt(x), log(0), -log(0), 1e308*10, 0*log(0)}") :output :string)))
+      (check "NaN and the infinities are values in the guest" (and (search "inf" out) (search "nan" out)))
+      (check "and the machine goes on" (string= (machine-run m '("echo" "alive") :output :string) (format nil "alive~%"))))))
+
+(defmacro with-floats-masked (&body body)
+  `(sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow) ,@body))
+
+(deftest test-float-conversions "robust"
+  (with-floats-masked
+    ;; A NaN built from its bits: SBCL folds (- inf inf) of constants into a broken float
+    (let* ((inf sb-ext:double-float-positive-infinity) (nan (sb-kernel:make-double-float -524288 0)))
+      (macrolet ((tr (x bits signed) `(handler-case (cl-linux.kernel::trunc-checked ,x ,bits ,signed)
+                                         (cl-linux.kernel::wasm-trap (e) (cl-linux.kernel::trap-what e))))
+                 (sat (x bits signed) `(cl-linux.kernel::trunc-sat ,x ,bits ,signed)))
+        (check "trunc in range, toward zero"
+               (equal (list (tr -1.9d0 32 t) (tr 2147483647.9d0 32 t) (tr 4294967295.5d0 32 nil) (tr -0.9d0 32 nil)
+                            (tr 3.5f0 64 t) (tr -9.223372036854775808d18 64 t))
+                      (list -1 2147483647 -1 0 3 (- (expt 2 63)))))
+        (check "trunc out of range traps"
+               (every (lambda (r) (equal r "integer overflow"))
+                      (list (tr 2147483648d0 32 t) (tr -2147483649d0 32 t) (tr -1d0 32 nil) (tr 4294967296d0 32 nil)
+                            (tr 9.223372036854775808d18 64 t) (tr -1d0 64 nil) (tr inf 64 t) (tr (- inf) 32 t))))
+        (check "trunc of NaN traps" (equal (tr nan 32 t) "invalid conversion to integer"))
+        (check "trunc_sat saturates, and NaN is 0"
+               (equal (list (sat 1d10 32 t) (sat -1d10 32 t) (sat 1d10 32 nil) (sat -5d0 32 nil) (sat nan 64 t)
+                            (sat inf 64 t) (sat (- inf) 64 t) (sat 1d30 64 nil) (sat 2.5f0 32 t))
+                      (list 2147483647 -2147483648 -1 0 0 (1- (expt 2 63)) (- (expt 2 63)) -1 2)))
+        (check "min and max as wasm's (NaN wins, -0 is below +0)"
+               (let ((a (cl-linux.kernel::fmin nan 1d0)) (b (cl-linux.kernel::fmax 1d0 nan)))
+                 (and (sb-ext:float-nan-p a) (sb-ext:float-nan-p b)
+                      (minusp (float-sign (cl-linux.kernel::fmin 0d0 -0d0)))
+                      (plusp (float-sign (cl-linux.kernel::fmax -0d0 0d0))))))
+        (check "sqrt of a negative is NaN" (sb-ext:float-nan-p (cl-linux.kernel::fsqrt -1d0 double-float)))))))
+
+(deftest test-runaway-kernel-code-is-stopped "robust"
+  (with-test-machine (m)
+    (machine-run m '("true"))
+    ;; A kernel task that loops without entering the host, as a corrupted kernel might: in the shape of the
+    ;; translated code, a loop whose way back to its head looks at the stop
+    (let ((looping (sb-thread:make-semaphore)))
+      (spawn-task (make-task :id -7)
+                  (lambda ()
+                    (sb-thread:signal-semaphore looping)
+                    (let ((n 0)) (tagbody again (incf n) (cl-linux.kernel::loop-check) (go again)))))
+      (sb-thread:wait-on-semaphore looping)
+      (let ((t0 (get-internal-real-time)))
+        (machine-close m)
+        (check "machine-close stops it, and the next machine can start"
+               (and (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second))
+                    (zerop *busy-workers*)
+                    (with-test-machine (m2) (string= (machine-run m2 '("echo" "next") :output :string)
+                                                     (format nil "next~%")))))))))
+
+(deftest test-kernel-faults-stop-the-machine-not-the-process "robust"
+  (with-test-machine (m)
+    (machine-run m '("true"))
+    (spawn-task (make-task :id -8) (lambda () (labels ((deeper (n) (1+ (deeper (1+ n))))) (deeper 0))))
+    (check "a recursion with no end: the machine stops with an error"
+           (loop repeat 500 until (machine-stopped-p m) do (sleep 0.02)
+                 finally (return (eq (first (machine-result m)) :error)))))
+  (with-test-machine (m)
+    (machine-run m '("true"))
+    (spawn-task (make-task :id -9) (lambda () (m32 (+ *ram-bytes* 4096))))
+    (check "an access outside the guest's RAM: a trap, and the machine stops"
+           (loop repeat 500 until (machine-stopped-p m) do (sleep 0.02)
+                 finally (return (equal (machine-result m) '(:error "wasm trap: out of bounds memory access")))))))
+
+(deftest test-random-comes-from-the-system "robust"
+  (with-test-machine (m)
+    (check "the guest reads random bytes"
+           (let ((a (machine-run m '("sh" "-c" "head -c 16 /dev/urandom | od -An -tx1") :output :string))
+                 (b (machine-run m '("sh" "-c" "head -c 16 /dev/urandom | od -An -tx1") :output :string)))
+             (and (> (length a) 30) (string/= a b))))))
 
 ;;; ---- console (M3) ----
 
