@@ -8,32 +8,32 @@
 ホストからゲストのファイルを読み書きできる。
 
 ```lisp
-(let ((m (cl-linux:new-machine)))
-  (unwind-protect (cl-linux:machine-exec m '("uname" "-sm"))
-    (cl-linux:machine-close m)))
-;; => #S(CL-LINUX:EXEC-RESULT :STDOUT "Linux aarch64
-;;    " :STDERR "" :EXIT-CODE 0 :SIGNAL 0)
+(cl-linux:with-machine (m)
+  (cl-linux:machine-run m '("uname" "-sm") :output :string))
+;; => "Linux aarch64
+;; ", NIL, 0
 ```
 
 ```lisp
-(let* ((dir (cl-linux:open-host-dir "/tmp/shared"))
-       (m (cl-linux:new-machine :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))))
-  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest"))
-    (cl-linux:machine-close m)
-    (cl-linux:host-dir-close dir)))
+;; ホストのディレクトリをゲストにマウントし、出力を届くそばから REPL に出す
+(cl-linux:with-host-dir (dir "/tmp/shared/")
+  (cl-linux:with-machine (m :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))
+    (cl-linux:machine-run m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest") :output t)))
 ```
 
 ```lisp
 ;; ゲストが /usr/bin/greet として動かす Lisp の関数。動かしたプロセスとして、ゲストのファイルを扱う。
-(let ((m (cl-linux:new-machine
-          :programs (list (cl-linux:make-program
-                           :path "/usr/bin/greet"
-                           :run (lambda (p)
-                                  (cl-linux:guest-file-write (cl-linux:process-stdout p)
-                                                             (format nil "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
-                                  0))))))
-  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z"))
-    (cl-linux:machine-close m)))
+(cl-linux:with-machine (m :programs (list (cl-linux:make-program
+                                           :path "/usr/bin/greet"
+                                           :run (lambda (p)
+                                                  ;; stream を閉じると書いたものが送られる (stdout は閉じない)
+                                                  (with-open-stream (out (cl-linux:guest-file-stream
+                                                                          (cl-linux:process-stdout p)))
+                                                    (format out "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
+                                                  0))))
+  (cl-linux:machine-run m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z") :output :string))
+;; => "HELLO FROM LISP IN /TMP
+;; ", NIL, 0
 ```
 
 **開発の初期段階。** API は変わる。
@@ -42,8 +42,13 @@
 
 - マシン: 起動と停止、メモリの大きさ、ディスクイメージ (erofs / ext4 のディストリビューション)、プログラムの既定の
   環境変数・作業ディレクトリ・ユーザ、実行時間と出力の上限。
-- プログラム: `machine-exec` (終わりまで動かして出力を返す) と `machine-command` / `cmd-*` (os/exec の Cmd の形。
-  パイプ、シグナル、Stop、端末)。
+- プログラム:
+  - `machine-run`: `uiop:run-program` の形。出力は文字列・行・octets で返すか、stream に出す。0 以外の終了コードは
+    `exit-error` を signal し、restart `continue`・`use-value`・`retry` を選べる。
+  - `machine-exec`: 結果を構造体で返す。go-linux の Exec の形。
+  - `machine-command` / `cmd-*`: os/exec の Cmd の形。パイプと標準入出力の Lisp の stream、シグナル、Stop、端末。
+- Lisp の形: `with-machine`・`with-host-dir`・`with-machine-fs`・`with-guest-file`・`with-open-guest-file` は、
+  本体をどう抜けても開いたものを閉じる。ライブラリのオブジェクトは REPL で中身が分かる形で表示される。
 - ファイルの出し入れ: `machine-copy-to` / `machine-copy-from` (tar、docker cp と同じ)。
 - マウント: ホストのディレクトリ (`open-host-dir`。ホストは macOS のみ) や `fs-*` のメソッドを持つ Lisp のオブジェクトを、
   ゲストの好きなパスに見せる (`new-machine :mounts`、9P)。ゲストは `..` でもシンボリックリンクでもホストのディレクトリの
@@ -98,6 +103,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/linux.lisp` `tar.lisp` | 公開 API と tar |
 | `src/p9.lisp` `hostfs.lisp` | 9P2000.L のファイルサーバ、ホストのディレクトリ、`fs-*` のファイルシステムとマウント (go-linux の `internal/p9`、`internal/hostfs`、`mount.go`) |
 | `src/hostprog.lisp` | ホストのプログラムと `machine-fs` (go-linux の `internal/hostprog`、`program.go`、`fs.go`) |
+| `src/stream.lisp` `api.lisp` | ライブラリの通り道の Lisp の stream と、Lisp の形の層 (`with-*`、`machine-run`) |
 | `tests/` | テスト (go-linux の同名のテストと同じ確認) |
 | `bench/` | 計測 |
 | `scripts/` | 開発用: リポジトリから読み込む、コアを作る、コンソールで起動する |
@@ -119,7 +125,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # 公開 API (マシン、Cmd、Exec、コピー、端末、マウント、ホストのプログラム、machine-fs)。コピー、ホストのプログラム、
-# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

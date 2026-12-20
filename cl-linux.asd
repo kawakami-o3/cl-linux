@@ -17,5 +17,7 @@
                (:file "session")
                (:file "tar")
                (:file "linux")
+               (:file "stream")
                (:file "p9")
-               (:file "hostfs") (:file "hostprog")))
+               (:file "hostfs") (:file "hostprog")
+               (:file "api")))

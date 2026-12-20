@@ -37,7 +37,7 @@
   ;; The caller's arguments first: with apply, the first occurrence of a keyword wins.
   (apply #'new-machine (append args (list :memory-bytes memory-bytes :console *console-log*))))
 
-(defmacro with-machine ((m &rest args) &body body)
+(defmacro with-test-machine ((m &rest args) &body body)
   `(let ((,m (boot-machine ,@args)))
      (unwind-protect (progn ,@body) (machine-close ,m))))
 
@@ -104,7 +104,7 @@
 ;;; ---- linux_test.go ----
 
 (deftest test-exec-returns-output-and-exit-code "exec"
-  (with-machine (m)
+  (with-test-machine (m)
     (let ((r (machine-exec m '("uname" "-sm"))))
       (check "uname -sm" (result-is r (nl "Linux aarch64") "" 0)))
     (let ((r (machine-exec m '("sh" "-c" "echo oops >&2; exit 7"))))
@@ -116,13 +116,13 @@
 
 (deftest test-address-randomization "exec"
   (loop for (randomize want) in '((nil "0") (t "2"))
-        do (with-machine (m :randomize-addresses randomize)
+        do (with-test-machine (m :randomize-addresses randomize)
              (check (format nil "RandomizeAddresses ~a" randomize)
                     (string= (exec-result-stdout (machine-exec m '("cat" "/proc/sys/kernel/randomize_va_space")))
                              (nl want))))))
 
 (deftest test-process-policy-and-command-overrides "exec"
-  (with-machine (m :env '("COLOR=red" "SHAPE=round") :work-dir "/tmp")
+  (with-test-machine (m :env '("COLOR=red" "SHAPE=round") :work-dir "/tmp")
     (check "the policy's environment"
            (string= (exec-result-stdout (machine-exec m '("sh" "-c" "echo $COLOR $SHAPE $PWD ${HOST_SECRET:-unset}")))
                     (nl "red round /tmp unset")))
@@ -135,13 +135,13 @@
 (deftest test-host-environment-is-not-passed-on "exec"
   (sb-posix:setenv "GO_LINUX_HOST_SECRET" "leaked" 1)
   (unwind-protect
-       (with-machine (m)
+       (with-test-machine (m)
          (check "the guest's environment has no host variable"
                 (not (search "GO_LINUX_HOST_SECRET" (exec-result-stdout (machine-exec m '("env")))))))
     (sb-posix:unsetenv "GO_LINUX_HOST_SECRET")))
 
 (deftest test-timeout-hangs-the-program-up "exec"
-  (with-machine (m :exec-timeout 3)
+  (with-test-machine (m :exec-timeout 3)
     (machine-exec m '("true"))
     (let* ((start (now-seconds))
            (e (failure (machine-exec m '("sh" "-c" "while :; do :; done")))))
@@ -152,7 +152,7 @@
                     (nl "0")))))
 
 (deftest test-output-limit "exec"
-  (with-machine (m :max-exec-output-bytes 1000)
+  (with-test-machine (m :max-exec-output-bytes 1000)
     (let ((r (machine-exec m '("sh" "-c" "head -c 600 /dev/zero | tr '\\0' a; head -c 300 /dev/zero | tr '\\0' b >&2"))))
       (check "within the limit" (and (= (length (exec-result-stdout r)) 600) (= (length (exec-result-stderr r)) 300))))
     (let ((e (failure (machine-exec m '("sh" "-c" "yes")))))
@@ -170,7 +170,7 @@
     (check "a second Close is fine" (null (machine-close m)))))
 
 (deftest test-guest-power-off-ends-running-programs "stop"
-  (with-machine (m :user "root")
+  (with-test-machine (m :user "root")
     (check "a program that powers the guest off is stopped"
            (error-is (failure (machine-exec m '("sh" "-c" "sleep 0.1; poweroff -f") :timeout 60)) :stopped))
     (check "Exec after the guest powered off is stopped"
@@ -180,7 +180,7 @@
   (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (if (not (and path (plusp (length path))))
         (format t "~&skip TestImageBootsWithItsDefaultUser: LINUX_TEST_IMAGE is unset~%")
-        (with-machine (m :image (open-image-file path))
+        (with-test-machine (m :image (open-image-file path))
           (check "default user and distribution"
                  (string= (exec-result-stdout (machine-exec m '("sh" "-c" "id -un; . /etc/os-release; echo $ID")))
                           (nl "user" "alpine")))
@@ -189,7 +189,7 @@
             (check "a write to the root file system" (string= (run-to-string c) (nl "changed"))))))))
 
 (deftest test-cmd-outputs-and-pipes-as-os-exec "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (check "Output" (string= (str (cmd-output (machine-command m "sh" "-c" "echo out; echo err >&2"))) (nl "out")))
     (let ((e (failure (cmd-output (machine-command m "sh" "-c" "echo why >&2; exit 3")))))
       (check "Output of a failing program"
@@ -214,7 +214,7 @@
 ;;; ---- cmd_errors_test.go ----
 
 (deftest test-cmd-refuses-misuse "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (flet ((command (stdin stdout stderr)
              (let ((c (machine-command m "true")))
                (setf (cmd-stdin c) stdin (cmd-stdout c) stdout (cmd-stderr c) stderr)
@@ -246,7 +246,7 @@
       (check "the started program" (null (cmd-wait started))))))
 
 (deftest test-cmd-stderr-pipe "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (let* ((c (machine-command m "sh" "-c" "echo to stdout; echo to stderr >&2"))
            (err (cmd-stderr-pipe c)))
       (cmd-start c)
@@ -254,14 +254,14 @@
       (check "the program" (null (cmd-wait c))))))
 
 (deftest test-exit-error-names-the-signal "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (let ((e (failure (cmd-run (machine-command m "sh" "-c" "kill -KILL $$")))))
       (check "a killed program"
              (and (typep e 'exit-error) (= (exit-error-code e) -1) (= (exit-error-signal e) 9)
                   (string= (princ-to-string e) "signal: SIGKILL"))))))
 
 (deftest test-stdin-pipe-closed-at-the-end-is-no-failure "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (let ((exited (machine-command m "sh" "-c" "exit 3")))
       (cmd-stdin-pipe exited)
       (cmd-start exited)
@@ -280,14 +280,14 @@
                         (and (typep e 'exit-error) (= (exit-error-signal e) 15))))))))
 
 (deftest test-command-too-long-is-e2big "cmd"
-  (with-machine (m)
+  (with-test-machine (m)
     (check "a command of 70000 bytes is E2BIG"
            (error-is (failure (cmd-run (machine-command m "echo" (make-string 70000 :initial-element #\a)))) :e2big))))
 
 ;;; ---- machine_errors_test.go: failures of the machine ----
 
 (deftest test-kernel-panic-stops-the-machine "stop"
-  (with-machine (m)
+  (with-test-machine (m)
     (let ((crash (machine-command m "sh" "-c" "echo c > /proc/sysrq-trigger")))
       (setf (cmd-user crash) "root")
       (check "a program that crashes the kernel is stopped" (error-is (failure (cmd-run crash :timeout 120)) :stopped)))
@@ -314,7 +314,7 @@
 ;;; ---- machine_errors_test.go and image_test.go: copying ----
 
 (deftest test-copy-refuses-what-is-no-path "copy"
-  (with-machine (m)
+  (with-test-machine (m)
     (loop for (name want) in (list (list "" :not-exist)
                                    (list (format nil "/tmp/a~cb" (code-char 0)) :invalid)
                                    (list (concatenate 'string "/" (make-string 5000 :initial-element #\a)) :enametoolong))
@@ -322,7 +322,7 @@
              (check (format nil "CopyFrom of ~a" want) (error-is (failure (machine-copy-from m name)) want)))))
 
 (deftest test-copy-error-number-is-the-exit-code-above-its-base "copy"
-  (with-machine (m)
+  (with-test-machine (m)
     (machine-copy-from m "/etc/passwd")
     (loop for (end want) in '(("exit 1" nil) ("exit 2" nil) ("exit 64" nil) ("exit 255" nil) ("kill -9 $$" nil)
                               ("exit 66" :enoent) ("exit 77" :eacces))
@@ -341,7 +341,7 @@
 (define-condition broken-source (error) ())
 
 (deftest test-copy-to-reports-the-archives-read-error "copy"
-  (with-machine (m)
+  (with-test-machine (m)
     (let* ((whole (tar-write (list (tar-file "a" "a" #o644))))
            ;; The first entry without the archive's end: what the guest read looks whole.
            (first (subseq whole 0 (- (length whole) 1024)))
@@ -361,7 +361,7 @@
   (mapcar #'te-name (tar-read (machine-copy-from m name))))
 
 (deftest test-copy-carries-files-in-and-out "copy"
-  (with-machine (m)
+  (with-test-machine (m)
     (machine-copy-to m "/opt/made/here"
                      (tar-write (list (tar-dir "conf/" #o750)
                                       (tar-file "conf/app.ini" (nl "key = value") #o640 :uid 1000 :gid 1000)
@@ -435,7 +435,7 @@
            (sleep 0.01)))
 
 (deftest test-program-on-a-terminal "terminal"
-  (with-machine (m)
+  (with-test-machine (m)
     ;; What a program sees of its terminal.
     (let ((c (machine-command m "sh" "-c" "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo \"a terminal of $(stty size) for $TERM\"; echo to stderr >&2")))
       (setf (cmd-terminal c) (make-terminal :rows 40 :cols 132 :term "vt100"))
@@ -512,7 +512,7 @@
       (format t "~&FAIL ~a: exit code ~d, stderr ~s~%" script (exec-result-exit-code r) (exec-result-stderr r)))
     (exec-result-stdout r)))
 
-(defmacro with-host-dir ((d path) &body body)
+(defmacro with-test-host-dir ((d path) &body body)
   `(let ((,d (open-host-dir ,path)))
      (unwind-protect (progn ,@body) (host-dir-close ,d))))
 
@@ -588,8 +588,8 @@
   (let ((root (temp-dir "rw")))
     (host-file root "hello.txt" (nl "from the host"))
     (ensure-directories-exist (format nil "~a/sub/" root))
-    (with-host-dir (d root)
-      (with-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
+    (with-test-host-dir (d root)
+      (with-test-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
         (check "the guest reads the host's file" (string= (sh m "cat /mnt/host/hello.txt") (nl "from the host")))
         (check "the guest lists the directory" (string= (sh m "ls /mnt/host") (nl "hello.txt" "sub")))
         (sh m "cd /mnt/host &&
@@ -619,8 +619,8 @@
     ;; Links out of the directory, made on the host and by the guest.
     (sb-posix:symlink (format nil "~a/secret" outside) (format nil "~a/absolute" root))
     (sb-posix:symlink ".." (format nil "~a/up" root))
-    (with-host-dir (d root)
-      (with-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
+    (with-test-host-dir (d root)
+      (with-test-machine (m :mounts (list (make-mount :path "/mnt/host" :fs d)))
         (dolist (script '("cat /mnt/host/absolute" "cat /mnt/host/up/secret" "cat /mnt/host/../secret"
                           "ln -s ../secret /mnt/host/mine && cat /mnt/host/mine"))
           (let ((r (machine-exec m (list "sh" "-c" script) :timeout 120)))
@@ -630,8 +630,8 @@
 (deftest test-read-only-mount-refuses-changes "mount"
   (let ((root (temp-dir "ro")))
     (host-file root "file" "kept")
-    (with-host-dir (d root)
-      (with-machine (m :mounts (list (make-mount :path "/ro" :fs d :read-only t)))
+    (with-test-host-dir (d root)
+      (with-test-machine (m :mounts (list (make-mount :path "/ro" :fs d :read-only t)))
         (check "the guest reads" (string= (sh m "cat /ro/file") "kept"))
         (dolist (script '("echo x > /ro/file" "echo x > /ro/new" "rm /ro/file" "mkdir /ro/dir" "mv /ro/file /ro/other"))
           (check (format nil "~a fails on a read-only mount" script)
@@ -640,7 +640,7 @@
     (check "the host directory is unchanged" (equal (host-names root) '("file")))))
 
 (deftest test-iofs-mount-is-read-only-without-write-methods "mount"
-  (with-machine (m :mounts (list (make-mount :path "/data" :fs (map-fs "a.txt" (nl "alpha") "dir/b.txt" (nl "beta")))))
+  (with-test-machine (m :mounts (list (make-mount :path "/data" :fs (map-fs "a.txt" (nl "alpha") "dir/b.txt" (nl "beta")))))
     (check "the guest sees the file system"
            (string= (sh m "cat /data/a.txt /data/dir/b.txt && ls /data") (nl "alpha" "beta" "a.txt" "dir")))
     (let ((r (machine-exec m '("sh" "-c" "echo x > /data/new") :timeout 120)))
@@ -650,7 +650,7 @@
 (deftest test-iofs-mount-writes-through-standard-methods "mount"
   (let ((fs (make-instance 'mem-fs :files (make-hash-table :test 'equal))))
     (fs-write-file fs "seed.txt" (utf8 (nl "seed")) #o644)
-    (with-machine (m :mounts (list (make-mount :path "/work" :fs fs)))
+    (with-test-machine (m :mounts (list (make-mount :path "/work" :fs fs)))
       (sh m "cd /work &&
 		echo one > out.txt && echo two >> out.txt &&
 		echo more >> seed.txt &&
@@ -690,7 +690,7 @@
   (let ((root (temp-dir "iofs")))
     (ensure-directories-exist (format nil "~a/sub/" root))
     (host-file root "sub/file" (nl "on the host"))
-    (with-host-dir (d root)
+    (with-test-host-dir (d root)
       ;; In place of fstest.TestFS: what fs-stat, fs-read-dir and fs-open-file say of each name agrees.
       (let ((top (fs-read-dir d ".")) (sub (fs-read-dir d "sub")) (file (fs-stat d "sub/file")))
         (check "the root lists sub as a directory"
@@ -736,13 +736,13 @@
 (defun hosted (fn)
   "Boot a machine whose host program calls fn with its process and run it as root: its standard output. A
    condition fn signals is a failure the test is told of."
-  (with-machine (m :programs (hosted-program (lambda (p) (funcall fn p) 0)))
+  (with-test-machine (m :programs (hosted-program (lambda (p) (funcall fn p) 0)))
     (output m "hosted")))
 
 (defun exec-sh (m script) (machine-exec m (list "sh" "-c" script) :timeout 300))
 
 (deftest test-host-program-runs-as-a-guest-process "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (let ((color (loop for kv in (process-env p)
                                                    when (and (> (length kv) 6) (string= kv "COLOR=" :end1 6))
@@ -763,7 +763,7 @@
                   (string= (obuf-string err) (format nil "input=\"typed\"~%")))))))
 
 (deftest test-host-program-works-on-the-guests-files "program"
-  (with-machine (m :programs
+  (with-test-machine (m :programs
                    (hosted-program
                     (lambda (p)
                       (process-mkdir p "work" #o755)
@@ -815,7 +815,7 @@
     (check "the host program changed the guest's files and left /tmp empty" (string= (output m "cd /tmp && hosted && ls -A /tmp") ""))))
 
 (deftest test-host-program-reads-a-large-directory-and-file "program"
-  (with-machine (m :programs
+  (with-test-machine (m :programs
                    (hosted-program
                     (lambda (p)
                       (let ((dir (process-open p "/tmp/many")) (count 0))
@@ -836,7 +836,7 @@
   (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (if (not (and path (plusp (length path))))
         (format t "~&skip TestHostProgramHasThePermissionsOfItsProcess: LINUX_TEST_IMAGE is unset~%")
-        (with-machine (m :image (open-image-file path)
+        (with-test-machine (m :image (open-image-file path)
                          :programs (hosted-program
                                     (lambda (p)
                                       (let ((create (failure (process-open-file p "/etc/owned-by-root" (logior +o-wronly+ +o-create+) #o644)))
@@ -850,7 +850,7 @@
 
 (deftest test-killed-host-program-is-cancelled "program"
   (let ((started (sb-thread:make-semaphore)) (ended nil) (done (sb-thread:make-semaphore)))
-    (with-machine (m :programs (hosted-program
+    (with-test-machine (m :programs (hosted-program
                                 (lambda (p)
                                   (sb-thread:signal-semaphore started)
                                   (process-wait-gone p)
@@ -879,7 +879,7 @@
 
 (deftest test-max-host-programs "program"
   (let ((release (sb-thread:make-semaphore)) (running (sb-thread:make-semaphore)))
-    (with-machine (m :max-host-programs 2
+    (with-test-machine (m :max-host-programs 2
                      :programs (hosted-program
                                 (lambda (p)
                                   (declare (ignore p))
@@ -897,7 +897,7 @@
       (check "a host program after the others ended" (= 0 (exec-result-exit-code (machine-exec m '("hosted") :timeout 120)))))))
 
 (deftest test-file-that-is-no-host-program "program"
-  (with-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) 0)))
+  (with-test-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) 0)))
     (dolist (script '("printf '\\177go-linux-program\\n/usr/bin/other\\n' > /tmp/own; chmod +x /tmp/own; /tmp/own"
                       "{ printf '\\177go-linux-program\\n'; dd if=/dev/zero bs=1k count=64 2>/dev/null; } > /tmp/large; chmod +x /tmp/large; /tmp/large"))
       (let ((r (exec-sh m script)))
@@ -907,14 +907,14 @@
     (check "a copy of the program's file is the program" (string= (sh m "cp /usr/bin/hosted /tmp/copy && /tmp/copy && echo ran") (nl "ran")))))
 
 (deftest test-program-file-replaces-what-is-at-its-path "program"
-  (with-machine (m :programs (list (make-program :path "/bin/hostname" :run (lambda (p) (say p "from the host~%") 0))
+  (with-test-machine (m :programs (list (make-program :path "/bin/hostname" :run (lambda (p) (say p "from the host~%") 0))
                                    (make-program :path "/opt/tools/bin/deep" :run (lambda (p) (declare (ignore p)) 3))))
     (check "programs at an existing path and in a new directory"
            (string= (sh m "hostname; busybox true && echo busybox works; /opt/tools/bin/deep; echo $?")
                     (nl "from the host" "busybox works" "3")))))
 
 (deftest test-host-program-runs-wherever-its-process-has-its-root "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (say p "dir=~a inside:~a outside:~a~%" (process-dir p)
                                      (not (failure (process-stat p "/only-here")))
@@ -939,7 +939,7 @@
 
 (deftest test-host-program-that-signals-exits-with-70 "program"
   ;; CL only: a run that signals ends its process with code 70 and the condition on its standard error.
-  (with-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) (error "broken on purpose"))))
+  (with-test-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) (error "broken on purpose"))))
     (let ((r (machine-exec m '("hosted") :timeout 120)))
       (check "the exit code and the message"
              (and (= (exec-result-exit-code r) 70) (search "/usr/bin/hosted: broken on purpose" (exec-result-stderr r)))))
@@ -974,7 +974,7 @@
                             "private file 4755 123:456" "shared file 604 0:7" "dir directory 1750 8:0" "link symlink 777 5:6")))))
 
 (deftest test-host-program-knows-who-its-process-is "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (say p "pid:~a parent:~d uid:~d gid:~d~%"
                                      (string= (process-readlink p "/proc/self") (princ-to-string (process-pid p)))
@@ -1027,7 +1027,7 @@
                   (nl "to stderr" "PIPED IN" "hello from /tmp" "exit code 3" "signal 15" "absent: T" "not executable: T" "nothing: T"))))
 
 (deftest test-host-program-starts-a-host-program "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (if (rest (process-args p))
                                     (progn (say p "inner ~a~%" (second (process-args p))) 5)
@@ -1037,7 +1037,7 @@
     (check "a host program started by a host program" (string= (output m "hosted") (nl "inner called" "outer saw exit status 5")))))
 
 (deftest test-host-program-waits-without-holding-up-its-other-operations "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (let ((input (spawn (lambda () (str (guest-file-read-all (process-stdin p)))))))
                                   ;; While the read waits for input that has not come, the other operations go on.
@@ -1173,7 +1173,7 @@
                   (nl "/tmp/file link:T target:NIL removed:T"))))
 
 (deftest test-host-program-reads-every-kind-of-file "program"
-  (with-machine (m :programs (hosted-program
+  (with-test-machine (m :programs (hosted-program
                               (lambda (p)
                                 (let* ((dir (process-open p "/tmp/kinds")) (entries (guest-file-read-dir dir)))
                                   (process-remove p "/tmp/kinds/removed")
@@ -1190,7 +1190,7 @@
 
 (deftest test-process-is-gone-when-its-program-returns "program"
   (let ((kept nil))
-    (with-machine (m :programs (hosted-program (lambda (p) (setf kept p) 0)))
+    (with-test-machine (m :programs (hosted-program (lambda (p) (setf kept p) 0)))
       (check "the host program" (= 0 (exec-result-exit-code (machine-exec m '("hosted") :timeout 120))))
       (check "the process is gone" (process-wait-gone kept :timeout 30))
       (loop for (name e) in (list (list "dir" (failure (process-dir kept)))
@@ -1208,7 +1208,7 @@
      (unwind-protect (progn ,@body) (guest-fs-close ,f))))
 
 (deftest test-fs-reads-and-writes-the-guests-files "fs"
-  (with-machine (m)
+  (with-test-machine (m)
     (with-fs (f m)
       (fs-mkdir f "tmp/from-host" #o755)
       (fs-write-file f "tmp/from-host/greeting" (utf8 (nl "hello from Lisp")) #o644)
@@ -1238,7 +1238,7 @@
 
 (deftest test-fs-close "fs"
   ;; TestFSCloseAndMount without the second machine (one machine runs at a time here).
-  (with-machine (m)
+  (with-test-machine (m)
     (sh m "echo shared > /tmp/note")
     (let ((f (machine-fs m :timeout 120)))
       (check "read before close" (string= (str (fs-open-file f "tmp/note")) (nl "shared")))
@@ -1247,7 +1247,7 @@
       (check "after close" (error-is (failure (fs-open-file f "tmp/note")) :gone)))))
 
 (deftest test-fs-refuses-what-is-no-io-fs-name "fs"
-  (with-machine (m)
+  (with-test-machine (m)
     (with-fs (f m)
       (dolist (bad '("/etc/passwd" "tmp/../etc/passwd"))
         (loop for (name e) in (list (list "stat" (failure (fs-stat f bad)))
@@ -1269,7 +1269,7 @@
 
 (deftest test-fs-makes-links-and-changes-modes-and-times "fs"
   ;; The machine also serves a host program: the guest-fs's process and the program's are served side by side.
-  (with-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) 3)))
+  (with-test-machine (m :programs (hosted-program (lambda (p) (declare (ignore p)) 3)))
     (with-fs (f m)
       (fs-write-file f "tmp/file" (utf8 (nl "content")) #o644)
       (fs-mkdir f "tmp/dir" #o755)
@@ -1308,7 +1308,7 @@
 (deftest test-dir-entries-outlive-their-directory "fs"
   ;; TestFSDirEntriesOutliveTheirDirectory, through the process: the entries of a closed directory are described by
   ;; their path, whatever its descriptor has become since.
-  (with-machine (m)
+  (with-test-machine (m)
     (with-fs (f m)
       (let ((p (guest-fs-process f)))
         (fs-mkdir f "tmp/d" #o755) (fs-write-file f "tmp/d/f" (utf8 "abc") #o644)
@@ -1357,7 +1357,7 @@
                   (nl "f 5"))))
 
 (deftest test-fs-name-that-starts-with-a-dot "fs"
-  (with-machine (m)
+  (with-test-machine (m)
     (with-fs (f m)
       (fs-write-file f ".dotted" (utf8 (nl "dot")) #o644)
       (check "what the guest has at /.dotted" (string= (sh m "cat /.dotted; if [ -e /dotted ]; then echo wrong; fi") (nl "dot")))
@@ -1383,7 +1383,7 @@
 
 (deftest test-host-program-cannot-give-a-child-another-processs-file "fs"
   (let ((others nil) (ready (sb-thread:make-semaphore)))
-    (with-machine (m :programs (hosted-program
+    (with-test-machine (m :programs (hosted-program
                                 (lambda (p)
                                   (sb-thread:wait-on-semaphore ready)
                                   (say p "~a~%" (error-is (failure (process-start p '("/bin/true") :stdout others)) :ebadf))
@@ -1397,7 +1397,7 @@
 (deftest test-guest-file-stream "fs"
   ;; CL only: a guest-file as a Lisp stream, in both directions and in characters and bytes.
   (check "format to stdout, read-line from stdin"
-         (with-machine (m :programs (hosted-program
+         (with-test-machine (m :programs (hosted-program
                                      (lambda (p)
                                        (let ((in (guest-file-stream (process-stdin p)))
                                              (out (guest-file-stream (process-stdout p))))
@@ -1408,7 +1408,7 @@
                                        0)))
            (string= (sh m "printf 'one\\nzwei ü\\n' | hosted") (format nil "<ONE>~%<ZWEI Ü>~%!"))))
   (check "UTF-8 in read-sequence, bad bytes, and a peeked character read again as bytes"
-         (with-machine (m :programs (hosted-program
+         (with-test-machine (m :programs (hosted-program
                                      (lambda (p)
                                        (let* ((in (guest-file-stream (process-stdin p)))
                                               (out (guest-file-stream (process-stdout p)))
@@ -1425,6 +1425,134 @@
            ;; read, so the line is its lone second byte and "z"
            (string= (sh m "printf 'a\\303\\274b\\200\\303x\\303\\251z\\n' | hosted")
                     (format nil "aüb|(FFFD FFFD)|C3|~az" (code-char #xfffd))))))
+
+;;; ---- The Lisp-shaped layer (CL only) ----
+
+(deftest test-octet-stream "api"
+  ;; On bpipes, without a machine
+  (let* ((p (make-bpipe)) (w (make-bpipe-stream p :direction :output)) (r (make-bpipe-stream p :direction :input)))
+    (format w "zwei ü~%")
+    (write-byte 7 w)
+    (check "nothing is sent before finish-output" (not (listen r)))
+    (close w)
+    (check "close sends what was buffered" (string= (read-line r) "zwei ü"))
+    (check "a byte after the line" (eql (read-byte r) 7))
+    (check "then the end" (eq (read-char r nil :eof) :eof))
+    (check "a closed stream is closed" (not (open-stream-p w)))
+    (check "closing twice is nothing" (close w))
+    (check "writing to it fails" (typep (failure (write-char #\a w)) 'stream-error)))
+  (let* ((p (make-bpipe)) (r (make-bpipe-stream p :direction :input)))
+    (bpipe-write p (sb-ext:string-to-octets "aéb" :external-format :utf-8))
+    (bpipe-close-write p)
+    (check "read-char decodes UTF-8" (char= (progn (read-char r) (peek-char nil r)) #\é))
+    (let ((rest (make-array 3 :element-type '(unsigned-byte 8))))
+      (check "a peeked character is read again as its bytes"
+             (and (= (read-sequence rest r) 3) (equalp rest #(#xc3 #xa9 98))))))
+  (let* ((p (make-bpipe)) (r (make-bpipe-stream p :direction :input)))
+    (bpipe-write p (coerce #(255 65) '(vector (unsigned-byte 8))))
+    (check "a bad byte reads as U+FFFD" (char= (peek-char nil r) (code-char #xfffd)))
+    (check "and, peeked, is read again as the byte it was" (eql (read-byte r) 255))
+    (check "read-char-no-hang: nothing yet" (progn (read-char r) (null (read-char-no-hang r nil :none))))
+    (bpipe-close-write p)
+    (check "read-char-no-hang: the end" (eq (read-char-no-hang r nil :eof) :eof)))
+  (let* ((p (make-bpipe)) (w (make-bpipe-stream p :direction :output)))
+    (write-sequence '(1 2 3) w)
+    (close w)
+    (check "write-sequence of a list" (equalp (bpipe-read-all p) #(1 2 3))))
+  (check "a UTF-8 character cut at the end of the output is written as U+FFFD"
+         (string= (with-output-to-string (out)
+                    (multiple-value-bind (sink finish) (text-sink out)
+                      (funcall sink (coerce #(65 #xe3 #x81) '(vector (unsigned-byte 8))) 0 3)
+                      (funcall finish)))
+                  (format nil "A~a" (code-char #xfffd))))
+  (let ((p (make-bpipe)))
+    (check "input and output directions"
+           (let ((r (make-bpipe-stream p :direction :input)) (w (make-bpipe-stream p :direction :output)))
+             (and (input-stream-p r) (not (output-stream-p r)) (output-stream-p w) (not (input-stream-p w)))))))
+
+(deftest test-machine-run "api"
+  (with-machine (m :memory-bytes (* 128 1024 1024) :console *console-log*)
+    (check "machine-run returns output, error output and code"
+           (equal (multiple-value-list (machine-run m '("sh" "-c" "echo out; echo err >&2")
+                                                    :output :string :error-output :string))
+                  (list (format nil "out~%") (format nil "err~%") 0)))
+    (check ":lines and :input"
+           (equal (machine-run m '("sort") :input (format nil "b~%a~%") :output :lines) '("a" "b")))
+    (check ":input from a character stream and :output to one"
+           (string= (with-output-to-string (out)
+                      (with-input-from-string (in (format nil "grüß~%"))
+                        (machine-run m '("cat") :input in :output out)))
+                    (format nil "grüß~%")))
+    (check "error-output :output to a stream: each output decoded on its own"
+           (let ((text (with-output-to-string (out)
+                         (machine-run m '("sh" "-c" "printf '\\303'; printf 'é' >&2; printf '\\274'")
+                                      :output out :error-output :output))))
+             ;; the ü of standard output, cut in two, is not mixed with the é of standard error
+             (and (find #\é text) (find #\ü text) (not (find (code-char #xfffd) text)))))
+    (check "error-output :output"
+           (string= (machine-run m '("sh" "-c" "echo a; echo b >&2") :output :string :error-output :output)
+                    (format nil "a~%b~%")))
+    (let ((e (failure (machine-run m '("sh" "-c" "echo why >&2; exit 3")))))
+      (check "a nonzero status signals exit-error with the start of standard error"
+             (and (typep e 'exit-error) (= (exit-error-code e) 3)
+                  (string= (from-utf8 (exit-error-stderr e)) (format nil "why~%")))))
+    (check "continue returns the values all the same"
+           (equal (multiple-value-list
+                   (handler-bind ((exit-error #'continue))
+                     (machine-run m '("sh" "-c" "echo x; exit 3") :output :string)))
+                  (list (format nil "x~%") nil 3)))
+    (check "use-value returns the value given"
+           (eq (handler-bind ((exit-error (lambda (e) (use-value :instead e))))
+                 (machine-run m '("false")))
+               :instead))
+    (check "retry runs it again"
+           (let ((tries 0))
+             (equal (handler-bind ((exit-error (lambda (e) (when (< (incf tries) 3) (invoke-restart (find-restart 'retry e))))))
+                      (machine-run m '("sh" "-c" "echo n >> /tmp/tries; [ $(wc -l < /tmp/tries) -ge 3 ]")))
+                    nil)))
+    (check "no retry for a stream's input"
+           (handler-bind ((exit-error (lambda (e) (if (find-restart 'retry e) (use-value :retry e) (use-value :none e)))))
+             (eq (with-input-from-string (in "") (machine-run m '("false") :input in)) :none)))
+    (check ":ignore-error-status"
+           (= (nth-value 2 (machine-run m '("sh" "-c" "exit 4") :ignore-error-status t)) 4))
+    (check "cmd-stdout-stream and cmd-stdin-stream"
+           (let* ((c (machine-command m "sh" "-c" "while read l; do echo \"<$l>\"; done"))
+                  (in (cmd-stdin-stream c)) (out (cmd-stdout-stream c)))
+             (cmd-start c)
+             (format in "one~%") (finish-output in)
+             (prog1 (string= (read-line out) "<one>")
+               (format in "two~%") (close in)
+               (cmd-wait c))))
+    (check "closing the stdout stream early drops the rest, and the program is not killed"
+           (let* ((c (machine-command m "sh" "-c" "seq 1 200000; exit 5"))
+                  (out (cmd-stdout-stream c)))
+             (cmd-start c)
+             (read-line out)
+             (close out)
+             (let ((e (failure (cmd-wait c))))
+               (and (typep e 'exit-error) (= (exit-error-code e) 5)))))
+    (check "print-object"
+           (let ((c (machine-command m "true")))
+             (and (search "running" (prin1-to-string m))
+                  (search "not started" (prin1-to-string c))
+                  (progn (cmd-run c) (search "exited 0" (prin1-to-string c)))))))
+  (check "with-machine closes the machine on a non-local exit"
+         (let ((kept nil))
+           (catch 'out (with-machine (m :memory-bytes (* 128 1024 1024)) (setf kept m) (throw 'out nil)))
+           (machine-stopped-p kept))))
+
+(deftest test-with-guest-file "api"
+  (check "with-guest-file and with-open-guest-file, closed by body or not"
+         (with-machine (m :memory-bytes (* 128 1024 1024)
+                          :programs (hosted-program
+                                     (lambda (p)
+                                       (with-open-guest-file (s p "/tmp/f" (logior +o-wronly+ +o-create+) #o644)
+                                         (format s "via stream~%"))
+                                       (with-guest-file (f p "/tmp/f")
+                                         (guest-file-write (process-stdout p) (guest-file-read-all f))
+                                         (guest-file-close f))
+                                       0)))
+           (string= (sh m "hosted") (format nil "via stream~%")))))
 
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
 
