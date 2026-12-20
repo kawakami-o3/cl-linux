@@ -70,6 +70,7 @@
    #:guest-connection #:guest-connection-network #:guest-connection-address #:guest-connection-close-write
    #:guest-connection-set-timeout #:datagram-send #:datagram-receive #:connection-closed
    #:published-port #:published-port-host #:published-port-port #:published-port-network #:published-port-guest
+   #:machine-shell #:machine-console-input #:run-console #:with-raw-terminal
    #:published-port-close #:published-port-shutdown
    ;; Locations
    #:default-wasm #:default-cache))

@@ -4,7 +4,11 @@
 exec ros -Q -- $0 "$@"
 |#
 ;;;; cl-linux: start a machine, run one program, and return its output and exit code.
-;;;;   cl-linux [--image PATH] [--memory MIB] [--user USER] [--timeout SECONDS] [--] PROGRAM [ARG...]
+;;;;   cl-linux [--image PATH] [--memory MIB] [--user USER] [--timeout SECONDS] [-t] [--] PROGRAM [ARG...]
+;;;;   cl-linux console [--image PATH] [--memory MIB] [--timeout SECONDS]
+;;;; -t gives the program a terminal and this terminal's keys, as docker run -t does (Ctrl-] kills it; no --timeout).
+;;;; console boots the kernel on this terminal: its console's shell reads the keys; Ctrl-] leaves. A console's time
+;;;; limit ends it with 124, as timeout(1) does.
 ;;;; The kernel is given by the environment variable UNKERNEL_WASM.
 (progn
   (ros:ensure-asdf)
@@ -16,14 +20,34 @@ exec ros -Q -- $0 "$@"
 (in-package :ros.script.cl-linux)
 
 (defun usage ()
-  (format *error-output* "usage: cl-linux [--image PATH] [--memory MIB] [--user USER] [--timeout SECONDS] [--] PROGRAM [ARG...]~%")
+  (format *error-output* "usage: cl-linux [--image PATH] [--memory MIB] [--user USER] [--timeout SECONDS] [-t] [--] PROGRAM [ARG...]~%       cl-linux console [--image PATH] [--memory MIB] [--timeout SECONDS]~%")
   (uiop:quit 2))
 
+(defun console (argv)
+  (let ((image nil) (memory 0) (timeout nil))
+    (loop while argv
+          do (let ((opt (pop argv)))
+               (cond ((null argv) (usage))
+                     ((string= opt "--image") (setf image (pop argv)))
+                     ((string= opt "--memory") (setf memory (* 1024 1024 (parse-integer (pop argv)))))
+                     ((string= opt "--timeout") (setf timeout (parse-integer (pop argv))))
+                     (t (usage)))))
+    (handler-case
+        (let ((why (cl-linux:run-console :image image :memory-bytes memory :timeout timeout)))
+          (uiop:quit (case (first why) ((:panic :error) 1) (:timeout 124) (t 0))))
+      (cl-linux:linux-error (e)
+        (format *error-output* "cl-linux: ~a~%" e)
+        (uiop:quit 1)))))
+
 (defun main (&rest argv)
-  (let ((image nil) (memory 0) (user nil) (timeout nil))
-    (loop while (and argv (> (length (first argv)) 2) (string= "--" (first argv) :end2 2))
+  (when (and argv (string= (first argv) "console"))
+    (console (rest argv)))
+  (let ((image nil) (memory 0) (user nil) (timeout nil) (terminal nil))
+    (loop while (and argv (or (string= (first argv) "-t")
+                              (and (> (length (first argv)) 2) (string= "--" (first argv) :end2 2))))
           do (let ((opt (pop argv)))
                (cond ((string= opt "--") (return))
+                     ((string= opt "-t") (setf terminal t))
                      ((null argv) (usage))
                      ((string= opt "--image") (setf image (pop argv)))
                      ((string= opt "--memory") (setf memory (* 1024 1024 (parse-integer (pop argv)))))
@@ -31,17 +55,20 @@ exec ros -Q -- $0 "$@"
                      ((string= opt "--timeout") (setf timeout (parse-integer (pop argv))))
                      (t (usage)))))
     (when (and argv (string= (first argv) "--")) (pop argv))
-    (unless argv (usage))
+    ;; A program run by hand has no time limit: it ends when its user ends it
+    (unless (and argv (not (and terminal timeout))) (usage))
     (let ((m (cl-linux:new-machine :image image :memory-bytes memory :user user)) (code 1))
       (unwind-protect
            (handler-case
+               (if terminal
+                   (setf code (cl-linux:machine-shell m :program argv :user user :terminal t))
                (let ((r (cl-linux:machine-exec m argv :timeout timeout)))
                  (write-string (cl-linux:exec-result-stdout r))
                  (write-string (cl-linux:exec-result-stderr r) *error-output*)
                  (finish-output) (finish-output *error-output*)
                  (setf code (if (plusp (cl-linux:exec-result-signal r))
                                 (+ 128 (cl-linux:exec-result-signal r))
-                                (cl-linux:exec-result-exit-code r))))
+                                (cl-linux:exec-result-exit-code r)))))
              (cl-linux:linux-error (e)
                (format *error-output* "cl-linux: ~a~%" e)
                (setf code 1)))

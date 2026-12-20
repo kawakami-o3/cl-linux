@@ -310,7 +310,12 @@
         (loop for (p . len) in (iovecs iovs n)
               do (let ((bytes (mem-bytes p len)))
                    (if (= fd 1)
-                       (write-string (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?)) *console*)
+                       ;; A byte stream gets the bytes as they are (a terminal's control sequences, a UTF-8
+                       ;; character cut between two writes); a character stream gets them as text
+                       (if (subtypep (stream-element-type *console*) '(unsigned-byte 8))
+                           (write-sequence bytes *console*)
+                           (write-string (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?))
+                                         *console*))
                        (keep-panic-text bytes))
                    (incf total len)))
         (when (= fd 1) (finish-output *console*))
@@ -894,6 +899,8 @@
   (setf *result* nil
         *done* (sb-thread:make-semaphore)
         *wake* (sb-thread:make-semaphore)
+        ;; Console input left from an earlier machine is not this one's
+        *input* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)
         *running* nil
         *cache* cache-dir
         *start-time* (get-internal-real-time)
