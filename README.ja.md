@@ -63,6 +63,9 @@
 - 接続: `machine-dial` はゲストのアドレスへの Lisp の stream を返す (tcp、unix。udp は `datagram-send` /
   `datagram-receive`)。`machine-wait-for` はゲストのサーバを待つ。`machine-publish` はゲストのアドレスをホストに
   公開する (`docker run -p` と同じ)。どれもマシンのネットワークを要しない。
+- 手で動かす: `machine-shell` はゲストのシェルを、この Lisp の端末で動かす。ゲストにも端末を付ける
+  (`docker run -t` と同じ)。エディタの REPL では、REPL の stream で 1 行ずつ動かす。`run-console` はカーネルを
+  この端末の上で起動する (`Ctrl-]` で抜ける)。`machine-console-input` はマシンのコンソールに入力を送る。
 - Lisp の形: `with-machine`・`with-host-dir`・`with-machine-fs`・`with-guest-file`・`with-open-guest-file` は、
   本体をどう抜けても開いたものを閉じる。ライブラリのオブジェクトは REPL で中身が分かる形で表示される。
 - ファイルの出し入れ: `machine-copy-to` / `machine-copy-from` (tar、docker cp と同じ)。
@@ -96,6 +99,8 @@ Roswell:
 ```sh
 ros install kawakami-o3/cl-linux
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # ゲストのシェルをこの端末で
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # カーネルのコンソール。Ctrl-] で抜ける
 ```
 
 Quicklisp (`local-projects` に置く):
@@ -120,6 +125,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/p9.lisp` `hostfs.lisp` | 9P2000.L のファイルサーバ、ホストのディレクトリ、`fs-*` のファイルシステムとマウント (go-linux の `internal/p9`、`internal/hostfs`、`mount.go`) |
 | `src/hostprog.lisp` | ホストのプログラムと `machine-fs` (go-linux の `internal/hostprog`、`program.go`、`fs.go`) |
 | `src/connect.lisp` | ゲストのサーバへの接続と、公開したポート (go-linux の `forward.go`、`ready.go`) |
+| `src/console.lisp` | ゲストのプログラムやカーネルのコンソールを、この端末か REPL で動かす (go-linux の `golinux run -t`、`golinux console`) |
 | `src/stream.lisp` `api.lisp` | ライブラリの通り道の Lisp の stream と、Lisp の形の層 (`with-*`、`machine-run`) |
 | `tests/` | テスト (go-linux の同名のテストと同じ確認) |
 | `bench/` | 計測 |
@@ -142,7 +148,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # 公開 API (マシン、Cmd、Exec、コピー、端末、マウント、ホストのプログラム、machine-fs)。コピー、ホストのプログラム、
-# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api,connect でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api,connect,console でグループを選ぶ (console の端末のテストは疑似端末を要し、開けないところでは飛ばす)。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

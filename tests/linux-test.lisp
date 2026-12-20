@@ -1732,6 +1732,191 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (typep (failure (published-port-shutdown p :timeout 0.3)) 'deadline-exceeded))
         (sb-bsd-sockets:socket-close s)))))
 
+;;; ---- console (M3) ----
+
+(defclass collecting-octet-stream (octet-stream)
+  ((got :initform (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0) :reader collected)
+   (lock :initform (sb-thread:make-mutex :name "collect") :reader collect-lock)))
+
+(defmethod octet-sink-write ((s collecting-octet-stream) buf start end)
+  (sb-thread:with-mutex ((collect-lock s))
+    (loop for i from start below end do (vector-push-extend (aref buf i) (collected s)))))
+
+(defun collected-string (s)
+  (sb-thread:with-mutex ((collect-lock s))
+    (sb-ext:octets-to-string (coerce (collected s) '(simple-array (unsigned-byte 8) (*)))
+                             :external-format '(:utf-8 :replacement #\ufffd))))
+
+(defun wait-until (fn &optional (seconds 30))
+  (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+        until (funcall fn)
+        do (when (> (get-internal-real-time) deadline) (return nil)) (sleep 0.02)
+        finally (return t)))
+
+(deftest test-machine-shell-on-streams "console"
+  (with-test-machine (m)
+    (let ((out (make-string-output-stream)))
+      (let ((code (let ((*standard-input* (make-string-input-stream (format nil "echo a-$((1+2))~%echo é >&2~%exit 3~%")))
+                        (*standard-output* out))
+                    (machine-shell m))))
+        (check "the exit code of the program" (eql code 3))
+        (check "what it wrote, on *standard-output*" (let ((s (get-output-stream-string out)))
+                                                       (and (search "a-3" s) (search "é" s))))))
+    (let ((out (make-string-output-stream)))
+      (check "the end of the input ends the program's input"
+             (eql 0 (let ((*standard-input* (make-string-input-stream (format nil "echo b~%")))
+                          (*standard-output* out))
+                      (machine-shell m :program '("cat")))))
+      (check "cat wrote back the line" (string= (get-output-stream-string out) (format nil "echo b~%"))))
+    (check "the program and its user"
+           (let ((out (make-string-output-stream)))
+             (let ((*standard-input* (make-string-input-stream ""))
+                   (*standard-output* out))
+               (machine-shell m :program '("sh" "-c" "id -u; pwd") :user "root" :directory "/tmp"))
+             (string= (get-output-stream-string out) (format nil "0~%/tmp~%"))))
+    (check "no terminal for it on streams"
+           (let ((out (make-string-output-stream)))
+             (let ((*standard-input* (make-string-input-stream ""))
+                   (*standard-output* out))
+               (machine-shell m :program '("sh" "-c" "tty || true")))
+             (search "not a tty" (get-output-stream-string out))))))
+
+(deftest test-machine-console-input "console"
+  (let ((console (make-instance 'collecting-octet-stream :direction :output)))
+    (with-test-machine (m :console console)
+      (machine-console-input m (format nil "echo hi-$((6*7)) ü~%"))
+      (check "the console's shell reads what is typed"
+             (wait-until (lambda () (search "hi-42 ü" (collected-string console)))))
+      (check "a byte stream gets the console's bytes as they are (a terminal's escape sequences too)"
+             (find 27 (sb-thread:with-mutex ((collect-lock console)) (copy-seq (collected console)))))
+      (machine-console-input m (sb-ext:string-to-octets (format nil "echo octets~%")))
+      (check "octets too" (wait-until (lambda () (search (format nil "~%octets") (collected-string console)))))
+      (machine-close m)
+      (check "a machine that has stopped"
+             (error-is (failure (machine-console-input m "x")) :stopped)))))
+
+;;; On a terminal: another Lisp of this core, under a pty, typed at as a person would
+
+(defvar *temp-files* nil)
+
+(defun pty-lisp (forms)
+  "Start this Lisp's core under a pseudo-terminal, loading cl-linux and running forms. nil where no pty can be
+   opened (some sandboxes and CI runners refuse them)."
+  (let ((script (format nil "~a/pty-~d.lisp" (uiop:temporary-directory) (random 1000000000))))
+    (push script *temp-files*)
+    (with-open-file (out script :direction :output :if-exists :supersede)
+      (with-standard-io-syntax
+        (let ((*package* (find-package :cl-linux)))
+          (format out "(in-package :cl-linux)~%~{~s~%~}" forms))))
+    (handler-case
+        (let ((p (sb-ext:run-program sb-ext:*runtime-pathname*
+                                     (list "--core" (namestring sb-ext:*core-pathname*) "--noinform"
+                                           "--non-interactive" "--load"
+                                           (namestring (merge-pathnames "scripts/load.lisp" (asdf:system-source-directory "cl-linux")))
+                                           "--load" script)
+                                     :pty t :wait nil :environment (cons "TERM=xterm-test"
+                                                        (remove-if (lambda (e) (and (>= (length e) 5) (string= "TERM=" e :end2 5)))
+                                                                   (sb-ext:posix-environ))))))
+          (and (sb-ext:process-pty p) (sb-ext:process-alive-p p) p))
+      (error () nil))))
+
+(defun pty-done (p)
+  (when (sb-ext:process-alive-p p) (sb-ext:process-kill p 9) (sb-ext:process-wait p))
+  (sb-ext:process-close p))
+
+(defun pty-type (p text) (let ((pty (sb-ext:process-pty p))) (write-string text pty) (finish-output pty)))
+
+(defun pty-expect (p text &optional (seconds 120))
+  "Read the pty until text has come; all read so far, or nil at the time limit or the end. The guest's line editor
+   asks the terminal where the cursor is (ESC [6n) and waits for the answer: it is given, as a terminal would."
+  (let ((pty (sb-ext:process-pty p)) (seen (make-array 0 :element-type 'character :adjustable t :fill-pointer 0))
+        (ask (format nil "~c[6n" (code-char 27))))
+    (flet ((ends-with (tail) (let ((n (length seen)) (k (length tail)))
+                               (and (>= n k) (string= tail seen :start2 (- n k))))))
+      (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+            do (when (> (get-internal-real-time) deadline) (return nil))
+               (if (listen pty)
+                   (let ((c (read-char-no-hang pty nil :eof)))
+                     (cond ((eq c :eof) (return nil))
+                           (c (vector-push-extend c seen)
+                              (when (ends-with ask) (pty-type p (format nil "~c[1;1R" (code-char 27))))
+                              (when (ends-with text) (return (coerce seen 'simple-string))))))
+                   (sleep 0.02))))))
+
+(defun pty-finish (p &optional (seconds 60))
+  "The exit code of p, waiting up to seconds (then it is killed: nil)."
+  (loop repeat (* seconds 50) while (sb-ext:process-alive-p p) do (sleep 0.02))
+  (if (sb-ext:process-alive-p p)
+      (progn (sb-ext:process-kill p 9) (sb-ext:process-wait p) nil)
+      (sb-ext:process-exit-code p)))
+
+(deftest test-machine-shell-on-a-terminal "console"
+  (let ((p (pty-lisp `((let ((m (new-machine :memory-bytes ,(* 128 1024 1024))))
+                         (sb-posix:ioctl 0 #+darwin #x80087467 #-darwin #x5414
+                                         (sb-alien:sap-alien (sb-alien:alien-sap
+                                                              (let ((w (sb-alien:make-alien (sb-alien:unsigned 16) 4)))
+                                                                (setf (sb-alien:deref w 0) 31 (sb-alien:deref w 1) 101
+                                                                      (sb-alien:deref w 2) 0 (sb-alien:deref w 3) 0)
+                                                                w))
+                                                             (* t)))
+                         (format t "~&ready~%") (finish-output)
+                         (let ((code (machine-shell m)))
+                           (format t "~&shell-ended ~d~%" code) (finish-output)
+                           (format t "~&escaped ~d~%line1~%line2~%" (machine-shell m)) (finish-output)
+                           (machine-close m)
+                           (sb-ext:exit :code 0 :abort t)))))))
+    (if (null p)
+        (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-machine-shell-on-a-terminal)
+        (unwind-protect
+             (progn
+               (check "the child Lisp starts" (pty-expect p "ready" 300))
+               (pty-type p (format nil "stty size; tty; echo $TERM~c" #\Return))
+               (check "the guest's terminal: this one's size and TERM, a terminal of its own"
+                      (let ((seen (pty-expect p "xterm-test")))
+                        (and seen (search "31 101" seen) (search "/dev/pts/" seen))))
+               ;; Typed as a person would: each line once the prompt is there (the guest's line editor asks the
+               ;; terminal where the cursor is, and takes what comes next as the answer)
+               (pty-expect p "# " 30)
+               (pty-type p (format nil "cat > /dev/null~c" #\Return))
+               (pty-expect p (format nil "/dev/null~c~%" #\Return) 30)
+               (sleep 0.5)
+               (pty-type p (string (code-char 3)))
+               (check "Ctrl-C goes to the guest's program, not to this Lisp"
+                      (and (pty-expect p "# " 30)
+                           (progn (pty-type p (format nil "echo after-$((2*3))~c" #\Return))
+                                  (pty-expect p "after-6" 30))))
+               (pty-expect p "# " 30)
+               (pty-type p (format nil "exit 5~c" #\Return))
+               (check "the exit code" (pty-expect p "shell-ended 5" 60))
+               (pty-expect p "# " 60)
+               (pty-type p (format nil "sleep 1000~c" #\Return))
+               (pty-expect p (format nil "1000~c~%" #\Return) 30)
+               (sleep 0.3)
+               (pty-type p (string (code-char 29)))
+               (check "Ctrl-] kills a program that does not end" (pty-expect p "escaped 137" 60))
+               (check "the terminal is put back: a newline returns the carriage again"
+                      (pty-expect p (format nil "line1~c~%line2" #\Return) 30))
+               (check "the Lisp ends" (eql 0 (pty-finish p))))
+          (pty-done p)))))
+
+(deftest test-run-console-on-a-terminal "console"
+  (let ((p (pty-lisp `((format t "~&ready~%") (finish-output)
+                       (let ((why (run-console :memory-bytes ,(* 128 1024 1024) :timeout 300)))
+                         (format t "~&console-ended ~(~a~)~%" (first why)) (finish-output)
+                         (sb-ext:exit :code 0 :abort t))))))
+    (if (null p)
+        (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-run-console-on-a-terminal)
+        (unwind-protect
+             (progn
+               (check "the console's shell prompts" (pty-expect p "# " 300))
+               (pty-type p (format nil "echo hi-$((6*7))~c" #\Return))
+               (check "what is typed reaches it" (pty-expect p "hi-42" 60))
+               (pty-type p (string (code-char 29)))
+               (check "Ctrl-] leaves" (pty-expect p "console-ended escape" 60))
+               (check "and the Lisp goes on" (eql 0 (pty-finish p))))
+          (pty-done p)))))
+
+(dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
 
 (format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)

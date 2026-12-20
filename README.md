@@ -62,6 +62,9 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - Connections: `machine-dial` gives a Lisp stream to an address of the guest (tcp, unix; udp with `datagram-send` /
   `datagram-receive`), `machine-wait-for` waits for a server of the guest, and `machine-publish` makes an address of
   the guest reachable on the host (as `docker run -p`). The machine needs no network for any of them.
+- By hand: `machine-shell` runs a shell of the guest on this Lisp's terminal, with a terminal of its own in the
+  guest (as `docker run -t`), or, in an editor's REPL, on the REPL's streams a line at a time. `run-console` boots
+  the kernel on this terminal (`Ctrl-]` leaves), and `machine-console-input` types on a machine's console.
 - Lisp forms: `with-machine`, `with-host-dir`, `with-machine-fs`, `with-guest-file` and `with-open-guest-file`
   close what they open however their body is left; the library's objects print what they are at the REPL.
 - Files: `machine-copy-to` / `machine-copy-from` (tar archives, as docker cp).
@@ -96,6 +99,8 @@ With Roswell:
 ```sh
 ros install kawakami-o3/cl-linux
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # a shell of the guest on this terminal
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # the kernel's console; Ctrl-] leaves
 ```
 
 With Quicklisp (in `local-projects`):
@@ -120,6 +125,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
 | `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
 | `src/connect.lisp` | Connections to the guest's servers and published ports (go-linux's `forward.go`, `ready.go`) |
+| `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
@@ -142,7 +148,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # The public API (machines, Cmd, Exec, copying, terminals, mounts, host programs, machine-fs); copying, host
-# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api,connect picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api,connect,console picks groups (console's terminal tests need a pseudo-terminal, and are skipped where none can be opened); LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 
