@@ -49,8 +49,11 @@
     (:enospc 28 "no space left on device") (:espipe 29 "illegal seek") (:erofs 30 "read-only file system")
     (:emlink 31 "too many links") (:epipe 32 "broken pipe") (:enametoolong 36 "file name too long")
     (:enosys 38 "function not implemented") (:enotempty 39 "directory not empty")
-    (:eloop 40 "too many levels of symbolic links") (:enetunreach 101 "network is unreachable")
-    (:etimedout 110 "connection timed out") (:econnrefused 111 "connection refused") (:ehostunreach 113 "no route to host")))
+    (:eloop 40 "too many levels of symbolic links") (:eproto 71 "protocol error")
+    (:eoverflow 75 "value too large for defined data type") (:eilseq 84 "invalid or incomplete multibyte or wide character")
+    (:eopnotsupp 95 "operation not supported") (:enetunreach 101 "network is unreachable")
+    (:etimedout 110 "connection timed out") (:econnrefused 111 "connection refused") (:ehostunreach 113 "no route to host")
+    (:estale 116 "stale file handle") (:edquot 122 "disk quota exceeded")))
 
 (defun errno-value (key) (or (second (assoc key *errnos*)) (error "unknown errno ~s" key)))
 
@@ -245,12 +248,30 @@
 
 
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses console (wasm (default-wasm)) cache)
+                      randomize-addresses mounts console (wasm (default-wasm)) cache)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
    are program defaults (go-linux's ProcessConfig), exec-timeout (seconds) and max-exec-output-bytes are
-   Limits. console is where the kernel console output goes (nil discards it). cache is where the translated
-   kernel is kept: by default a directory named after wasm's contents (default-cache)."
+   Limits. mounts is a list of make-mount: with mounts, this waits for the guest to boot and mount them (as
+   go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
+   translated kernel is kept: by default a directory named after wasm's contents (default-cache)."
+  (let* ((mounts (resolve-mounts mounts))
+         (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                               randomize-addresses console wasm cache)))
+    ;; Outside *machine-lock*: a failure closes the machine, which takes it. It is closed once the failure has
+    ;; unwound, so that no lock taken where it was signaled is held while the machine stops.
+    (let ((ok nil))
+      (unwind-protect
+           (handler-bind ((error (lambda (e)
+                                   (unless (typep e 'linux-error)
+                                     (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
+             (mount-all m mounts)
+             (setf ok t))
+        (unless ok (machine-close m))))
+    m))
+
+(defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                          randomize-addresses console wasm cache)
   (sb-thread:with-mutex (*machine-lock*)
     (let ((cur *current-machine*))
       (when (and cur (null (machine-result cur)))

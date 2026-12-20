@@ -8,7 +8,12 @@
   (:shadow #:import)
   (:export
    ;; Machine
-   #:new-machine #:machine-close #:machine-stopped-p #:machine-exec #:machine-command
+   #:new-machine #:machine-close
+   #:make-mount #:mount #:mount-path #:mount-fs #:mount-read-only #:open-host-dir #:host-dir-close #:host-dir
+   #:fs-stat #:fs-read-dir #:fs-open-file #:fs-read-link #:fs-write-file #:fs-mkdir #:fs-remove #:fs-rename
+   #:fs-symlink #:fs-link #:fs-chmod #:fs-chtimes #:fs-error
+   #:file-info #:make-file-info #:file-info-name #:file-info-type #:file-info-mode #:file-info-size
+   #:file-info-mtime #:file-info-ino #:machine-stopped-p #:machine-exec #:machine-command
    #:machine-copy-to #:machine-copy-from #:open-image-file #:image-file
    #:exec-result #:exec-result-stdout #:exec-result-stderr #:exec-result-exit-code #:exec-result-signal
    ;; Cmd

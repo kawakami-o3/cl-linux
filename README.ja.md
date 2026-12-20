@@ -4,7 +4,7 @@
 
 [go-linux](https://github.com/goccy/go-linux) の Common Lisp (SBCL) 版。Linux カーネル
 ([unkernel](https://github.com/pithings/unkernel) の wasm) を Common Lisp に翻訳し、SBCL のプロセスの中で動かす。
-ゲストでプログラムを動かし、標準入出力と終了コードを受け取り、ファイルを出し入れできる。
+ゲストでプログラムを動かし、標準入出力と終了コードを受け取り、ファイルを出し入れし、ホストのディレクトリをマウントできる。
 
 ```lisp
 (let ((m (cl-linux:new-machine)))
@@ -12,6 +12,14 @@
     (cl-linux:machine-close m)))
 ;; => #S(CL-LINUX:EXEC-RESULT :STDOUT "Linux aarch64
 ;;    " :STDERR "" :EXIT-CODE 0 :SIGNAL 0)
+```
+
+```lisp
+(let* ((dir (cl-linux:open-host-dir "/tmp/shared"))
+       (m (cl-linux:new-machine :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))))
+  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest"))
+    (cl-linux:machine-close m)
+    (cl-linux:host-dir-close dir)))
 ```
 
 **開発の初期段階。** API は変わる。
@@ -23,9 +31,12 @@
 - プログラム: `machine-exec` (終わりまで動かして出力を返す) と `machine-command` / `cmd-*` (os/exec の Cmd の形。
   パイプ、シグナル、Stop、端末)。
 - ファイルの出し入れ: `machine-copy-to` / `machine-copy-from` (tar、docker cp と同じ)。
+- マウント: ホストのディレクトリ (`open-host-dir`。ホストは macOS のみ) や `fs-*` のメソッドを持つ Lisp のオブジェクトを、
+  ゲストの好きなパスに見せる (`new-machine :mounts`、9P)。ゲストは `..` でもシンボリックリンクでもホストのディレクトリの
+  外へ出られない。
 - 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
 
-まだないもの: ネットワーク、ホストのディレクトリのマウント、ホストのプログラム、OCI イメージ、スナップショット、JIT。
+まだないもの: ネットワーク、ホストのプログラム、ホストからゲストのファイルを読む (`FS`)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
 
 ## 要るもの
 
@@ -66,6 +77,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/host.lisp` | カーネルのホスト (WASI の import、カーネルタスクのスレッド、割り込み、ブロックデバイス、vsock のデバイス) |
 | `src/vsock.lisp` `session.lisp` | vsock とセッション (go-linux の `internal/vsock`、`internal/session` と同じ取り決め) |
 | `src/linux.lisp` `tar.lisp` | 公開 API と tar |
+| `src/p9.lisp` `hostfs.lisp` | 9P2000.L のファイルサーバ、ホストのディレクトリ、`fs-*` のファイルシステムとマウント (go-linux の `internal/p9`、`internal/hostfs`、`mount.go`) |
 | `tests/` | テスト (go-linux の同名のテストと同じ確認) |
 | `bench/` | 計測 |
 | `scripts/` | 開発用: リポジトリから読み込む、コアを作る、コンソールで起動する |
@@ -81,10 +93,12 @@ sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/tar-test.lisp      # go が要る
+sbcl --non-interactive --load scripts/load.lisp --load tests/p9-test.lisp
+sbcl --non-interactive --load scripts/load.lisp --load tests/hostfs-test.lisp
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
-# 公開 API (マシン、Cmd、Exec、コピー、端末)。コピーには GO_LINUX_GUEST_END が要る。
-# LINUX_TEST=exec,copy でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# 公開 API (マシン、Cmd、Exec、コピー、端末、マウント)。コピーには GO_LINUX_GUEST_END が要る。
+# LINUX_TEST=exec,copy,mount でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

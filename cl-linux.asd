@@ -16,4 +16,6 @@
                (:file "host")
                (:file "session")
                (:file "tar")
-               (:file "linux")))
+               (:file "linux")
+               (:file "p9")
+               (:file "hostfs")))
