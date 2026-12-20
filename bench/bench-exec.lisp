@@ -1,7 +1,7 @@
 ;;;; Same measurement as go-linux's BenchmarkExec: run `true` repeatedly on a started machine (the BOOT_DISKS
 ;;;; image). The average over EXEC_BENCH_N runs (default 200). Like go-linux's BenchmarkBootToFirstExec, it
 ;;;; also reports the average of EXEC_BENCH_BOOTS rounds (default 10) of booting, getting the result of the
-;;;; first true, and stopping.
+;;;; first true, and stopping. Then the same through the public API (new-machine, machine-exec, machine-close).
 ;;;; sbcl --core kernel.core --non-interactive --load bench/bench-exec.lisp
 (in-package :cl-linux)
 (let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
@@ -28,5 +28,22 @@
   (dotimes (i n) (exec '("true")))
   (format t "~&exec true: ~,3f ms/op (~d runs, ~d kernel threads created)~%"
           (/ (* 1000 (- (now-seconds) t0)) n) n (- *threads-created* th0)))
+;; The same through the public API: new-machine / machine-exec / machine-close.
+(stop-machine)
+(let ((image (let ((spec (sb-ext:posix-getenv "BOOT_DISKS"))) (and spec (plusp (length spec)) spec)))
+      (boots (parse-integer (or (sb-ext:posix-getenv "EXEC_BENCH_BOOTS") "10")))
+      (n (parse-integer (or (sb-ext:posix-getenv "EXEC_BENCH_N") "200"))))
+  (let ((t0 (now-seconds)))
+    (dotimes (i boots)
+      (let ((m (new-machine :image image)))
+        (machine-exec m '("true"))
+        (machine-close m)))
+    (format t "~&machine: boot to first machine-exec: ~,1f ms/op (~d boots)~%" (/ (* 1000 (- (now-seconds) t0)) boots) boots))
+  (let ((m (new-machine :image image)))
+    (machine-exec m '("true"))
+    (let ((t0 (now-seconds)))
+      (dotimes (i n) (machine-exec m '("true")))
+      (format t "~&machine: machine-exec true: ~,3f ms/op (~d runs)~%" (/ (* 1000 (- (now-seconds) t0)) n) n))
+    (machine-close m)))
 (finish-output)
 (sb-ext:exit :code 0 :abort t)

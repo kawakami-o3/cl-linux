@@ -146,7 +146,7 @@
                      (setf (bpipe-tail p) cell)
                      (incf (bpipe-size p) n) (incf start n)
                      (sb-thread:condition-broadcast (bpipe-q p))))))
-    (length data)))
+    (- end start)))
 
 (defun bpipe-read-some (p buf &optional (start 0) (end (length buf)))
   "Read what has arrived into buf (waiting until something arrives). Returns 0 at the end. If the writer
@@ -245,16 +245,21 @@
 
 
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses console (wasm (default-wasm)) (cache (default-cache)))
+                      randomize-addresses console (wasm (default-wasm)) cache)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
    are program defaults (go-linux's ProcessConfig), exec-timeout (seconds) and max-exec-output-bytes are
-   Limits. console is where the kernel console output goes (nil discards it)."
+   Limits. console is where the kernel console output goes (nil discards it). cache is where the translated
+   kernel is kept: by default a directory named after wasm's contents (default-cache)."
   (sb-thread:with-mutex (*machine-lock*)
     (let ((cur *current-machine*))
       (when (and cur (null (machine-result cur)))
         (lerror "linux: another machine runs in this process (one at a time: its kernel state is global)"))
       (when cur (setf (machine-ended cur) (machine-result cur))))
+    ;; A machine that ended by itself (a panic, a power-off) may still be unwinding its kernel tasks, which use
+    ;; the module, the memory size and the disks this function replaces: wait for them first.
+    (when (and *result* (not (wait-workers-idle)))
+      (lerror "linux: ~d kernel tasks of the previous machine are still running" *busy-workers*))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
     (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
           (min (initial-memory-bytes)))
@@ -267,7 +272,7 @@
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))
     (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" ""))
-    (instantiate wasm cache)
+    (instantiate wasm (or cache (default-cache wasm)))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
                             :max-output max-exec-output-bytes)))
@@ -283,7 +288,7 @@
       (when (and (eq m *current-machine*) (null (machine-ended m)))
         (stop-machine)
         ;; Wait until the kernel task lets go (so the next new-machine need not wait)
-        (loop repeat 1000 until (zerop *busy-workers*) do (sleep 0.01))
+        (wait-workers-idle)
         (setf (machine-ended m) *result*))))
   nil)
 
@@ -380,7 +385,7 @@
                     (cond ((machine-result m) (error (stopped-condition m)))
                           ((past-p deadline) (error 'deadline-exceeded))
                           (t (error e)))))))
-      (let ((p (with-deadline-action (deadline fired) (vsock-close conn)
+      (let ((p (with-deadline-action (deadline fired) (ignore-errors (vsock-close conn))
                  (handler-case (session-start (vsock-conn-ops conn) args :env env :dir dir :user (or user "")
                                               :terminal terminal)
                    (session-too-long ()
@@ -388,9 +393,9 @@
                                          :cause (make-errno :e2big)))
                    (error (e)
                      (cond (fired (error 'deadline-exceeded))
-                           ((machine-result m) (error (stopped-condition m)))
                            ((and (typep e 'session-error) (eq (session-error-kind e) :protocol))
                             (lerror "linux: cannot run ~s: ~a" (first args) (session-error-message e)))
+                           ((machine-result m) (error (stopped-condition m)))
                            (t (error e))))))))
         (setf (cmd-process c) p)
         (cmd-copy-out c (cmd-stdout c) (sp-stdout p) (cmd-own-stdout c))
@@ -486,12 +491,22 @@
   (when (cmd-started c) (lerror "linux: StderrPipe after the Cmd started"))
   (let ((p (make-bpipe))) (setf (cmd-stderr c) p (cmd-own-stderr c) p) p))
 
+(defun session-call (c fn &rest args)
+  "Call a session function on c's program; its failure is the machine's stop when the machine has stopped,
+   otherwise a linux-error caused by it."
+  (handler-case (apply fn (cmd-process c) args)
+    (error (e)
+      (let ((m (cmd-machine c)))
+        (if (machine-result m)
+            (error (stopped-condition m))
+            (error 'linux-error :message (format nil "linux: ~a" e) :cause e))))))
+
 (defun cmd-signal (c sig)
   "Send a signal to the running program (named ones only; real-time signals cannot be sent)."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (let ((name (signal-name sig)))
     (unless name (lerror "linux: ~a cannot be sent to a program" (signal-string sig)))
-    (session-signal (cmd-process c) name)
+    (session-call c #'session-signal name)
     nil))
 
 (defun cmd-stop (c &key timeout)
@@ -507,7 +522,7 @@
   "Report the terminal window size (the program receives SIGWINCH)."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (unless (cmd-terminal c) (lerror "linux: the Cmd's program runs on no terminal"))
-  (session-resize (cmd-process c) rows cols)
+  (session-call c #'session-resize rows cols)
   nil)
 
 ;;; ---- Exec ----
