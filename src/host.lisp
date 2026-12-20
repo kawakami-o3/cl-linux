@@ -93,18 +93,34 @@
   (let ((c (find name (module-customs *m*) :key #'first :test #'string=)))
     (when c (subseq (module-bytes *m*) (second c) (third c)))))
 
-(defvar *mem-reserve* (+ (expt 2 32) (expt 2 24)))
+(defvar *mem-reserve* (+ (expt 2 33) (expt 2 24))
+  "Address space reserved for the guest's memory: every address a load or store computes (a u32 address and a u32
+   offset) falls inside. Only the RAM's part can be read and written; the rest faults, as a trap (go-linux's guard
+   pages).")
 
 (defvar *mem-mapped* nil "Guest memory mmapped by init-memory (released on the next boot)")
 
-(defun init-memory ()
+(defun guard-reservation (sap)
+  "Make the whole reservation at sap a guard (inaccessible), dropping its pages, and keep the addresses: mapped
+   over in place rather than unmapped, so they are never handed to something else while **mem** points there."
+  (sb-posix:mmap sap *mem-reserve* sb-posix:prot-none
+                 (logior sb-posix:map-private sb-posix:map-anon sb-posix:map-fixed) -1 0))
+
+(defun release-memory ()
+  "Give the guest's memory back (once no kernel task runs). Code that still looked would fault, as outside the RAM."
   (when *mem-mapped*
-    (sb-posix:munmap *mem-mapped* *mem-reserve*)
-    (setf *mem-mapped* nil))
-  (let ((sap (sb-posix:mmap nil *mem-reserve*
-                            (logior sb-posix:prot-read sb-posix:prot-write)
-                            (logior sb-posix:map-private sb-posix:map-anon)
-                            -1 0)))
+    (guard-reservation *mem-mapped*)))
+
+(defun init-memory ()
+  (unless (<= *ram-bytes* (expt 2 32))
+    (error "a guest's memory is at most 4 GiB (wasm32): ~d bytes asked" *ram-bytes*))
+  ;; One reservation for the process: each boot clears it and opens its RAM part
+  (let ((sap (if *mem-mapped*
+                 (guard-reservation *mem-mapped*)
+                 (sb-posix:mmap nil *mem-reserve* sb-posix:prot-none
+                                (logior sb-posix:map-private sb-posix:map-anon)
+                                -1 0))))
+    (sb-posix:mprotect sap *ram-bytes* (logior sb-posix:prot-read sb-posix:prot-write))
     (setf cl-linux.kernel::**mem** sap *mem-mapped* sap)
     ;; The kernel learns the RAM size from memory.size. Grow it to the configured size before booting
     ;; (same as go-linux).
@@ -125,6 +141,8 @@
 (defun init-table ()
   (let* ((n (limits-min (second (first (module-tables *m*)))))
          (tab (make-array n :initial-element #'trap-slot)))
+    ;; Built again at every boot: the slots of the last one are the same, and would pile up
+    (clrhash *table-slots*)
     (dolist (e (module-elems *m*))
       (when (eq (elem-mode e) :active)
         (loop for fi in (elem-funcs e)
@@ -192,6 +210,8 @@
 (defun finish-kernel (result)
   ;; The first end wins: a panic on a kernel thread can race machine-close's stop on the user's thread
   (when (null (sb-ext:compare-and-swap (symbol-value '*result*) nil result))
+    ;; The running task's code sees it at its next loop, if it does not enter the host first
+    (setf cl-linux.kernel::**stop** t)
     ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
     (when *vsock* (vsock-host-close *vsock*))
     (dolist (f *stop-hooks*) (funcall f))
@@ -295,8 +315,18 @@
              +esuccess+)))
 
 (defun wasi-random-get (buf n)
-  (dotimes (k (ldb (byte 32 0) n)) (setf (m8 (+ buf k)) (random 256)))
-  +esuccess+)
+  "The operating system's random bytes (getentropy, at most 256 a call), as go-linux's crypto/rand."
+  (let ((chunk (make-array 256 :element-type '(unsigned-byte 8))) (n (ldb (byte 32 0) n)) (at 0))
+    (loop while (< at n)
+          do (let ((k (min 256 (- n at))))
+               (unless (zerop (sb-sys:with-pinned-objects (chunk)
+                                (sb-alien:alien-funcall
+                                 (sb-alien:extern-alien "getentropy" (function sb-alien:int sb-sys:system-area-pointer sb-alien:unsigned-long))
+                                 (sb-sys:vector-sap chunk) k)))
+                 (error "getentropy failed"))
+               (dotimes (i k) (setf (m8 (+ buf at i)) (aref chunk i)))
+               (incf at k)))
+    +esuccess+))
 
 (defun iovecs (iovs n)
   (loop for i below n
@@ -461,15 +491,18 @@
 
 (defun report-error (e)
   (format *error-output* "~&~%*** kernel thread error: ~a~%" e)
-  (let ((n 0))
+  (block walk
+   (let ((n 0))
     (sb-debug:map-backtrace
      (lambda (frame)
        (let* ((name (sb-di:debug-fun-name (sb-di:frame-debug-fun frame)))
               (s (and (symbolp name) (symbol-name name))))
          (when (and s (> (length s) 1) (char= (char s 0) #\F) (every #'digit-char-p (subseq s 1)))
            (setf name (format nil "~a (~a)" s (fname-of (parse-integer s :start 1)))))
-         (when (< (incf n) 60)
-           (format *error-output* "  ~d: ~a~%" n name))))))
+         (if (< (incf n) 60)
+             (format *error-output* "  ~d: ~a~%" n name)
+             ;; A deep stack (an exhausted one has millions of frames) is not walked to its end
+             (return-from walk)))))))
   (format *error-output* "panic text so far: ~a~%"
           (sb-ext:octets-to-string (coerce *panic-text* '(vector (unsigned-byte 8)))
                                    :external-format '(:utf-8 :replacement #\?)))
@@ -488,14 +521,26 @@
 (defun run-task (task fn)
   (let ((*self* task))
     (setf *running* task)
-    (handler-case
-        (handler-bind ((error (lambda (e)
-                                (unless (typep e 'stack-dropped)
-                                  (report-error e)
-                                  (finish-kernel (list :error (princ-to-string e)))))))
-          (funcall fn))
-      (stack-dropped () nil)
-      (error () nil))))
+    ;; wasm's floats never trap: NaN and the infinities are values (a guest's log(0) must not stop the machine)
+    (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow)
+      (handler-case
+          ;; serious-condition, not only error: an exhausted stack (a recursion with no end) is a
+          ;; storage-condition, which would otherwise end the whole process
+          (handler-bind ((serious-condition
+                           (lambda (e)
+                             ;; An exhausted stack is told once it has unwound (below), not on what is left of it
+                             (unless (typep e '(or stack-dropped storage-condition))
+                               (if (typep e 'sb-sys:memory-fault-error)
+                                   ;; Outside the guest's RAM: its guard (init-memory)
+                                   (finish-kernel (list :error "wasm trap: out of bounds memory access"))
+                                   (progn (report-error e)
+                                          (finish-kernel (list :error (princ-to-string e)))))))))
+            (funcall fn))
+        (stack-dropped () nil)
+        (storage-condition (e)
+          (format *error-output* "~&~%*** kernel thread error: ~a~%" e)
+          (finish-kernel (list :error (princ-to-string e))))
+        (serious-condition () nil)))))
 
 (defvar *busy-workers* 0 "Number of threads running a task (after a stop, wait for 0 before the next boot)")
 (defvar *workers-idle* (sb-thread:make-waitqueue :name "workers idle") "Signaled when *busy-workers* reaches 0")
@@ -844,7 +889,7 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "1"
+(defparameter *translator-version* "2"
   "Bump when the translator's output changes. It is part of the default cache location, so stale caches are not used.")
 
 (defun default-wasm ()
@@ -897,6 +942,7 @@
     (unless (wait-workers-idle)
       (error "~d kernel tasks of the previous machine are still running" *busy-workers*)))
   (setf *result* nil
+        cl-linux.kernel::**stop** nil
         *done* (sb-thread:make-semaphore)
         *wake* (sb-thread:make-semaphore)
         ;; Console input left from an earlier machine is not this one's

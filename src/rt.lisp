@@ -77,6 +77,62 @@
 (defdiv i64.div_s 64 t truncate) (defdiv i64.div_u 64 nil truncate)
 (defdiv i64.rem_s 64 t rem) (defdiv i64.rem_u 64 nil rem)
 
+;;; ---- Stopping running code ----
+;;; Set when the machine stops (finish-kernel). The translated code looks at it where a loop goes back to its head,
+;;; so a kernel that loops without entering the host (one whose memory a program corrupted, say) is stopped too:
+;;; there the task unwinds as it does at its next entry into the host. A load and a branch: no count is kept, since
+;;; stopping is all it is for (go-linux counts steps, for its step limit too).
+(sb-ext:defglobal **stop** nil)
+(defmacro loop-check () '(when **stop** (cl-linux::check-alive)))
+
+;;; ---- Floats ----
+;;; Float traps are masked on the threads that run the kernel (wasm's floats are IEEE's, and never trap): these
+;;; give wasm's results where Common Lisp's differ. NaN is asked of float-nan-p rather than of a comparison, which
+;;; says what is meant and does not lean on how the compiler orders a comparison's operands.
+(defmacro fmin (a b)
+  `(let ((a ,a) (b ,b))
+     (cond ((sb-ext:float-nan-p a) a) ((sb-ext:float-nan-p b) b)
+           ((= a b) (if (minusp (float-sign a)) a b))   ; -0 is the smaller zero
+           (t (min a b)))))
+(defmacro fmax (a b)
+  `(let ((a ,a) (b ,b))
+     (cond ((sb-ext:float-nan-p a) a) ((sb-ext:float-nan-p b) b)
+           ((= a b) (if (minusp (float-sign a)) b a))
+           (t (max a b)))))
+(defmacro fsqrt (a type)
+  ;; sqrt of a negative float is a complex in Common Lisp, NaN in wasm
+  (if (eq type 'double-float)
+      `(sb-kernel:%sqrt ,a)
+      `(coerce (sb-kernel:%sqrt (coerce ,a 'double-float)) 'single-float)))
+
+(defun trunc-bounds (bits signed)
+  "(values lo lo-inclusive hi min max): a float x converts to a bits-wide integer when lo < x (<= if inclusive) and
+   x < hi; min and max are the integer's range."
+  (cond ((and signed (= bits 32)) (values -2147483649d0 nil 2147483648d0 (- (expt 2 31)) (1- (expt 2 31))))
+        ((= bits 32) (values -1d0 nil 4294967296d0 0 (1- (expt 2 32))))
+        (signed (values -9.223372036854775808d18 t 9.223372036854775808d18 (- (expt 2 63)) (1- (expt 2 63))))
+        (t (values -1d0 nil 1.8446744073709551616d19 0 (1- (expt 2 64))))))
+
+(defmacro trunc-checked (x bits signed)
+  "i32/i64.trunc_f32/f64_s/u: truncate, trapping on NaN and on a value out of range."
+  (multiple-value-bind (lo incl hi) (trunc-bounds bits signed)
+    `(let ((d (coerce ,x 'double-float)))
+       (declare (double-float d))
+       (cond ((sb-ext:float-nan-p d) (trap "invalid conversion to integer"))
+             ((and (,(if incl '>= '>) d ,lo) (< d ,hi)) (,(if (= bits 32) 'w32 'w64) (truncate d)))
+             (t (trap "integer overflow"))))))
+
+(defmacro trunc-sat (x bits signed)
+  "i32/i64.trunc_sat_f32/f64_s/u: truncate, NaN to 0 and a value out of range to the nearest end of the range."
+  (multiple-value-bind (lo incl hi min max) (trunc-bounds bits signed)
+    (let ((w (if (= bits 32) 'w32 'w64)))
+      `(let ((d (coerce ,x 'double-float)))
+         (declare (double-float d))
+         (cond ((sb-ext:float-nan-p d) 0)
+               ((,(if incl '< '<=) d ,lo) (,w ,min))
+               ((>= d ,hi) (,w ,max))
+               (t (,w (truncate d))))))))
+
 (defmacro i32.clz (a) `(- 32 (integer-length (u32 ,a))))
 (defmacro i64.clz (a) `(- 64 (integer-length (u64 ,a))))
 (defmacro i32.ctz (a) `(let ((u (u32 ,a))) (if (zerop u) 32 (1- (integer-length (logand u (- u)))))))
@@ -85,10 +141,10 @@
 (defmacro i64.popcnt (a) `(logcount (u64 ,a)))
 
 ;;; ---- Effective addresses and memory access ----
-;;; ea = u32(addr) + offset. No bounds check (no isolation yet).
+;;; ea = u32(addr) + offset. No check here: what is outside the guest's RAM is a guard that faults (init-memory).
 (defmacro ea (addr off) (if (zerop off) `(u32 ,addr) `(+ (u32 ,addr) ,off)))
 
-;;; ---- float (barely used by the kernel; exact semantics such as NaN are not supported) ----
+;;; ---- float (bits and values; wasm's results where Common Lisp's differ are under "Floats" above) ----
 (defmacro f32<-bits (x) `(sb-kernel:make-single-float (w32 ,x)))
 (defmacro f64<-bits (x) `(sb-kernel:make-double-float (ash ,x -32) (ldb (byte 32 0) ,x)))
 (defmacro bits<-f32 (x) `(sb-kernel:single-float-bits ,x))
