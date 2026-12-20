@@ -391,6 +391,14 @@
                               while chunk
                               do (when w
                                    (handler-case (funcall w chunk 0 (length chunk))
+                                     ;; The Cmd's own pipe closed by its reader: the rest is dropped, as
+                                     ;; output nobody wants (the program is not killed for it)
+                                     (closed-pipe (e)
+                                       (if (and own-pipe (eq sink own-pipe))
+                                           (setf w nil)
+                                           (progn (cmd-copy-failed c e)
+                                                  (spawn (lambda () (session-close p)))
+                                                  (return))))
                                      (error (e)
                                        (cmd-copy-failed c e)
                                        (spawn (lambda () (session-close p)))
@@ -579,35 +587,41 @@
 
 ;;; ---- Exec ----
 
+(defun output-budget (limit)
+  "The Limits max-exec-output-bytes shared by a program's outputs: (values wrap over-p). wrap turns a sink (a
+   function of data start end) into one that passes on what the budget leaves and then fails, which kills the
+   program; over-p tells whether the budget was spent. A limit of nil or 0 is no limit."
+  (let ((left (or limit 0)) (over nil) (lock (sb-thread:make-mutex :name "output budget")))
+    (values (lambda (sink)
+              (if (and limit (plusp limit))
+                  (lambda (d s e)
+                    (let ((n (sb-thread:with-mutex (lock)
+                               (let ((n (min (- e s) left)))
+                                 (when (< n (- e s)) (setf over t))
+                                 (decf left n)
+                                 n))))
+                      (funcall sink d s (+ s n))
+                      (when (sb-thread:with-mutex (lock) over) (lerror "output budget spent"))))
+                  sink))
+            (lambda () (sb-thread:with-mutex (lock) over)))))
+
 (defun machine-exec (m args &key timeout)
   "Run args to completion and return an exec-result (output as strings). Ending with a nonzero code is not a
    failure. If output exceeds the Limits max-exec-output-bytes, kill the program and signal output-limit (with
    the result)."
-  (let* ((c (apply #'machine-command m args))
-         (limit (machine-max-output m))
-         (left (or limit 0)) (over nil) (lock (sb-thread:make-mutex :name "output budget"))
-         (out (make-obuf)) (err (make-obuf)))
-    (flet ((limited (buf)
-             (if (and limit (plusp limit))
-                 (lambda (d s e)
-                   (let ((n (sb-thread:with-mutex (lock)
-                              (let ((n (min (- e s) left)))
-                                (when (< n (- e s)) (setf over t))
-                                (decf left n)
-                                n))))
-                     (obuf-add buf d s (+ s n))
-                     (when (sb-thread:with-mutex (lock) over) (lerror "output budget spent"))))
-                 (obuf-sink buf))))
-      (setf (cmd-stdout c) (limited out) (cmd-stderr c) (limited err)))
-    (let* ((failure (handler-case (progn (cmd-run c :timeout timeout) nil) (error (e) e)))
-           (res (make-exec-result :stdout (obuf-string out) :stderr (obuf-string err))))
-      (cond ((sb-thread:with-mutex (lock) over) (error 'output-limit :result res))
-            ((typep failure 'exit-error)
-             (setf (exec-result-exit-code res) (exit-error-code failure)
-                   (exec-result-signal res) (exit-error-signal failure))
-             res)
-            (failure (error failure))
-            (t res)))))
+  (let ((c (apply #'machine-command m args))
+        (out (make-obuf)) (err (make-obuf)))
+    (multiple-value-bind (limited over-p) (output-budget (machine-max-output m))
+      (setf (cmd-stdout c) (funcall limited (obuf-sink out)) (cmd-stderr c) (funcall limited (obuf-sink err)))
+      (let* ((failure (handler-case (progn (cmd-run c :timeout timeout) nil) (error (e) e)))
+             (res (make-exec-result :stdout (obuf-string out) :stderr (obuf-string err))))
+        (cond ((funcall over-p) (error 'output-limit :result res))
+              ((typep failure 'exit-error)
+               (setf (exec-result-exit-code res) (exit-error-code failure)
+                     (exec-result-signal res) (exit-error-signal failure))
+               res)
+              (failure (error failure))
+              (t res))))))
 
 ;;; ---- Guest tools (as root from /; outside the machine's environment and deadline) ----
 

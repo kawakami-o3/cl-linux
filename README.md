@@ -8,32 +8,32 @@ run programs in the guest, get their standard output, standard error and exit st
 host directories, run Lisp functions as programs of the guest, and read and write the guest's files from the host.
 
 ```lisp
-(let ((m (cl-linux:new-machine)))
-  (unwind-protect (cl-linux:machine-exec m '("uname" "-sm"))
-    (cl-linux:machine-close m)))
-;; => #S(CL-LINUX:EXEC-RESULT :STDOUT "Linux aarch64
-;;    " :STDERR "" :EXIT-CODE 0 :SIGNAL 0)
+(cl-linux:with-machine (m)
+  (cl-linux:machine-run m '("uname" "-sm") :output :string))
+;; => "Linux aarch64
+;; ", NIL, 0
 ```
 
 ```lisp
-(let* ((dir (cl-linux:open-host-dir "/tmp/shared"))
-       (m (cl-linux:new-machine :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))))
-  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest"))
-    (cl-linux:machine-close m)
-    (cl-linux:host-dir-close dir)))
+;; A host directory mounted in the guest; output streamed to the REPL as it comes
+(cl-linux:with-host-dir (dir "/tmp/shared/")
+  (cl-linux:with-machine (m :mounts (list (cl-linux:make-mount :path "/mnt/host" :fs dir)))
+    (cl-linux:machine-run m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest") :output t)))
 ```
 
 ```lisp
 ;; A Lisp function the guest runs as /usr/bin/greet: it works on the guest's files as the process that ran it.
-(let ((m (cl-linux:new-machine
-          :programs (list (cl-linux:make-program
-                           :path "/usr/bin/greet"
-                           :run (lambda (p)
-                                  (cl-linux:guest-file-write (cl-linux:process-stdout p)
-                                                             (format nil "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
-                                  0))))))
-  (unwind-protect (cl-linux:machine-exec m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z"))
-    (cl-linux:machine-close m)))
+(cl-linux:with-machine (m :programs (list (cl-linux:make-program
+                                           :path "/usr/bin/greet"
+                                           :run (lambda (p)
+                                                  ;; Closing the stream sends what was written (not closing stdout)
+                                                  (with-open-stream (out (cl-linux:guest-file-stream
+                                                                          (cl-linux:process-stdout p)))
+                                                    (format out "hello from Lisp in ~a~%" (cl-linux:process-dir p)))
+                                                  0))))
+  (cl-linux:machine-run m '("sh" "-c" "cd /tmp && greet | tr a-z A-Z") :output :string))
+;; => "HELLO FROM LISP IN /TMP
+;; ", NIL, 0
 ```
 
 **Early development.** The API will change.
@@ -42,8 +42,12 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 
 - Machines: boot and stop, memory size, a disk image (an erofs or ext4 distribution), the programs' default
   environment, working directory and user, and limits on run time and output.
-- Programs: `machine-exec` (runs a program to its end and returns its output) and `machine-command` / `cmd-*` (in the
-  shape of os/exec's Cmd: pipes, signals, Stop, terminals).
+- Programs: `machine-run` (in the shape of `uiop:run-program`: output as a string, lines, octets or to a stream; a
+  failing exit status signals `exit-error` with the restarts `continue`, `use-value` and `retry`), `machine-exec`
+  (the result as a structure, as go-linux's Exec), and `machine-command` / `cmd-*` (in the shape of os/exec's Cmd:
+  pipes and Lisp streams to standard input and output, signals, Stop, terminals).
+- Lisp forms: `with-machine`, `with-host-dir`, `with-machine-fs`, `with-guest-file` and `with-open-guest-file`
+  close what they open however their body is left; the library's objects print what they are at the REPL.
 - Files: `machine-copy-to` / `machine-copy-from` (tar archives, as docker cp).
 - Mounts: a host directory (`open-host-dir`, macOS hosts only) or any Lisp object with `fs-*` methods, seen by the
   guest at a path of its own (`new-machine :mounts`), served over 9P. The guest cannot leave a host directory,
@@ -99,6 +103,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
 | `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
+| `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
 | `scripts/` | For development: load from the repository, build a core, boot on the console |
@@ -120,7 +125,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # Running programs in the guest
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # The public API (machines, Cmd, Exec, copying, terminals, mounts, host programs, machine-fs); copying, host
-# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
+# programs and machine-fs need GO_LINUX_GUEST_END. LINUX_TEST=exec,copy,mount,program,fs,api picks groups; LINUX_TEST_IMAGE=alpine.erofs adds the distribution image test.
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

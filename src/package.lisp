@@ -61,6 +61,10 @@
    #:te-name #:te-typeflag #:te-mode #:te-uid #:te-gid #:te-size #:te-mtime #:te-linkname
    #:te-uname #:te-gname #:te-devmajor #:te-devminor #:te-content
    #:tar-file #:tar-dir #:tar-symlink #:tar-hardlink
+   ;; The Lisp-shaped layer
+   #:with-machine #:with-host-dir #:with-machine-fs #:with-guest-file #:with-open-guest-file #:machine-run
+   #:cmd-stdin-stream #:cmd-stdout-stream #:cmd-stderr-stream #:retry
+   #:octet-stream #:guest-file-stream-file
    ;; Locations
    #:default-wasm #:default-cache))
 

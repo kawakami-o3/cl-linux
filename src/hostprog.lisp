@@ -860,128 +860,20 @@
 
 ;;; ---- A guest-file as a Lisp stream ----
 
-(defclass guest-file-stream (sb-gray:fundamental-binary-input-stream sb-gray:fundamental-binary-output-stream
-                             sb-gray:fundamental-character-input-stream sb-gray:fundamental-character-output-stream)
-  ((file :initarg :file :reader guest-file-stream-file)
-   (in :initform (make-array 65536 :element-type '(unsigned-byte 8)))
-   (in-pos :initform 0) (in-lim :initform 0)
-   (unread :initform nil)
-   (out :initform (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-   (column :initform 0))
-  (:documentation "A guest-file as a bivalent stream: bytes, and characters as UTF-8. Output is buffered until
-   finish-output, force-output or close. Closing the stream does not close the file."))
+(defclass guest-file-stream (octet-stream)
+  ((file :initarg :file :reader guest-file-stream-file))
+  (:documentation "A guest-file as a bivalent stream (see octet-stream). Closing the stream does not close the
+   file."))
 
 (defun guest-file-stream (f)
   "A stream on the guest-file f (format to a process's standard output, read-line from its standard input...)."
   (make-instance 'guest-file-stream :file f))
 
-(defmethod stream-element-type ((s guest-file-stream)) '(unsigned-byte 8))
+(defmethod octet-source-read ((s guest-file-stream) buf start end)
+  (guest-file-read (guest-file-stream-file s) buf :start start :end end))
 
-(defun gfs-fill (s)
-  "Read more from the file when what was read is used up; false at the end."
-  (with-slots (file in in-pos in-lim) s
-    (or (< in-pos in-lim)
-        (let ((n (guest-file-read file in)))
-          (setf in-pos 0 in-lim n)
-          (plusp n)))))
-
-(defun gfs-take-unread (s)
-  "A character put back by unread-char is read again as bytes: its UTF-8 goes in front of what was read."
-  (with-slots (unread in in-pos in-lim) s
-    (when unread
-      (let ((bytes (utf8 (string unread))) (rest (subseq in in-pos in-lim)))
-        (setf unread nil)
-        (when (> (+ (length bytes) (length rest)) (length in))
-          (setf in (make-array (+ (length bytes) (length rest)) :element-type '(unsigned-byte 8))))
-        (replace in bytes)
-        (replace in rest :start1 (length bytes))
-        (setf in-pos 0 in-lim (+ (length bytes) (length rest)))))))
-
-(defmethod sb-gray:stream-read-byte ((s guest-file-stream))
-  (gfs-take-unread s)
-  (with-slots (in in-pos) s
-    (if (gfs-fill s) (prog1 (aref in in-pos) (incf in-pos)) :eof)))
-
-(defmethod sb-gray:stream-read-sequence ((s guest-file-stream) seq &optional (start 0) end)
-  (let ((end (or end (length seq))) (at start))
-    (if (stringp seq)
-        (loop while (< at end)
-              do (let ((c (sb-gray:stream-read-char s)))
-                   (when (eq c :eof) (return))
-                   (setf (char seq at) c)
-                   (incf at)))
-        (with-slots (in in-pos in-lim) s
-          (gfs-take-unread s)
-          (loop while (and (< at end) (gfs-fill s))
-                do (let ((n (min (- end at) (- in-lim in-pos))))
-                     (replace seq in :start1 at :start2 in-pos :end2 (+ in-pos n))
-                     (incf at n) (incf in-pos n)))))
-    at))
-
-(defmethod sb-gray:stream-read-char ((s guest-file-stream))
-  (with-slots (unread in in-pos) s
-    (when unread (return-from sb-gray:stream-read-char (prog1 unread (setf unread nil))))
-    (unless (gfs-fill s) (return-from sb-gray:stream-read-char :eof))
-    (let ((b (aref in in-pos)))
-      (incf in-pos)
-      (when (< b #x80) (return-from sb-gray:stream-read-char (code-char b)))
-      ;; A byte that starts no sequence (a lone continuation byte, #xc0, #xc1, #xf5 and up) is one bad character
-      (let ((len (cond ((<= #xc2 b #xdf) 2) ((<= #xe0 b #xef) 3) ((<= #xf0 b #xf4) 4) (t 1))))
-        (when (= len 1) (return-from sb-gray:stream-read-char #\ufffd))
-        (let ((bytes (make-array len :element-type '(unsigned-byte 8))))
-          (setf (aref bytes 0) b)
-          (loop for i from 1 below len
-                do (if (and (gfs-fill s) (= (logand (aref in in-pos) #xc0) #x80))
-                       (progn (setf (aref bytes i) (aref in in-pos)) (incf in-pos))
-                       ;; Cut short: the byte that cut it is read next
-                       (return-from sb-gray:stream-read-char #\ufffd)))
-          (char (guest-string bytes) 0))))))
-
-(defmethod sb-gray:stream-unread-char ((s guest-file-stream) c)
-  (setf (slot-value s 'unread) c)
-  nil)
-
-(defun gfs-put (s octets)
-  (with-slots (out) s
-    (loop for b across octets do (vector-push-extend b out))
-    (when (>= (fill-pointer out) 65536) (gfs-flush s))))
-
-(defun gfs-flush (s)
-  (with-slots (file out) s
-    (when (plusp (fill-pointer out))
-      (let ((data (coerce out 'octets)))
-        (setf (fill-pointer out) 0)
-        (guest-file-write file data)))))
-
-(defmethod sb-gray:stream-write-byte ((s guest-file-stream) b)
-  (gfs-put s (vector b))
-  b)
-
-(defmethod sb-gray:stream-write-sequence ((s guest-file-stream) seq &optional (start 0) end)
-  (if (stringp seq)
-      (sb-gray:stream-write-string s seq start end)
-      (gfs-put s (subseq seq start end)))
-  seq)
-
-(defmethod sb-gray:stream-write-char ((s guest-file-stream) c)
-  (gfs-put s (if (< (char-code c) #x80) (vector (char-code c)) (utf8 (string c))))
-  (setf (slot-value s 'column) (if (char= c #\Newline) 0 (1+ (slot-value s 'column))))
-  c)
-
-(defmethod sb-gray:stream-write-string ((s guest-file-stream) string &optional (start 0) end)
-  (let* ((end (or end (length string))) (part (subseq string start end)) (nl (position #\Newline part :from-end t)))
-    (gfs-put s (utf8 part))
-    (setf (slot-value s 'column) (if nl (- (length part) nl 1) (+ (slot-value s 'column) (length part)))))
-  string)
-
-(defmethod sb-gray:stream-line-column ((s guest-file-stream)) (slot-value s 'column))
-(defmethod sb-gray:stream-finish-output ((s guest-file-stream)) (gfs-flush s) nil)
-(defmethod sb-gray:stream-force-output ((s guest-file-stream)) (gfs-flush s) nil)
-
-(defmethod close ((s guest-file-stream) &key abort)
-  ;; The stream is closed even if what was buffered cannot be written
-  (unwind-protect (unless abort (gfs-flush s))
-    (call-next-method)))
+(defmethod octet-sink-write ((s guest-file-stream) buf start end)
+  (guest-file-write (guest-file-stream-file s) buf :start start :end end))
 
 ;;; ---- Programs (go-linux's Program, installPrograms, runProgram) ----
 
