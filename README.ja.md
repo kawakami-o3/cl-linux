@@ -36,6 +36,19 @@
 ;; ", NIL, 0
 ```
 
+```lisp
+;; ゲストのサーバに、ホストから Lisp の stream で話し、そのポートをホストに公開する
+(cl-linux:with-machine (m)
+  (cl-linux:machine-run m '("sh" "-c" "nc -lk -p 8080 -e sh -c 'read l; echo \"guest heard: $l\"' &"))
+  (cl-linux:machine-wait-for m "tcp" "127.0.0.1:8080" :timeout 10)
+  (cl-linux:with-guest-connection (c m "tcp" "127.0.0.1:8080")
+    (format c "hello~%")
+    (finish-output c)
+    (read-line c))                      ; => "guest heard: hello"
+  (cl-linux:with-published-port (p m "tcp" "127.0.0.1:0" "127.0.0.1:8080")
+    (cl-linux:published-port-port p)))  ; `echo hi | nc 127.0.0.1 <port>` でゲストに届く
+```
+
 **開発の初期段階。** API は変わる。
 
 ## できること
@@ -47,6 +60,9 @@
     `exit-error` を signal し、restart `continue`・`use-value`・`retry` を選べる。
   - `machine-exec`: 結果を構造体で返す。go-linux の Exec の形。
   - `machine-command` / `cmd-*`: os/exec の Cmd の形。パイプと標準入出力の Lisp の stream、シグナル、Stop、端末。
+- 接続: `machine-dial` はゲストのアドレスへの Lisp の stream を返す (tcp、unix。udp は `datagram-send` /
+  `datagram-receive`)。`machine-wait-for` はゲストのサーバを待つ。`machine-publish` はゲストのアドレスをホストに
+  公開する (`docker run -p` と同じ)。どれもマシンのネットワークを要しない。
 - Lisp の形: `with-machine`・`with-host-dir`・`with-machine-fs`・`with-guest-file`・`with-open-guest-file` は、
   本体をどう抜けても開いたものを閉じる。ライブラリのオブジェクトは REPL で中身が分かる形で表示される。
 - ファイルの出し入れ: `machine-copy-to` / `machine-copy-from` (tar、docker cp と同じ)。
@@ -60,7 +76,7 @@
   root として読み書きする。
 - 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
 
-まだないもの: ネットワーク、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
+まだないもの: ゲスト自身のネットワーク (外への通信)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット、JIT。
 
 ## 要るもの
 
@@ -103,6 +119,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 | `src/linux.lisp` `tar.lisp` | 公開 API と tar |
 | `src/p9.lisp` `hostfs.lisp` | 9P2000.L のファイルサーバ、ホストのディレクトリ、`fs-*` のファイルシステムとマウント (go-linux の `internal/p9`、`internal/hostfs`、`mount.go`) |
 | `src/hostprog.lisp` | ホストのプログラムと `machine-fs` (go-linux の `internal/hostprog`、`program.go`、`fs.go`) |
+| `src/connect.lisp` | ゲストのサーバへの接続と、公開したポート (go-linux の `forward.go`、`ready.go`) |
 | `src/stream.lisp` `api.lisp` | ライブラリの通り道の Lisp の stream と、Lisp の形の層 (`with-*`、`machine-run`) |
 | `tests/` | テスト (go-linux の同名のテストと同じ確認) |
 | `bench/` | 計測 |
@@ -125,7 +142,7 @@ GO_LINUX_GUEST_END=... sbcl --non-interactive --load scripts/load.lisp --load te
 # ゲストでプログラムを動かす
 EXEC_TEST=base sbcl --non-interactive --load scripts/load.lisp --load tests/exec-test.lisp
 # 公開 API (マシン、Cmd、Exec、コピー、端末、マウント、ホストのプログラム、machine-fs)。コピー、ホストのプログラム、
-# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
+# machine-fs には GO_LINUX_GUEST_END が要る。LINUX_TEST=exec,copy,mount,program,fs,api,connect でグループを選ぶ。LINUX_TEST_IMAGE=alpine.erofs でディストリビューションのイメージのテストも動く。
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ```
 

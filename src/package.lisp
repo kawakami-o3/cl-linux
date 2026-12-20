@@ -65,6 +65,12 @@
    #:with-machine #:with-host-dir #:with-machine-fs #:with-guest-file #:with-open-guest-file #:machine-run
    #:cmd-stdin-stream #:cmd-stdout-stream #:cmd-stderr-stream #:retry
    #:octet-stream #:guest-file-stream-file
+   ;; Connections to the guest
+   #:machine-dial #:machine-wait-for #:machine-publish #:with-guest-connection #:with-published-port
+   #:guest-connection #:guest-connection-network #:guest-connection-address #:guest-connection-close-write
+   #:guest-connection-set-timeout #:datagram-send #:datagram-receive #:connection-closed
+   #:published-port #:published-port-host #:published-port-port #:published-port-network #:published-port-guest
+   #:published-port-close #:published-port-shutdown
    ;; Locations
    #:default-wasm #:default-cache))
 

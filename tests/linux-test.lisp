@@ -1554,6 +1554,184 @@
                                        0)))
            (string= (sh m "hosted") (format nil "via stream~%")))))
 
+;;; ---- image_test.go, dial_addresses_test.go, machine_errors_test.go: Dial, WaitFor and Publish ----
+
+(defun serve-in-guest (m port)
+  "A server in the guest at 127.0.0.1:port that answers each connection's line with \"guest heard: \" and the line."
+  (machine-run m (list "sh" "-c" (format nil "nc -lk -p ~d -e sh -c 'read line; echo \"guest heard: $line\"' &
+while ! nc -z 127.0.0.1 ~d 2>/dev/null; do sleep 0.05; done" port port))
+               :user "root"))
+
+(defun host-connect (port &key (protocol :tcp))
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type (if (eq protocol :tcp) :stream :datagram)
+                                                      :protocol protocol)))
+    (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
+    s))
+
+(defun host-receive-all (s)
+  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (buf (make-array 4096 :element-type '(unsigned-byte 8))))
+    (loop (multiple-value-bind (b n) (sb-bsd-sockets:socket-receive s buf nil)
+            (declare (ignore b))
+            (when (or (null n) (zerop n)) (return))
+            (loop for i below n do (vector-push-extend (aref buf i) out))))
+    (sb-ext:octets-to-string (coerce out '(simple-array (unsigned-byte 8) (*))) :external-format :utf-8)))
+
+(defun host-ask (port line)
+  "Send line to the host's port and read the answer to its end."
+  (let ((s (host-connect port)))
+    (unwind-protect
+         (let ((data (sb-ext:string-to-octets (format nil "~a~%" line) :external-format :utf-8)))
+           (sb-bsd-sockets:socket-send s data (length data))
+           (host-receive-all s))
+      (sb-bsd-sockets:socket-close s))))
+
+(defun host-port-takes-connections-p (port)
+  (handler-case (progn (sb-bsd-sockets:socket-close (host-connect port)) t)
+    (error () nil)))
+
+(deftest test-dial-reaches-a-server-of-the-guest "connect"
+  (with-test-machine (m)
+    (serve-in-guest m 7000)
+    (check "three connections, each answered"
+           (loop repeat 3
+                 always (with-guest-connection (c m "tcp" "127.0.0.1:7000")
+                          (format c "hello from the host~%")
+                          (finish-output c)
+                          (string= (read-line c) "guest heard: hello from the host"))))
+    (check "where nothing listens the guest's kernel refuses"
+           (error-is (failure (machine-dial m "tcp" "127.0.0.1:7001")) :econnrefused))
+    (check "a unix path where nothing listens does not exist"
+           (error-is (failure (machine-dial m "unix" "/tmp/no-such-socket")) :not-exist))
+    (check "a time limit that is over ends the connecting"
+           (typep (failure (machine-dial m "tcp" "127.0.0.1:7000" :timeout 0)) 'deadline-exceeded))
+    (check "a network that is neither streams nor datagrams is refused"
+           (typep (failure (machine-dial m "ip" "127.0.0.1")) 'linux-error))
+    (check "a read that waits ends at its time limit"
+           (with-guest-connection (c m "tcp" "127.0.0.1:7000")
+             (guest-connection-set-timeout c :read 0.05)
+             (typep (failure (read-byte c)) 'deadline-exceeded)))
+    (check "close-write: the guest gets the end of its input, and the host still reads"
+           (progn
+             ;; One connection only: waited for in /proc/net/tcp (port 9001), not by connecting
+             (machine-run m '("sh" "-c" "nc -l -p 9001 -e sh -c 'cat; echo done' &
+until busybox grep -q ':2329 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; done") :user "root")
+             (with-guest-connection (c m "tcp" "127.0.0.1:9001")
+               (format c "one~%")
+               (guest-connection-close-write c)
+               (and (string= (read-line c) "one") (string= (read-line c) "done") (eq (read-line c nil :eof) :eof)))))
+    (check "print-object of a connection"
+           (with-guest-connection (c m "tcp" "127.0.0.1:7000")
+             (search "tcp 127.0.0.1:7000" (prin1-to-string c))))))
+
+(deftest test-dial-carries-datagrams "connect"
+  (with-test-machine (m)
+    (machine-run m '("sh" "-c" "ntpd -n -l > /dev/null 2>&1 & sleep 0.3") :user "root")
+    (flet ((ask (send receive)
+             (let ((request (make-array 48 :element-type '(unsigned-byte 8) :initial-element 0)))
+               (setf (aref request 0) (logior (ash 4 3) 3))
+               (funcall send request)
+               (let ((answer (funcall receive)))
+                 (and answer (= (length answer) 48) (= (logand (aref answer 0) 7) 4))))))
+      (check "a datagram connection to the guest's time server"
+             (with-guest-connection (c m "udp" "127.0.0.1:123")
+               (guest-connection-set-timeout c :read 10)
+               (loop repeat 3 always (ask (lambda (r) (datagram-send c r)) (lambda () (datagram-receive c))))))
+      (check "through a published udp address, from several senders"
+             (with-published-port (p m "udp" "127.0.0.1:0" "127.0.0.1:123")
+               (let ((results (mapcar #'join
+                                      (loop repeat 4
+                                            collect (spawn
+                                                     (lambda ()
+                                                       (let ((s (host-connect (published-port-port p) :protocol :udp))
+                                                             (buf (make-array 1500 :element-type '(unsigned-byte 8))))
+                                                         (unwind-protect
+                                                              (loop repeat 3
+                                                                    always (ask (lambda (r) (sb-bsd-sockets:socket-send s r (length r)))
+                                                                                (lambda ()
+                                                                                  (when (sb-sys:wait-until-fd-usable
+                                                                                         (sb-bsd-sockets:socket-file-descriptor s) :input 10)
+                                                                                    (multiple-value-bind (b n) (sb-bsd-sockets:socket-receive s buf nil)
+                                                                                      (declare (ignore b))
+                                                                                      (subseq buf 0 n))))))
+                                                           (sb-bsd-sockets:socket-close s)))))))))
+                 (every #'identity results))))
+      (check "publishing a network that is neither tcp nor udp fails"
+             (typep (failure (machine-publish m "sctp" "127.0.0.1:0" "127.0.0.1:123")) 'linux-error)))))
+
+(deftest test-wait-for "connect"
+  (with-test-machine (m)
+    (check "waits for a server started later"
+           (let ((waiting (spawn (lambda () (machine-wait-for m "tcp" "127.0.0.1:7100" :timeout 60)))))
+             (sleep 0.3)
+             (serve-in-guest m 7100)
+             (eq (join waiting) t)))
+    (check "ends at its time limit"
+           (typep (failure (machine-wait-for m "tcp" "127.0.0.1:7101" :timeout 0.3)) 'deadline-exceeded))
+    (machine-close m)
+    (check "a machine that has stopped: machine-stopped"
+           (and (error-is (failure (machine-wait-for m "tcp" "127.0.0.1:80" :timeout 5)) :stopped)
+                (error-is (failure (machine-dial m "tcp" "127.0.0.1:80")) :stopped)
+                (error-is (failure (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:80")) :stopped)))))
+
+(deftest test-publish "connect"
+  (with-test-machine (m)
+    (serve-in-guest m 7000)
+    (let* ((p (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:7000")) (port (published-port-port p)))
+      (check "port 0 is a free port" (plusp port))
+      (check "several connections at once, each with its own answer"
+             (every #'identity
+                    (mapcar #'join
+                            (loop for i below 8
+                                  collect (let ((i i))
+                                            (spawn (lambda ()
+                                                     (let ((line (format nil "connection ~d" i)))
+                                                       (string= (host-ask port line)
+                                                                (format nil "guest heard: ~a~%" line))))))))))
+      (let ((empty (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:7001")))
+        (check "a published address with no server in the guest takes the connection and ends it"
+               (let ((s (host-connect (published-port-port empty))))
+                 (unwind-protect (string= (host-receive-all s) "") (sb-bsd-sockets:socket-close s)))))
+      (check "print-object of a published port" (search "-> 127.0.0.1:7000" (prin1-to-string p)))
+      (let ((other (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:7000")))
+        (published-port-close other)
+        (check "a closed port takes no connections" (not (host-port-takes-connections-p (published-port-port other)))))
+      (check "an address it cannot listen on"
+             (and (typep (failure (machine-publish m "tcp" "127.0.0.1:99999" "127.0.0.1:7000")) 'linux-error)
+                  (typep (failure (machine-publish m "tcp" (format nil "127.0.0.1:~d" port) "127.0.0.1:7000"))
+                         'linux-error)))
+      (machine-close m)
+      (check "the machine's close is the address's"
+             (not (host-port-takes-connections-p port))))))
+
+(deftest test-published-port-shutdown "connect"
+  (with-test-machine (m)
+    (let ((p (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:9000")))
+      (machine-run m '("sh" "-c" "nc -l -p 9000 -e sh -c 'echo hello; read line; sleep 1; echo \"heard: $line\"' &
+until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; done"))
+      (let* ((s (host-connect (published-port-port p)))
+             (greeting (make-array 6 :element-type '(unsigned-byte 8))))
+        (sb-bsd-sockets:socket-receive s greeting nil :waitall t)
+        (let ((line (sb-ext:string-to-octets (format nil "through the port~%"))))
+          (sb-bsd-sockets:socket-send s line (length line)))
+        (let ((answered (spawn (lambda () (host-receive-all s)))))
+          (published-port-shutdown p :timeout 60)
+          (machine-close m)
+          (check "shutdown of a port closed already" (null (published-port-shutdown p :timeout 1)))
+          (check "what the guest sent before the machine closed"
+                 (string= (join answered) (format nil "heard: through the port~%")))
+          (sb-bsd-sockets:socket-close s)))))
+  (with-test-machine (m)
+    (let ((p (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:9000")))
+      (machine-run m '("sh" "-c" "nc -l -p 9000 -e sh -c 'echo hello; sleep 1000' &
+until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; done"))
+      (let ((s (host-connect (published-port-port p)))
+            (greeting (make-array 6 :element-type '(unsigned-byte 8))))
+        (sb-bsd-sockets:socket-receive s greeting nil :waitall t)
+        (check "shutdown waits no longer than its time limit for a guest's side that does not end"
+               (typep (failure (published-port-shutdown p :timeout 0.3)) 'deadline-exceeded))
+        (sb-bsd-sockets:socket-close s)))))
+
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
 
 (format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)
