@@ -368,7 +368,8 @@
 
 (defun machine-jit-stats (m)
   "What kwemu's JIT did on machine m since it started, as a plist: :requests (modules kwemu handed over),
-   :compiled, :memo-hits (compiled before, by this or an earlier machine), :installed, :stale (compiled after
+   :compiled, :memo-hits (compiled before, by this or an earlier machine), :disk-hits (compiled by an earlier process, loaded
+   from the cache), :installed, :stale (compiled after
    kwemu let the slot go), :refused (not of kwemu's form, or not compiled), :queue-full (refused: too many
    waiting), :frees, :compile-seconds and :pending. All
    zeros without :jit."
