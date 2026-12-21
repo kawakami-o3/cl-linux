@@ -5,3 +5,5 @@
 *.wasm
 *.erofs
 *.img
+# Local workspace for manual runs and tests: kernel, images, caches, reference sources
+/work/
