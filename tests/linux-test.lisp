@@ -1845,7 +1845,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (defun run-jit-workloads (m)
   (loop for (nil script) in *jit-workloads* collect (machine-run m (list "sh" "-c" script) :output :string)))
 
-(deftest test-jit-prints-what-the-interpreter-does "jit"
+(defun forget-jit-memo ()
+  "As a new process would start: nothing compiled in memory."
+  (sb-thread:with-mutex (*jit-lock*)
+    (clrhash *jit-memo*)
+    (setf (fill-pointer *jit-memo-order*) 0)))
+
+(defun jit-fasls (dir)
+  (remove-if-not (lambda (p) (= (length (pathname-name p)) 32)) (directory (concatenate 'string dir "*.fasl"))))
+
+(defun jit-prints-what-the-interpreter-does ()
   (let ((plain (with-test-machine (m) (run-jit-workloads m))))
     (with-test-machine (m :jit t)
       ;; Twice: the second run is the one that meets the compiled code
@@ -1853,7 +1862,24 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (loop for (name) in *jit-workloads* for p in plain for a in first for b in second
               do (check (format nil "~a: the same with the JIT" name) (and (string= p a) (string= p b))))
         (check (format nil "modules were compiled and installed ~s" stats)
-               (and (plusp (getf stats :installed)) (zerop (getf stats :refused)))))))
+               (and (plusp (getf stats :compiled)) (plusp (getf stats :installed)) (zerop (getf stats :refused))))
+        (check "compiled modules are kept on disk" (jit-fasls *jit-cache-dir*))))
+    ;; As a later process finds them: the memo emptied, the disk's fasls are what is left
+    (forget-jit-memo)
+    (with-test-machine (m :jit t)
+      (let ((again (run-jit-workloads m)) (stats (machine-jit-stats m)))
+        (check "the same with modules loaded from disk" (equal plain again))
+        (check (format nil "modules were loaded from disk ~s" stats) (plusp (getf stats :disk-hits)))))))
+
+(deftest test-jit-prints-what-the-interpreter-does "jit"
+  ;; A cache of its own, empty, so that the modules are compiled here and not found. Set, not bound: the
+  ;; compiling threads read it
+  (let ((dir (format nil "~acl-linux-jit-test-~d/" (uiop:temporary-directory) (sb-posix:getpid))))
+    (setf *jit-cache-dir* dir)
+    (forget-jit-memo)
+    (unwind-protect (jit-prints-what-the-interpreter-does)
+      (setf *jit-cache-dir* nil)
+      (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore)))
   (with-test-machine (m)
     (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))
 
@@ -1870,7 +1896,19 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 
 (deftest test-jit-takes-only-modules-of-its-form "jit"
   (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
-    (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22))))
+    (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22)))
+    (let ((path (format nil "~ajit-test-~d.fasl" (uiop:temporary-directory) (sb-posix:getpid))))
+      (unwind-protect
+           (let ((fn (jit-compile-to-disk form path)))
+             (check "it compiles to a fasl, which gives it back"
+                    (and fn (= (funcall fn 1 22 3 4) 22) (= (funcall (load-jit-fasl path) 1 23 3 4) 23))))
+        (when (probe-file path) (delete-file path)))))
+  (check "a damaged fasl is not loaded, and is no error"
+         (let ((path (format nil "~ajit-bad-~d.fasl" (uiop:temporary-directory) (sb-posix:getpid))))
+           (unwind-protect
+                (progn (with-open-file (s path :direction :output :if-exists :supersede) (write-string "junk" s))
+                       (null (load-jit-fasl path)))
+             (delete-file path))))
   (check "a call is refused: its index would name a kernel function"
          (null (jit-module-form (wasm-module '(#x20 0 #x20 0 #x20 0 #x20 0 #x10 0)))))
   (check "a global is refused" (null (ignore-errors (jit-module-form (wasm-module '(#x23 0))))))

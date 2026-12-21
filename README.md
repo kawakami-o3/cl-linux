@@ -81,9 +81,12 @@ host directories, run Lisp functions as programs of the guest, and read and writ
   over as small wasm modules, which go through the same translator as the kernel and SBCL's `compile`, on threads
   of their own while the guest goes on. Once compiled, a shell loop runs 1.8 times as fast, `sort` 1.9 times and
   `sha256sum` 5 times; the first run, while it compiles, is faster too. Compiled modules are kept in the process
-  for later machines; `machine-jit-stats` says what it did. While such a machine runs, the garbage collector runs
+  for later machines, and on disk next to the kernel's compiled functions for later processes (a core built
+  with `scripts/build-core.lisp` holds them too; few are found again yet, since kwemu's modules hold addresses
+  that change from boot to boot); `machine-jit-stats` says what it did. While such a machine runs, the garbage collector runs
   less often (`bytes-consed-between-gcs` is raised to a quarter of the heap, at most 1 GiB, and set back when it
-  ends): each compile makes tens of megabytes of garbage.
+  ends): each compile makes tens of megabytes of garbage. How many compile at once follows the free heap (one
+  for every 384 MB, at most 4).
 
 Not yet: the guest's own network (to the outside), Linux hosts for host directories, OCI images, snapshots, a JIT
 that translates the guest's code directly (go-linux's `BasicBlockJIT`).

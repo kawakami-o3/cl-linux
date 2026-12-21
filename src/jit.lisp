@@ -7,11 +7,19 @@
 ;;;; leaves kwemu's stub in the slot; the compiled function takes the slot when it is ready. A stub hands the
 ;;;; block back at its first op, so until then kwemu interprets the block as before (unkernel's
 ;;;; .agents/kwemu.md, Slots).
+;;;;
+;;;; Compiled modules are kept: in the process (by their MD5, for later machines) and on disk, next to the
+;;;; kernel's own fasls (jit/<MD5>.fasl), for later processes; a core built from the cache holds them all.
 (in-package :cl-linux)
 
 (defvar *jit* nil "Whether the machine being started offers kwemu a JIT (new-machine's :jit)")
 
-(defvar *jit-threads* nil "How many threads compile modules (nil: half the processors, at least 1 and at most 4)")
+(defvar *jit-threads* nil
+  "How many modules are compiled at once (nil: from the processors and the free heap, at least 1 and at most 4)")
+(defvar *jit-cache* t "Whether compiled modules are kept on disk, under the kernel's cache (jit/)")
+(defparameter *jit-heap-per-thread* (* 384 1024 1024)
+  "Free heap a compiling thread needs. A big module's compile holds about 90 MB, and the collector needs room to
+   copy: four at once on SBCL's default heap (1 GB) exhaust it")
 (defparameter *jit-memo-limit* 2048 "How many compiled modules are kept to be used again (about 50 KB each)")
 (defparameter *jit-queue-limit* 256 "How many modules may wait to be compiled; past it, kwemu's are refused")
 
@@ -27,6 +35,10 @@
 (defvar *jit-ready* (sb-thread:make-waitqueue))
 (defvar *jit-queue* (make-array 0 :adjustable t :fill-pointer t) "Jobs waiting, oldest first")
 (defvar *jit-workers* 0 "Compiling threads running")
+(defvar *jit-compiling* 0 "Compiles running")
+(defvar *jit-limit* 1 "How many compiles may run at once, for the current boot")
+(defvar *jit-loaded* nil "Set by a module's fasl as it is loaded")
+(sb-ext:defglobal **jit-files** (list 0) "Counts the temporary files made, for their names")
 (defvar *jit-table* nil "The function table of the current boot: a job of another is never installed")
 (defvar *jit-slots* (make-hash-table) "Slot -> jit-slot")
 (defvar *jit-memo* (make-hash-table :test 'equal) "MD5 of a module -> its compiled f")
@@ -41,7 +53,8 @@
 (defstruct (jit-job (:constructor make-jit-job (form key slot gen table)))
   form key slot gen table)
 
-(defun jit-stat (name &optional (n 1)) (incf (getf *jit-stats* name 0) n))
+(defun jit-stat (name &optional (n 1))
+  (when *jit-stats* (incf (getf *jit-stats* name 0) n)))
 
 (defun stop-jit ()
   "The machine has ended: the jobs waiting are void, and the garbage collector is as it was."
@@ -64,8 +77,8 @@
   "Before every boot builds its table: no slot holds compiled code, and the jobs of the last boot are void."
   (stop-jit)
   (sb-thread:with-mutex (*jit-lock*)
-    (setf *jit-stats* (list :requests 0 :compiled 0 :memo-hits 0 :installed 0 :stale 0 :refused 0 :queue-full 0
-                            :frees 0 :compile-seconds 0.0))
+    (setf *jit-stats* (list :requests 0 :compiled 0 :memo-hits 0 :disk-hits 0 :installed 0 :stale 0 :refused 0
+                            :queue-full 0 :frees 0 :compile-seconds 0.0))
     (clrhash *jit-slots*)))
 
 (defun start-jit ()
@@ -73,8 +86,11 @@
   (sb-thread:with-mutex (*jit-lock*)
     (setf *jit-table* cl-linux.kernel::**table**)
     (when *jit*
-      (unless *jit-threads*
-        (setf *jit-threads* (max 1 (min 4 (floor (processors) 2)))))
+      (sweep-jit-cache)
+      (setf *jit-limit*
+            (or *jit-threads*
+                (max 1 (min 4 (floor (processors) 2)
+                            (floor (- (sb-ext:dynamic-space-size) (sb-kernel:dynamic-usage)) *jit-heap-per-thread*)))))
       ;; A compile allocates about 40 MB, all of it garbage at once. Collections every 50 MB (SBCL's default)
       ;; stop the kernel's thread for most of the time it compiles (17 s of a 20 s run); a quarter of the free
       ;; heap between them makes them few (the same run: 4 s), and leaves the collector its room
@@ -135,18 +151,105 @@
                 (when (and (null unsupported) (jit-form-safe-p l))
                   l)))))))))
 
-(defun jit-compile-form (form)
+(defmacro with-jit-compiler (&body body)
   ;; Constraint propagation and the solving of optimistic types cost five sixths of the compile time of these
   ;; modules (one big loop each), and buy little in them
-  (let ((sb-c::*constraint-propagate* nil)
-        (sb-c::*optimistic-solve-depth* 0)
-        (*error-output* (make-broadcast-stream)))
-    (multiple-value-bind (fn warnings-p failure-p)
-        (handler-bind ((warning #'muffle-warning))
-          (compile nil form))
-      (declare (ignore warnings-p))
-      ;; A failed compile's function signals an error when called
-      (unless failure-p fn))))
+  `(let ((sb-c::*constraint-propagate* nil)
+         (sb-c::*optimistic-solve-depth* 0)
+         (*error-output* (make-broadcast-stream))
+         (*standard-output* (make-broadcast-stream)))
+     (handler-bind ((warning #'muffle-warning))
+       ,@body)))
+
+(defun jit-compile-form (form)
+  (multiple-value-bind (fn warnings-p failure-p) (with-jit-compiler (compile nil form))
+    (declare (ignore warnings-p))
+    ;; A failed compile's function signals an error when called
+    (unless failure-p fn)))
+
+;;; ---- On disk ----
+
+(defparameter *jit-format-version* "1"
+  "Bump when what a module's fasl holds changes without the translator's version changing: the rules of what
+   module is taken (jit-module-form), or the form a fasl is written in. A fasl found on disk is installed without
+   those checks, so the directory must name them.")
+
+(defvar *jit-cache-dir* nil "Where compiled modules are kept, if not under the kernel's cache (for the tests)")
+
+(defun jit-cache-dir ()
+  (when *jit-cache*
+    (or *jit-cache-dir*
+        (when *cache* (format nil "~ajit-v~a/" *cache* *jit-format-version*)))))
+
+(defun jit-fasl-path (key)
+  (let ((dir (jit-cache-dir))) (when dir (format nil "~a~a.fasl" dir key))))
+
+(defun load-jit-fasl (path)
+  "The function a module's fasl holds, or nil if it cannot be loaded (damaged, or of another SBCL)."
+  (let ((*jit-loaded* nil))
+    (handler-case (with-jit-compiler (load path))
+      (serious-condition () (setf *jit-loaded* nil)))
+    (and (functionp *jit-loaded*) *jit-loaded*)))
+
+(defun jit-compile-to-disk (form path)
+  "Compile form into the fasl at path and load it: the function, or :failed if it did not compile. Signals if the
+   fasl cannot be written or read back: the caller compiles form in memory."
+  (let* ((tag (format nil "~d-~d" (sb-posix:getpid) (sb-ext:atomic-incf (car **jit-files**))))
+         (src (format nil "~a.~a.lisp" path tag))
+         (tmp (format nil "~a.~a.fasl" path tag)))
+    (ensure-directories-exist path)
+    (unwind-protect
+         (progn
+           (with-open-file (s src :direction :output :if-exists :supersede :external-format :utf-8)
+             ;; Every symbol with its package: the file is read back in whatever package compile-file is in
+             (with-standard-io-syntax
+               (let ((*package* (find-package :keyword)) (*print-readably* t))
+                 (prin1 `(setq *jit-loaded* ,form) s))))
+           (multiple-value-bind (out warnings-p failure-p)
+               (with-standard-io-syntax (with-jit-compiler (compile-file src :output-file tmp)))
+             (declare (ignore warnings-p))
+             (cond ((or (null out) failure-p) :failed)
+                   (t (sb-posix:rename tmp path)
+                      (or (load-jit-fasl path)
+                          ;; Not to be found by the next process either
+                          (progn (ignore-errors (delete-file path))
+                                 (error "cl-linux: the fasl ~a just written does not load" path)))))))
+      (when (probe-file src) (delete-file src))
+      (when (probe-file tmp) (delete-file tmp)))))
+
+(defvar *jit-swept* nil "The cache directory whose leftovers this process has removed")
+
+(defun sweep-jit-cache ()
+  "Remove what compiles left half done (their process ended meanwhile): the temporary files, if old."
+  (let ((dir (jit-cache-dir)))
+    (when (and dir (not (equal dir *jit-swept*)))
+      (setf *jit-swept* dir)
+      (let ((old (- (get-universal-time) 600)))
+        (dolist (p (ignore-errors (directory (concatenate 'string dir "*.*.*"))))
+          (ignore-errors
+           (when (< (file-write-date p) old) (delete-file p))))))))
+
+(defun jit-compile-job (form key)
+  "The module's compiled function (nil if it fails to compile), kept on disk when the cache is on."
+  (let* ((path (jit-fasl-path key))
+         ;; Whatever goes wrong with the disk (full, the directory gone), the module is compiled all the same
+         (fn (and path (handler-case (jit-compile-to-disk form path) (error () nil)))))
+    (case fn
+      (:failed nil)
+      ((nil) (jit-compile-form form))
+      (t fn))))
+
+(defun preload-jit (&optional (dir (jit-cache-dir)))
+  "Load every compiled module in dir into the memo (used when building a core). Returns the number loaded."
+  (let ((n 0))
+    (when dir
+      (sb-thread:with-mutex (*jit-lock*)
+        (dolist (p (directory (concatenate 'string dir "*.fasl")))
+          (let ((key (pathname-name p)))
+            (when (and (= (length key) 32) (< n *jit-memo-limit*))
+              (let ((fn (load-jit-fasl p)))
+                (when fn (memo-put key fn) (incf n))))))))
+    n))
 
 ;;; ---- The slots ----
 
@@ -190,8 +293,15 @@
         (refuse))
       (let* ((bytes (let ((v (make-array len :element-type '(unsigned-byte 8))))
                       (dotimes (i len v) (setf (aref v i) (m8 (+ ptr i))))))
-             (key (map 'string #'code-char (sb-md5:md5sum-sequence bytes)))
-             (fn (gethash key *jit-memo*))
+             (key (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-sequence bytes) 'list)))
+             (memo (gethash key *jit-memo*))
+             (disk (unless memo
+                     (let ((path (jit-fasl-path key)))
+                       (when (and path (probe-file path))
+                         (let ((fn (load-jit-fasl path)))
+                           (when fn (memo-put key fn))
+                           fn)))))
+             (fn (or memo disk))
              (form (unless fn (handler-case (jit-module-form bytes) (serious-condition () nil)))))
         (unless (or fn form) (refuse))
         (unless (or fn (< (fill-pointer *jit-queue*) *jit-queue-limit*))
@@ -200,7 +310,7 @@
         (let* ((s (jit-slot-of slot))
                (gen (incf (jit-slot-gen s))))
           (cond (fn
-                 (jit-stat :memo-hits)
+                 (jit-stat (if memo :memo-hits :disk-hits))
                  (jit-stat :installed)
                  (install-jit slot fn))
                 (t
@@ -229,7 +339,7 @@
 
 (defun ensure-jit-workers ()
   "With *jit-lock* held."
-  (loop while (< *jit-workers* *jit-threads*)
+  (loop while (< *jit-workers* *jit-limit*)
         do (sb-thread:make-thread #'jit-worker-loop :name "jit compile")
            (incf *jit-workers*)))
 
@@ -237,14 +347,14 @@
   "The oldest job still wanted (hot blocks of the work running now come in order)."
   (sb-thread:with-mutex (*jit-lock*)
     (loop
-      (loop while (zerop (fill-pointer *jit-queue*))
+      (loop while (or (zerop (fill-pointer *jit-queue*)) (>= *jit-compiling* *jit-limit*))
             do (sb-thread:condition-wait *jit-ready* *jit-lock*))
       (let ((job (aref *jit-queue* 0)))
         (replace *jit-queue* *jit-queue* :start2 1)
         (setf (aref *jit-queue* (1- (fill-pointer *jit-queue*))) nil)
         (decf (fill-pointer *jit-queue*))
         (if (jit-job-current-p job)
-            (return job)
+            (progn (incf *jit-compiling*) (return job))
             (jit-stat :stale))))))
 
 (defun jit-worker-loop ()
@@ -252,11 +362,17 @@
        (loop
          (let* ((job (take-jit-job))
                 (t0 (get-internal-real-time))
-                (fn (handler-case (jit-compile-form (jit-job-form job))
-                      (serious-condition () nil)))
-                (sec (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second))))
+                (fn nil))
+           ;; However the compile is left, it no longer counts against the limit
+           (unwind-protect
+                (setf fn (handler-case (jit-compile-job (jit-job-form job) (jit-job-key job))
+                           (serious-condition () nil)))
+             (sb-thread:with-mutex (*jit-lock*)
+               (decf *jit-compiling*)
+               ;; One that waits for a compile to end may go
+               (sb-thread:condition-broadcast *jit-ready*)))
            (sb-thread:with-mutex (*jit-lock*)
-             (jit-stat :compile-seconds sec)
+             (jit-stat :compile-seconds (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second)))
              (cond ((null fn) (jit-stat :refused))
                    (t (jit-stat :compiled)
                       (memo-put (jit-job-key job) fn)

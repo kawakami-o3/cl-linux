@@ -1,4 +1,5 @@
-;;;; Build a core with the translator, the host and all functions in the cache (fasl) loaded. This removes the
+;;;; Build a core with the translator, the host and all functions in the cache (fasl) loaded, and the modules
+;;;; kwemu's JIT compiled. This removes the
 ;;;; fasl loading (about 2,400 times) on every boot.
 ;;;;   UNKERNEL_WASM=... CL_LINUX_CACHE=... CORE_OUT=kernel.core \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load scripts/build-core.lisp
@@ -14,5 +15,7 @@
   (let ((n (preload cache)))
     (format t "~&preloaded ~d functions from ~a in ~,1fs~%" n cache
             (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second))))
+  ;; And the modules kwemu's JIT compiled (new-machine :jit t), so that a machine of this core finds them at once
+  (format t "~&preloaded ~d compiled JIT modules~%" (preload-jit))
   (finish-output)
   (sb-ext:save-lisp-and-die out))
