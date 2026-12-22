@@ -372,8 +372,13 @@
          (emit fs `(multiple-value-setq ,vs ,form))
          (dolist (v vs) (spush fs v))))))
 
+(defparameter *split-bytes* 65536
+  "Functions of more bytes of wasm than this are split into several (split-body; nil: none).
+   Calling a piece costs: the interpreter's loop (43 KB) is to stay whole.")
+
 (defun translate-function (m f)
-  "Return function f (a func struct) as a defun form. The second value is the list of unsupported instructions."
+  "Return function f (a func struct) as a defun form. The second value is the list of unsupported instructions, the
+   third the defuns of the pieces it calls, when it is large enough to be split (*split-bytes*)."
   (let* ((ft (aref (module-types m) (func-type f)))
          (params (functype-params ft))
          (results (functype-results ft))
@@ -408,29 +413,155 @@
         (when (and (= op #x0b) (null (rest (fs-labels fs))) (>= (rd-pos r) end))
           (return))))
     ;; end of the function body: return the values on the stack
-    (let ((ret (if (zerop (fs-unreachable fs))
-                   `((values ,@(speekn fs (length results))))
-                   nil))
-          (body (body-forms (fs-forms fs)))
-          (vars (reverse (fs-vars fs))))
-      (multiple-value-setq (body vars) (scope-temps body ret vars))
-      (values
-       `(defun ,(func-name (func-index f)) ,(subseq local-syms 0 (length params))
-          (declare (optimize (speed 1) (safety 0) (debug 0))
-                   ,@(loop for s in local-syms for vt in local-types
-                           for i from 0 below (length params)
-                           collect `(type ,(lisp-type vt) ,s)))
-          (let ((cl-linux.kernel::mem cl-linux.kernel::**mem**))
-            (declare (ignorable cl-linux.kernel::mem) (type sb-sys:system-area-pointer cl-linux.kernel::mem))
-            ,(nest-bindings
-              (append (loop for s in (nthcdr (length params) local-syms)
-                            for vt in (nthcdr (length params) local-types)
-                            collect (cons s vt))
-                      vars)
-              `(block ,fname
-                 (tagbody ,@body)
-                 ,@ret))))
-       (fs-unsupported fs)))))
+    (let* ((ret (if (zerop (fs-unreachable fs))
+                    `((values ,@(speekn fs (length results))))
+                    nil))
+           (body (body-forms (fs-forms fs)))
+           (name (func-name (func-index f)))
+           (typed-locals (mapcar #'cons local-syms local-types))
+           (params (subseq typed-locals 0 (length params)))
+           (locals (nthcdr (length params) typed-locals))
+           (pieces '()))
+      (when (and *split-bytes* (> (- end (func-body-start f)) *split-bytes*))
+        (multiple-value-setq (body pieces) (split-body fs name fname body ret params locals results)))
+      (values (function-form name params locals (reverse (fs-vars fs)) body ret
+                             (lambda (body) `(block ,fname (tagbody ,@body) ,@ret)))
+              (fs-unsupported fs)
+              pieces))))
+
+(defun function-form (name params locals temps body ret wrap)
+  "The defun of a function: its params, locals and temps are lists of (symbol . valtype). wrap makes its
+   last form from the list of statements body; ret are the forms after them, for what they read."
+  (flet ((types (vars) (loop for (s . vt) in vars collect `(type ,(lisp-type vt) ,s))))
+    (multiple-value-bind (body temps) (scope-temps body ret temps)
+      `(defun ,name ,(mapcar #'car params)
+         (declare (optimize (speed 1) (safety 0) (debug 0)) ,@(types params))
+         (let ((cl-linux.kernel::mem cl-linux.kernel::**mem**))
+           (declare (ignorable cl-linux.kernel::mem) (type sb-sys:system-area-pointer cl-linux.kernel::mem))
+           ,(nest-bindings (append locals temps) (funcall wrap body)))))))
+
+;;; ---- Splitting a huge function ----
+;;; The heap SBCL's compiler needs grows with the function: 470 MB live for the largest one of the kernel (kwemu's
+;;; emitOp, 200 KB of wasm), which the default heap (1 GB) cannot copy. The body of such a function is cut into
+;;; pieces, functions of their own that it calls. A piece is a run of statements without a tag between them:
+;;;   - The variables it shares with the rest are its arguments (and the function's parameters it uses, and in a loop
+;;;     the locals); those it sets are returned, and set by the caller.
+;;;   - A branch that leaves it returns a number, by which the caller branches (0: it ran to its end).
+
+(defparameter *piece-size* 40000 "How large a piece is at most, in conses of its statements (a larger statement with none inside it stays whole)")
+(defparameter *piece-min* 2000 "Runs of statements smaller than this stay where they are: the call would be as large")
+
+(defun cons-count (x)
+  (loop while (consp x) sum (1+ (cons-count (pop x)))))
+
+(defun map-symbols (function x)
+  "Call function on every symbol in x, as often as it is there."
+  (cond ((consp x) (loop for y = x then (cdr y) while (consp y) do (map-symbols function (car y))))
+        ((and x (symbolp x)) (funcall function x))))
+
+(defun map-assigned (function x)
+  "Call function on every variable x sets."
+  (when (consp x)
+    (case (first x)
+      ((setq psetq) (loop for (v nil) on (rest x) by #'cddr do (funcall function v)))
+      (multiple-value-setq (mapc function (second x))))
+    (loop for y = x then (cdr y) while (consp y) do (map-assigned function (car y)))))
+
+(defun split-body (fs name fname body ret params locals results)
+  "Cut pieces out of the statements body of function name (its block: fname), followed by the forms ret. Returns the
+   body that calls them, and their defuns. params and locals are lists of (symbol . valtype)."
+  (let ((code (new-var fs :i32 "R"))
+        ;; what the function returns, when a piece returns from it
+        (values (mapcar (lambda (vt) (new-var fs vt "R")) results))
+        (types (make-hash-table :test 'eq))
+        (total (make-hash-table :test 'eq))
+        (pieces '()))
+    (loop for (v . vt) in (append params locals (fs-vars fs)) do (setf (gethash v types) vt))
+    (flet ((mention (v) (when (gethash v types) (incf (gethash v total 0)))))
+      (map-symbols #'mention body)
+      (map-symbols #'mention ret))
+    (labels ((piece (statements in-loop)
+               (let ((here (make-hash-table :test 'eq)) (set (make-hash-table :test 'eq)) (order '())
+                     (labels (make-hash-table :test 'eq)) (exits '())
+                     (block (wk-sym "PIECE")) (piece-name (wk-sym "~a/~d" name (1+ (length pieces)))))
+                 (map-symbols (lambda (v)
+                                (when (and (gethash v types) (= 1 (incf (gethash v here 0)))) (push v order)))
+                              statements)
+                 (map-assigned (lambda (v) (setf (gethash v set) t)) statements)
+                 (labels ((find-labels (x)
+                            (when (consp x)
+                              (when (eq (first x) 'block) (setf (gethash (second x) labels) t))
+                              (when (eq (first x) 'tagbody)
+                                (dolist (s (rest x)) (when (atom s) (setf (gethash s labels) t))))
+                              (loop for y = x then (cdr y) while (consp y) do (find-labels (car y)))))
+                          (leave (form)
+                            (let ((k (or (position form exits :test #'equal)
+                                         (prog1 (length exits) (setf exits (append exits (list form)))))))
+                              `(return-from ,block ,(1+ k))))
+                          (rewrite (x)
+                            (cond ((atom x) x)
+                                  ((and (member (first x) '(go return-from)) (not (gethash (second x) labels)))
+                                   (if (eq (second x) fname)
+                                       `(progn ,@(when values
+                                                   `((psetq ,@(mapcan #'list values (rest (third x))))))
+                                               ,(leave `(return-from ,fname (values ,@values))))
+                                       (leave x)))
+                                  (t (mapcar #'rewrite x)))))
+                   (find-labels statements)
+                   (let* ((statements (mapcar #'rewrite statements))
+                          (typed (lambda (v) (cons v (gethash v types))))
+                          (outside (lambda (v) (> (gethash v total) (gethash v here))))
+                          ;; In a loop, a local may hold what the last pass left in it. (A temporary is always set
+                          ;; before it is read.)
+                          (kept (lambda (v) (or (funcall outside v) (and in-loop (assoc v (append params locals))))))
+                          (args (remove-if-not (lambda (v) (or (funcall kept v) (assoc v params))) (reverse order)))
+                          (own (set-difference order args))
+                          (outs (append (remove-if-not (lambda (v) (and (gethash v set) (funcall kept v))) args)
+                                        (when (find fname exits :key #'second) values)))
+                          (own (append own (intersection values outs))))
+                     (push (function-form
+                            piece-name (mapcar typed args)
+                            (mapcar typed (remove-if-not (lambda (v) (assoc v locals)) own))
+                            (mapcar typed (remove-if (lambda (v) (assoc v locals)) own))
+                            statements outs
+                            (lambda (body)
+                              `(let ((,code (block ,block ,@body 0)))
+                                 (declare (type ,(lisp-type :i32) ,code))
+                                 (values ,code ,@outs))))
+                           pieces)
+                     `((multiple-value-setq (,code ,@outs) (,piece-name ,@args))
+                       ,@(when exits
+                           `((case ,code
+                               ,@(loop for e in exits for k from 1 collect `(,k ,e))))))))))
+             (run (statements in-loop)
+               ;; statements: a run without tags
+               (let ((out '()) (group '()) (size 0))
+                 (flet ((flush ()
+                          (setf out (if (< size *piece-min*)
+                                        (append group out)
+                                        (revappend (piece (reverse group) in-loop) out))
+                                group '() size 0)))
+                   (dolist (s statements)
+                     (let ((n (cons-count s)))
+                       (when (> (+ size n) *piece-size*) (flush))
+                       (cond ((> n *piece-size*) (push (inside s in-loop) out))
+                             (t (push s group) (incf size n)))))
+                   (flush))
+                 (nreverse out)))
+             (inside (s in-loop)
+               (case (first s)
+                 (progn `(progn ,@(run (rest s) in-loop)))
+                 (block `(block ,(second s) ,@(run (cddr s) in-loop)))
+                 (if `(if ,(second s) ,@(mapcar (lambda (arm) (inside arm in-loop)) (cddr s))))
+                 (tagbody `(tagbody ,@(loop with rest = (rest s)
+                                            while rest
+                                            if (atom (first rest)) collect (pop rest)
+                                              else append (let ((end (or (position-if #'atom rest) (length rest))))
+                                                            (prog1 (run (subseq rest 0 end) t)
+                                                              (setf rest (nthcdr end rest)))))))
+                 (t s))))
+      (let ((new (run body nil)))
+        (values new (reverse pieces))))))
 
 ;;; ---- Binding temporaries where they are set ----
 ;;; A variable of the function-wide let starts as 0, and SBCL keeps those stores: hundreds of instructions at every

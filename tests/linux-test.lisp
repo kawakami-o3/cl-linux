@@ -1879,6 +1879,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (forget-jit-memo)
     (unwind-protect (jit-prints-what-the-interpreter-does)
       (setf *jit-cache-dir* nil)
+      ;; The compiles running when the machine ended still write there
+      (loop repeat 600
+            until (sb-thread:with-mutex (*jit-lock*) (zerop *jit-compiling*)) do (sleep 0.1))
       (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore)))
   (with-test-machine (m)
     (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))

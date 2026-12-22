@@ -33,8 +33,12 @@
     (with-standard-io-syntax
       (let ((*package* (find-package :cl-linux.kernel)) (*print-readably* nil))
         (format s "(in-package :cl-linux.kernel)~%")
-        (prin1 (translate-function *m* (func-of i)) s)
-        (terpri s)))))
+        (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
+          (declare (ignore unsupported))
+          ;; Each a form of its own: the compiler lets go of one before the next
+          (dolist (f (append pieces (list form)))
+            (prin1 f s)
+            (terpri s)))))))
 
 (defun compile-to-cache (i)
   "Translate function i and write its fasl to the cache. Returns the elapsed seconds."

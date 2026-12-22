@@ -23,15 +23,17 @@
         else collect (logior b #x80)))
 (defun uleb (n) (loop for b = (ldb (byte 7 0) n) do (setf n (ash n -7)) collect (if (zerop n) b (logior b #x80)) until (zerop n)))
 
-(defun wasm (body &optional (locals 4))
-  "A module that imports a 32-bit memory and has one function (i64 i64 i64 i64) -> i64, with `locals' more i64 locals."
+(defun wasm (body &key (locals 4) (results '(#x7e)))
+  "A module that imports a 32-bit memory and has the function 0, (i64 i64 i64 i64) -> i64, with `locals' more i64
+   locals and then two f64, and the function 1, (i64) -> (i64 i64), to call."
   (flet ((section (id bytes) `(,id ,@(uleb (length bytes)) ,@bytes)))
-    (let ((code `(1 ,locals #x7e ,@body #x0b)))
+    (let ((code `(2 ,locals #x7e 2 #x7c ,@body #x0b))
+          (code1 '(0 #x20 0 #x20 0 #x0b)))
       (coerce `(0 #x61 #x73 #x6d 1 0 0 0
-                ,@(section 1 '(1 #x60 4 #x7e #x7e #x7e #x7e 1 #x7e))
+                ,@(section 1 `(2 #x60 4 #x7e #x7e #x7e #x7e ,(length results) ,@results #x60 1 #x7e 2 #x7e #x7e))
                 ,@(section 2 '(1 3 #x65 #x6e #x76 6 #x6d #x65 #x6d #x6f #x72 #x79 2 0 1))
-                ,@(section 3 '(1 0))
-                ,@(section 10 `(1 ,@(uleb (length code)) ,@code)))
+                ,@(section 3 '(2 0 1))
+                ,@(section 10 `(2 ,@(uleb (length code)) ,@code ,@(uleb (length code1)) ,@code1)))
               '(vector (unsigned-byte 8))))))
 
 (defun form-of (body)
@@ -196,6 +198,89 @@
         (unless (and (null (unbound form)) (= (apply (compiled code) args) (apply model args))) (push i bad)))))
   (check (format nil "200 random programs compute what the model does~@[ (not: ~a)~]" bad) (null bad)))
 
+;;; ---- Functions split into pieces ----
+(defmacro with-splitting ((size &optional (min 1)) &body body)
+  "Split every function translated in body, however small, into pieces of min to size conses."
+  `(let ((*split-bytes* 0) (*piece-size* ,size) (*piece-min* ,min)) ,@body))
+(defun split-form (body &rest options)
+  "The defun of a function of body, and the defuns of its pieces."
+  (let ((m (read-module-octets (apply #'wasm body options))))
+    (multiple-value-bind (form unsupported pieces) (translate-function m (aref (module-funcs m) 0))
+      (declare (ignore unsupported))
+      (values form pieces))))
+(defun split-compiled (body &rest options)
+  "The compiled function, its pieces defined; and how many they are."
+  (multiple-value-bind (form pieces) (apply #'split-form body options)
+    (let ((*error-output* (make-broadcast-stream)))
+      (handler-bind ((warning #'muffle-warning))
+        (dolist (p pieces) (setf (fdefinition (second p)) (compile nil (as-lambda p))))
+        (values (compile nil (as-lambda form)) (length pieces))))))
+(defun random-control (n)
+  "The octets of a random program with blocks, ifs, loops, branches out of them (br, br_if, br_table; with a value
+   too), returns and calls with two results, over the locals 0-5 (6 and 7 count the loops' passes) and the f64 8 and 9."
+  (labels ((value () (if (zerop (random 3)) `(#x42 ,@(sleb (s64 (random (expt 2 64))))) `(#x20 ,(random 6))))
+           (test () `(,@(value) #x42 ,(ash 1 (random 6)) #x83 #x50)) ; (x & bit) == 0
+           (assign () `(,@(value) ,@(value) ,(nth (random 5) '(#x7c #x7d #x7e #x85 #x84)) #x21 ,(random 6)))
+           (statements (n depth loops) (loop repeat n append (statement (floor n 2) depth loops)))
+           ;; depth: the labels around that have no result; the function's own (one result) is left to return
+           (statement (n depth loops)
+             (let ((k (if (plusp n) (random 14) (random 3))))
+               (cond ((<= k 3) (assign))
+                     ((= k 4) `(#x02 #x40 ,@(statements n (1+ depth) loops) #x0b))
+                     ((= k 5) `(,@(test) #x04 #x40 ,@(statements n (1+ depth) loops)
+                                #x05 ,@(statements n (1+ depth) loops) #x0b))
+                     ((and (= k 6) (< loops 2)) ; block { counter = 0; loop { if (++counter > 5) leave; ...; again } }
+                      (let ((c (+ 6 loops)))
+                        `(#x42 0 #x21 ,c #x02 #x40 #x03 #x40 #x20 ,c #x42 1 #x7c #x22 ,c #x42 5 #x55 #x0d 1
+                          ,@(statements n (+ depth 2) (1+ loops)) #x0c 0 #x0b #x0b)))
+                     ((and (= k 7) (plusp depth)) `(,@(test) #x0d ,(random depth)))
+                     ((and (= k 8) (plusp depth)) ; in an if, so that what follows can be reached
+                      `(,@(test) #x04 #x40 ,@(value) #x42 3 #x83 #xa7
+                        #x0e 2 ,(random (1+ depth)) ,(random (1+ depth)) ,(random (1+ depth)) #x0b))
+                     ((= k 9) `(,@(test) #x04 #x40 ,@(value) #x0f #x0b))
+                     ((= k 10) `(#x02 #x7e ,@(value) ,@(test) #x0d 0 #x1a ,@(statements n 0 loops) ,@(value) #x0b
+                                 #x21 ,(random 6)))
+                     ((= k 11) `(,@(value) #x10 1 #x21 ,(random 6) #x21 ,(random 6)))
+                     ((= k 12) (let ((v (+ 8 (random 2)))) `(,@(value) #xb9 #x20 ,(+ 8 (random 2)) #xa0 #x21 ,v)))
+                     (t `(,@(test) #x04 #x7e ,@(value) #x05 ,@(value) #x0b #x21 ,(random 6)))))))
+    ;; A branch to a loop's label starts another pass: each loop has its own counter, which bounds them. Not every
+    ;; local is read at the end: one that only a piece uses is that piece's own.
+    `(,@(statements n 0 0) #x20 ,(random 6) #x20 ,(random 6) #x85 #x20 ,(+ 8 (random 2)) #xbd #x7c)))
+(setf (fdefinition (func-name 1)) (lambda (x) (values (s64 (+ x 1)) (s64 (* x 3)))))
+(let ((*random-state* (sb-ext:seed-random-state 2)) (bad '()) (unbound '()) (pieces 0))
+  (dotimes (i 300)
+    (let ((body (random-control 8)))
+      (with-splitting ((+ 20 (random 200)) (1+ (random 60)))
+        (multiple-value-bind (form ps) (split-form body)
+          (when (some #'unbound (cons form ps)) (push i unbound)))
+        (multiple-value-bind (split n) (split-compiled body)
+          (incf pieces n)
+          (let ((whole (let ((*split-bytes* nil)) (compiled body))))
+            (loop repeat 8
+                  do (let ((args (loop repeat 4 collect (s64 (random (expt 2 64))))))
+                       (unless (= (apply whole args) (apply split args)) (pushnew i bad)))))))))
+  (check (format nil "300 random programs with branches compute the same split (into ~d pieces)~@[ (not: ~a)~]" pieces bad)
+         (and (null bad) (> pieces 300)))
+  (check (format nil "and bind what they read~@[ (not: ~a)~]" unbound) (null unbound)))
+(loop for (what v start) in '(("a local" 5 0) ("a parameter" 0 1000))
+      do (check (format nil "~a only a piece uses keeps its value from one pass of a loop to the next" what)
+                ;; loop { v += 7; if (v4 == 3) return v; v4++; again }
+                (let ((body `(#x03 #x40 #x20 ,v #x42 7 #x7c #x21 ,v #x20 4 #x42 3 #x51 #x04 #x40 #x20 ,v #x0f #x0b
+                              #x20 4 #x42 1 #x7c #x21 4 #x0c 0 #x0b #x42 0)))
+                  (loop for size from 5 to 100 by 5
+                        always (with-splitting (size) (= (+ start 28) (funcall (split-compiled body) start 0 0 0)))))))
+(check "a function without results, left from a piece"
+       ;; if (v0 == 0) { mem[512] = 1; return }; mem[512] = 2
+       (let ((body `(#x20 0 #x50 #x04 #x40 #x41 ,@(sleb 512) #x42 1 #x37 3 0 #x0f #x0b #x41 ,@(sleb 512) #x42 2 #x37 3 0)))
+         (loop for size from 5 to 100 by 5
+               always (with-splitting (size)
+                        (multiple-value-bind (f n) (split-compiled body :results '())
+                          (and (plusp n)
+                               (loop for (arg want) in '((0 1) (5 2))
+                                     always (progn (funcall f arg 0 0 0)
+                                                   (= want (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 512))))))))))
+(check "one no larger than *split-bytes* is not split" (null (nth-value 1 (split-form '(#x20 0)))))
+
 ;;; ---- The kernel ----
 (check "the check finds an unbound variable" (unbound `(defun f () (let ((,(intern "T1" :cl-linux.kernel) 0)) nil) ,(intern "T1" :cl-linux.kernel))))
 (if (plusp (length (sb-ext:posix-getenv "UNKERNEL_WASM")))
@@ -206,6 +291,19 @@
                  (when (unbound form) (push (func-index f) bad))
                  (unless (same-statements-p m f) (push (func-index f) moved))
                  (incf head (head-temporaries form))))
+      (let ((large (remove-if (lambda (f) (<= (- (func-body-end f) (func-body-start f)) *split-bytes*)) (module-funcs m))))
+        (check (format nil "the largest (~{~a~^, ~}) are split, and the pieces bind what they read"
+                       (map 'list (lambda (f) (func-name (func-index f))) large))
+               (and (plusp (length large))
+                    (every (lambda (f) (let ((pieces (nth-value 2 (translate-function m f)))) (and pieces (notany #'unbound pieces)))) large))))
+      (let ((bad '()) (n 0))
+        (loop for f across (module-funcs m)
+              when (> (- (func-body-end f) (func-body-start f)) 4000)
+                do (multiple-value-bind (form unsupported pieces) (with-splitting (3000) (translate-function m f))
+                     (declare (ignore unsupported))
+                     (incf n)
+                     (when (or (null pieces) (some #'unbound (cons form pieces))) (push (func-index f) bad))))
+        (check (format nil "split, the ~d functions of more than 4,000 bytes bind what they read~@[ (not: ~a)~]" n bad) (null bad)))
       (check (format nil "their statements stay as they were, in order~@[ (not: ~a)~]" moved) (null moved))
       (check (format nil "all ~d functions of the kernel bind what they read~@[ (not: ~a)~]" n bad) (null bad))
       (format t "~&     temporaries left in the function-wide let: ~d~%" head))
