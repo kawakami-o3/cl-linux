@@ -1897,7 +1897,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (let ((stats (machine-jit-stats m)))
         (check (format nil "nearly all of it ran translated ~s" stats)
                (> (getf stats :native) (* 50 (getf stats :kwemu))))))
-    (with-test-machine (m)
+    (with-test-machine (m :jit nil)
       (check "the machine after it has the kernel's interpreter again" (null *direct-saved*)))))
 
 (defun wasm-module (body)

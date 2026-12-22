@@ -7,11 +7,13 @@
 (in-package :cl-linux)
 
 (defvar *direct* nil "Whether the machine being started runs the guest's code this way (new-machine's :jit :direct)")
-(defvar *direct-saved* nil "The kernel's functions replaced for the current boot: (symbol . function)")
+(defvar *direct-saved* nil "The kernel's functions replaced for the current boot: (symbol function ours)")
 (defparameter *direct-code-bytes* (* 64 1024 1024) "The code area. Full, it is emptied and filled anew")
 
 (defconstant +page+ 4096)
 (defconstant +threshold+ 4 "A block is translated the fourth time it is needed")
+(defconstant +max-pages+ 8192 "Pages with translations, at most (12 KB of Lisp's heap each): then all start over")
+(defconstant +max-page-blocks+ 4096 "Blocks of one page, at most, at all the addresses it was mapped at")
 (defconstant +max-run+ (ash 1 16) "Instructions run before Lisp looks around (whether the machine was stopped)")
 
 ;;; struct kw_cpu and struct kw_regs (unkernel's include/kw_emu.h)
@@ -47,6 +49,7 @@
 (defstruct (code-page (:conc-name cp-))
   (blocks (make-array 1024 :initial-element nil) :type simple-vector) ; by the instruction in the page
   (list '() :type list)
+  (count 0 :type fixnum)                ; the list's length
   (copy (make-array 512 :element-type 'u64) :type (simple-array u64 (512))) ; what they were translated from
   (checked 0 :type fixnum))             ; the count of flushes the page was last compared at
 
@@ -55,7 +58,7 @@
          (type simple-vector **pages**) (type (simple-array (unsigned-byte 8) (*)) **entries**)
          (type (simple-array bit (65536)) **cached**) (type (simple-array u64 (*)) **stats**)
          (type (simple-array fixnum (1024)) **fetch-vpn** **fetch-lin** **fetch-flushes**)
-         (type (simple-array fixnum (128)) **filled**) (type fixnum **nfilled**)
+         (type (simple-array fixnum (128)) **filled**) (type fixnum **nfilled** **npages**)
          (type index **ram**))
 (sb-ext:defglobal **st** (sb-sys:int-sap 0))    ; the state translated code runs on (x25)
 (sb-ext:defglobal **code** (sb-sys:int-sap 0))  ; the code area
@@ -65,6 +68,7 @@
 (sb-ext:defglobal **ram** 0)
 (sb-ext:defglobal **flushes** 0)        ; counts the kernel's TLB flushes
 (sb-ext:defglobal **pages** (vector))   ; guest page -> its code-page or nil
+(sb-ext:defglobal **npages** 0)         ; those that are not nil
 (sb-ext:defglobal **entries** (make-array 8192 :element-type '(unsigned-byte 8))) ; cold entries, by a hash of the pc
 (sb-ext:defglobal **cached** (make-array 65536 :element-type 'bit)) ; virtual pages (hashed) in the jump cache
 (sb-ext:defglobal **fetch-vpn** (make-array 1024 :element-type 'fixnum)) ; walks for code, since the last flush
@@ -238,6 +242,9 @@
             (aref **fetch-lin** i)
             (let ((lin (walk cpu pc +need-exec+)))
               (when lin
+                ;; Mapped here since the last flush, maybe: the kernel may have written the page before, however lately
+                ;; it was compared for another address
+                (let ((p (page-at lin))) (when p (setf (cp-checked p) -1)))
                 (setf (aref **fetch-vpn** i) vpn (aref **fetch-lin** i) lin (aref **fetch-flushes** i) **flushes**))
               lin)))))
 
@@ -249,6 +256,7 @@
   "Forget the translations of a page."
   (declare (type index lin))
   (count-direct :dropped)
+  (when (page-at lin) (decf **npages**))
   (setf (svref **pages** (ash lin -12)) nil)
   (new-epoch))
 
@@ -287,15 +295,16 @@
 (defun make-block (lin pc)
   (declare (type index lin) (type u64 pc))
   ;; A block of 64 instructions takes less than the 8192 words of **w**
-  (when (> (* 4 (+ **code-pos** 8192)) *direct-code-bytes*) (reset-code))
+  (when (or (> (* 4 (+ **code-pos** 8192)) *direct-code-bytes*) (>= **npages** +max-pages+)) (reset-code))
   ;; The kernel may have written into the page since the copy was taken (more code read into it), with no flush. All of
   ;; a page's blocks must come from the one copy they are compared by
   (let ((p (page-at lin)))
-    (when (and p (not (same-as-translated-p p lin))) (drop-page lin)))
+    (when (and p (or (>= (cp-count p) +max-page-blocks+) (not (same-as-translated-p p lin)))) (drop-page lin)))
   (let* ((p (or (page-at lin)
                 (let ((p (make-code-page :checked **flushes**)))
                   (dotimes (i 512) (setf (aref (cp-copy p) i) (r64 (+ lin (* 8 i)))))
                   (protect-page lin)
+                  (incf **npages**)
                   (setf (svref **pages** (ash lin -12)) p))))
          (i (ash (logand pc 4095) -2)) (copy (cp-copy p)))
     (flet ((word (k) (let ((j (+ i k))) (ldb (byte 32 (if (oddp j) 32 0)) (aref copy (ash j -1))))))
@@ -307,12 +316,15 @@
         (count-direct :blocks)
         (setf (svref (cp-blocks p) i) b)
         (push b (cp-list p))
+        (incf (cp-count p))
         (when (plusp n) (cache-block b))
         b))))
 
 (defun kwemu-stretch (pc count word)
-  "How many instructions from pc on kwemu runs at once: those without a translation, up to one that may store."
+  "How many instructions from pc on kwemu runs at once: those without a translation, up to one that may store. One that
+   may store runs alone: it may change the next."
   (declare (type function word))
+  (when (may-store-p (funcall word 0)) (return-from kwemu-stretch 1))
   (loop for k from 1 below (min count +max-block+)
         for w = (funcall word k)
         do (setf **pos** 0 **block-pc** (+ pc (* 4 k)) **k** 0 **cold** '())
@@ -324,6 +336,7 @@
   (count-direct :resets)
   (setf **code-pos** **stubs-end**)
   (fill **pages** nil)
+  (setf **npages** 0)
   (clear-jump)
   (new-epoch))
 
@@ -342,7 +355,7 @@
         ((is w #xffffffe0 #xd50b7420) (range (logandc2 (x (bits w 4 0)) 63) 64)) ; DC ZVA
         ((not (is w #x0a000000 #x08000000)) nil)
         ((is w #x3f000000 #x08000000)   ; exclusive, ordered, CAS
-         (unless (and (logbitp 22 w) (not (logbitp 21 w)) (not (logbitp 23 w))) (range base 16)))
+         (unless (and (logbitp 22 w) (not (logbitp 21 w))) (range base 16)))
         ((is w #xbe000000 #x0c000000) (unless (logbitp 22 w) (range base 64))) ; structures
         ((is w #x3b000000 #x18000000) nil)
         ((is w #x38000000 #x28000000)
@@ -487,18 +500,21 @@
         t))))
 
 (defun run-cold (cpu pc kwemu)
-  "Have kwemu run the code at pc up to its first branch or SVC, in stretches that end before each store."
+  "Have kwemu run the code at pc up to its first branch or SVC, in stretches that end before each store. A store
+   runs alone: it may change the code after it, which is read only then."
   (declare (type u64 pc) (type function kwemu))
-  (let ((lin (and (zerop (logand pc 3)) (fetch-page cpu pc))) (stretches '()))
+  (let ((lin (and (zerop (logand pc 3)) (fetch-page cpu pc))))
     (if (null lin)
         (funcall kwemu 1)               ; it raises the event
         (let* ((off (logand pc 4095)) (n (min +max-block+ (ash (- 4096 off) -2))) (from 0))
-          (loop for k from 0 below n
-                for w = (r32 (+ lin off (* 4 k)))
-                do (when (and (> k from) (may-store-p w)) (push (- k from) stretches) (setf from k))
-                   (when (branch-or-svc-p w) (setf n (1+ k)) (return)))
-          (push (- n from) stretches)
-          (dolist (s (nreverse stretches)) (funcall kwemu s))))))
+          (flet ((word (k) (r32 (+ lin off (* 4 k)))))
+            (loop while (< from n)
+                  do (let ((to from) (alone (if (may-store-p (word from)) from n)))
+                       (loop (when (branch-or-svc-p (word to)) (setf n (1+ to)))
+                             (incf to)
+                             (when (or (>= to n) (= to (1+ alone)) (may-store-p (word to))) (return)))
+                       (funcall kwemu (- to from))
+                       (setf from to))))))))
 
 (defun branch-or-svc-p (w)
   (or (is w #x7c000000 #x14000000) (is w #x7c000000 #x34000000) (is w #xff000000 #x54000000)
@@ -508,7 +524,8 @@
 
 (defun stop-direct ()
   "Give the kernel its own functions back."
-  (loop for (name . fn) in *direct-saved* do (setf (fdefinition name) fn))
+  ;; Only where ours still is: another kernel may have been loaded since, with functions of its own by these names
+  (loop for (name fn ours) in *direct-saved* do (when (eq (fdefinition name) ours) (setf (fdefinition name) fn)))
   (setf *direct-saved* nil))
 
 (defun start-direct ()
@@ -526,10 +543,12 @@
             (state-bytes (+ +host-page+ +jump+ (ash 16 +jump-bits+))))
         ;; The areas are the process's: a saved core has none (forget-direct-areas)
         (when (= 0 (sb-sys:sap-int **code**))
-          (setf **code** (funcall map *direct-code-bytes*)
-                **st** (sb-sys:sap+ (funcall map state-bytes) +host-page+))))
+          (let ((state (funcall map state-bytes)))
+            (setf **code** (funcall map *direct-code-bytes*)
+                  **st** (sb-sys:sap+ state +host-page+)))))
       (install-stubs-code)
       (setf **ram** *ram-bytes* **pages** (make-array (ceiling *ram-bytes* +page+) :initial-element nil)
+            **npages** 0
             **nfilled** 129 (st64 +misc-epoch+) 0 (st64 +misc-zero+) 0)
       (fill **entries** 0)
       (fill **stats** 0)
@@ -537,20 +556,20 @@
       (flush-all)
       ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
       (loop for (i . wrap) in functions
-            do (let ((fn (ensure-compiled i)) (name (func-name i)))
-                 (push (cons name fn) *direct-saved*)
-                 (setf (fdefinition name) (funcall wrap fn)))))))
+            do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))
+                 (push (list name fn ours) *direct-saved*)
+                 (setf (fdefinition name) ours))))))
 
 (defun direct-hooks ()
   (list (cons "kw_run" (lambda (fn) (setf **kwemu** fn) #'direct-run))
         (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (funcall fn pgd) (flush-all) 0)))
         (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (funcall fn) (flush-all) 0)))
         (cons "kw_flush_tlb_range"
-              (lambda (fn) (lambda (mm start end) (funcall fn mm start end) (flush-range (u64 start) (u64 end)) 0)))))
+              (lambda (fn) (lambda (cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0)))))
 
 (defun forget-direct-areas ()
   (stop-direct)
-  (setf **code** (sb-sys:int-sap 0) **st** (sb-sys:int-sap 0)))
+  (setf **code** (sb-sys:int-sap 0) **st** (sb-sys:int-sap 0) **pages** (vector)))
 (pushnew 'forget-direct-areas sb-ext:*save-hooks*)
 
 (defun direct-stats ()
