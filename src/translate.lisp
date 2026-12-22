@@ -1,7 +1,8 @@
 ;;;; Translate a single wasm function into a Common Lisp defun form.
 ;;;;
 ;;;; Approach: simulate the wasm operand stack at translation time. Each instruction that pushes a value
-;;;; setqs a fresh temporary (Tn) and pushes that variable's name onto the stack. The temporaries are declared
+;;;; setqs a fresh temporary (Tn) and pushes that variable's name onto the stack. At the end, a temporary is bound
+;;;; where it is set (scope-temps); those that cannot be, and the variables set in several places, are declared
 ;;;; with types in a function-wide let (the same shape as the Go that wasm2go generates).
 ;;;;
 ;;;; Control structures:
@@ -410,7 +411,9 @@
     (let ((ret (if (zerop (fs-unreachable fs))
                    `((values ,@(speekn fs (length results))))
                    nil))
-          (body (body-forms (fs-forms fs))))
+          (body (body-forms (fs-forms fs)))
+          (vars (reverse (fs-vars fs))))
+      (multiple-value-setq (body vars) (scope-temps body ret vars))
       (values
        `(defun ,(func-name (func-index f)) ,(subseq local-syms 0 (length params))
           (declare (optimize (speed 1) (safety 0) (debug 0))
@@ -423,11 +426,126 @@
               (append (loop for s in (nthcdr (length params) local-syms)
                             for vt in (nthcdr (length params) local-types)
                             collect (cons s vt))
-                      (reverse (fs-vars fs)))
+                      vars)
               `(block ,fname
                  (tagbody ,@body)
                  ,@ret))))
        (fs-unsupported fs)))))
+
+;;; ---- Binding temporaries where they are set ----
+;;; A variable of the function-wide let starts as 0, and SBCL keeps those stores: hundreds of instructions at every
+;;; call of a function that may do little else (a module of kwemu's JIT is called for a few guest instructions).
+;;; A temporary set once is bound by a let at that place instead, when everything that reads it follows in the same
+;;; run of statements: a list of statements of a progn, a block or a tagbody, up to a tag. Nothing can read it before
+;;; then, and it is set at the same point as before.
+
+(defparameter *scope-depth* 400
+  "How deep the lets of scope-temps nest, at most; past it, temporaries stay in the function-wide let. The compiler
+   recurses into them: 1,600 exhaust a 2 MB stack (a main thread's), and the kernel's functions want 349.")
+
+(defstruct (temp-use (:conc-name tu-))
+  (sets 0) set-at run-end           ; how often it is set; where, and where the run of that statement ends
+  first-read last-read)
+
+(defun setq-form-p (x) (and (consp x) (eq (first x) 'setq) (= (length x) 3)))
+
+(defun map-runs (function form)
+  "Call function on each run of statements directly in form (a statement)."
+  (when (consp form)
+    (flet ((runs (list)
+             (loop with run = '()
+                   for s in list
+                   do (if (atom s)
+                          (progn (when run (funcall function (nreverse run))) (setf run '()))
+                          (push s run))
+                   finally (when run (funcall function (nreverse run))))))
+      (case (first form)
+        ((progn tagbody) (runs (rest form)))
+        (block (runs (cddr form)))))))
+
+(defun temp-uses (body ret vars)
+  "How the variables vars are used in the statements body and then in the forms ret: variable -> temp-use."
+  (let ((uses (make-hash-table :test 'eq)) (pos 0))
+    (dolist (v vars) (setf (gethash (car v) uses) (make-temp-use)))
+    (labels ((note-set (v)
+               (let ((u (gethash v uses)))
+                 (when u (incf (tu-sets u)) (setf (tu-set-at u) (incf pos)))
+                 u))
+             (expr (x)
+               (cond ((consp x)
+                      (case (first x)
+                        ((setq psetq)
+                         (loop for (nil val) on (rest x) by #'cddr do (expr val))
+                         (loop for (v nil) on (rest x) by #'cddr do (note-set v)))
+                        (multiple-value-setq (expr (third x)) (mapc #'note-set (second x)))
+                        (if (expr (second x)) (mapc #'statement (cddr x)))
+                        ((progn block tagbody) (statement x))
+                        (t (loop for y = x then (cdr y) while (consp y) do (expr (car y))))))
+                     ((and x (symbolp x))
+                      (let ((u (gethash x uses)))
+                        (when u
+                          (incf pos)
+                          (unless (tu-first-read u) (setf (tu-first-read u) pos))
+                          (setf (tu-last-read u) pos))))))
+             (statement (x)
+               (if (and (consp x) (member (first x) '(progn block tagbody)))
+                   (map-runs #'run x)
+                   (expr x)))
+             (run (statements)
+               (let ((set '()))
+                 (dolist (s statements)
+                   (statement s)
+                   (when (setq-form-p s)
+                     (let ((u (gethash (second s) uses))) (when u (push u set)))))
+                 (dolist (u set) (setf (tu-run-end u) pos)))))
+      (run body)
+      (mapc #'expr ret))
+    uses))
+
+(defun scope-temps (body ret vars)
+  "body (a list of statements, followed by the forms ret) with the temporaries among vars, a list of
+   (symbol . valtype), that can be bound where they are set bound there. Also returns the vars left to declare."
+  (let ((uses (temp-uses body ret vars))
+        (types (make-hash-table :test 'eq))
+        (bound (make-hash-table :test 'eq)))
+    (loop for (v . vt) in vars do (setf (gethash v types) vt))
+    (labels ((scoped-p (s)
+               (and (setq-form-p s)
+                    (let ((u (gethash (second s) uses)))
+                      (and u (= (tu-sets u) 1) (tu-run-end u)
+                           (or (null (tu-first-read u))
+                               (and (> (tu-first-read u) (tu-set-at u))
+                                    (<= (tu-last-read u) (tu-run-end u))))))))
+             (run (statements depth)
+               (loop with out = '()
+                     for (s . more) on statements
+                     do (if (and (< depth *scope-depth*) (scoped-p s))
+                            (destructuring-bind (v val) (rest s)
+                              (setf (gethash v bound) t)
+                              (return (nreconc out `((let ((,v ,val))
+                                                       (declare (type ,(lisp-type (gethash v types)) ,v) (ignorable ,v))
+                                                       ,@(run more (1+ depth)))))))
+                            (push (statement s depth) out))
+                     finally (return (nreverse out))))
+             (statement (x depth)
+               (if (atom x)
+                   x
+                   (case (first x)
+                     (progn `(progn ,@(run (rest x) depth)))
+                     (block `(block ,(second x) ,@(run (cddr x) depth)))
+                     (tagbody `(tagbody ,@(let ((out '()))
+                                            (loop with rest = (rest x)
+                                                  while rest
+                                                  do (if (atom (first rest))
+                                                         (push (pop rest) out)
+                                                         (let ((end (position-if #'atom rest)))
+                                                           (dolist (s (run (subseq rest 0 end) depth)) (push s out))
+                                                           (setf rest (and end (nthcdr end rest))))))
+                                            (nreverse out))))
+                     (if `(if ,(second x) ,@(mapcar (lambda (y) (statement y depth)) (cddr x))))
+                     (t x)))))
+      (let ((new (run body 0)))
+        (values new (remove-if (lambda (v) (gethash (car v) bound)) vars))))))
 
 ;;; With thousands of variables in a single let, SBCL's type propagation (which finds a variable's position
 ;;; with nth) slows down quadratically in the number of variables. Split them into nested lets of *let-chunk*

@@ -77,7 +77,7 @@
   子プロセス・パイプ・接続を、そのプロセスとしてその権限で扱う。
 - ホストからゲストのファイル: `machine-fs` が `fs-*` のメソッドを持つオブジェクトを返す。ゲストのファイルをその場で、
   root として読み書きする。
-- 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.7〜2.0 倍の時間。
+- 速さ: ゲストのベンチマークは go-linux (JIT なし) の 1.1〜1.4 倍の時間。
 - JIT (`new-machine :jit t`、go-linux の `RegionJIT`): カーネルの中のゲストのコードの解釈器が、熱いコードを
   小さな wasm のモジュールにして渡してくる。カーネルと同じ翻訳器と SBCL の `compile` で、ゲストを止めずに別の
   スレッドでコンパイルする。コンパイルの後は、shell のループ 1.8 倍、`sort` 1.9 倍、`sha256sum` 5 倍の速さ。
@@ -144,6 +144,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 ```sh
 export UNKERNEL_WASM=/path/to/unkernel-up.wasm
 # カーネルを起動しないもの
+sbcl --non-interactive --load scripts/load.lisp --load tests/translate-test.lisp  # 翻訳器。UNKERNEL_WASM があればカーネルの全部の関数も
 sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp
