@@ -15,6 +15,8 @@
                (:file "vsock")
                (:file "host")
                (:file "jit")
+               (:file "a64")
+               (:file "direct")
                (:file "session")
                (:file "tar")
                (:file "linux")

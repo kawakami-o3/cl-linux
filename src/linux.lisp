@@ -339,7 +339,8 @@
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))
     (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
-          *jit* (and jit t))
+          *direct* (eq jit :direct)
+          *jit* (and jit (not *direct*)))
     (instantiate wasm (or cache (default-cache wasm)))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
@@ -374,7 +375,7 @@
    waiting), :frees, :compile-seconds and :pending. All
    zeros without :jit."
   (unless (eq m *current-machine*) (lerror "linux: the machine is not the current one"))
-  (jit-stats))
+  (if *direct* (direct-stats) (jit-stats)))
 
 ;;; ---- Cmd ----
 
