@@ -7,6 +7,7 @@
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
 ;;;;
 ;;;; LINUX_TEST picks tests by name (comma-separated, e.g. "exec,copy"); unset runs them all.
+;;;; LINUX_TEST_JIT=direct runs the machines with :jit :direct (leave "jit" out then: it is about the other JIT).
 ;;;; LINUX_TEST_IMAGE names a distribution image (go-linux's testdata/alpine.erofs) for
 ;;;; TestImageBootsWithItsDefaultUser; unset skips it. The kernel's console goes to $TMPDIR/linux-test-console.log.
 (in-package :cl-linux)
@@ -35,7 +36,8 @@
 
 (defun boot-machine (&rest args &key (memory-bytes (* 128 1024 1024)) &allow-other-keys)
   ;; The caller's arguments first: with apply, the first occurrence of a keyword wins.
-  (apply #'new-machine (append args (list :memory-bytes memory-bytes :console *console-log*))))
+  (apply #'new-machine (append args (list :memory-bytes memory-bytes :console *console-log*)
+                               (when (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:jit :direct)))))
 
 (defmacro with-test-machine ((m &rest args) &body body)
   `(let ((,m (boot-machine ,@args)))
@@ -1885,6 +1887,18 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore)))
   (with-test-machine (m)
     (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))
+
+#+(and arm64 darwin)
+(deftest test-direct-prints-what-the-interpreter-does "direct"
+  (let ((plain (with-test-machine (m :jit nil) (run-jit-workloads m))))
+    (with-test-machine (m :jit :direct)
+      (loop for (name) in *jit-workloads* for p in plain for d in (run-jit-workloads m)
+            do (check (format nil "~a: the same with :jit :direct" name) (string= p d)))
+      (let ((stats (machine-jit-stats m)))
+        (check (format nil "nearly all of it ran translated ~s" stats)
+               (> (getf stats :native) (* 50 (getf stats :kwemu))))))
+    (with-test-machine (m)
+      (check "the machine after it has the kernel's interpreter again" (null *direct-saved*)))))
 
 (defun wasm-module (body)
   "A module of the form kwemu's JIT makes, f's body (after its locals) the octets body."
