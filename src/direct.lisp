@@ -426,8 +426,9 @@
   (let ((modes (sb-vm:floating-point-modes)))
     (unwind-protect (run-guest cpu regs)
       (unless (= 0 (st64 +misc-fp+))
-        (setf (st64 +misc-fp+) 0
-              (sb-vm:floating-point-modes) modes)))))
+        (sb-sys:without-interrupts
+          (setf (sb-vm:floating-point-modes) modes
+                (st64 +misc-fp+) 0))))))
 
 (defun run-guest (cpu regs)
   (let ((cpu (u64 cpu)) (regs (u64 regs)) (left 0) (pc 0) (last-miss +no-tag+))

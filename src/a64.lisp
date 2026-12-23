@@ -570,19 +570,21 @@
 
 (defun emit-fp-load ()
   "The guest's FPCR and FPSR in place of the host's, which are kept; go on at t1. A write is dear: only of what differs.
-   The flags stay as they are."
-  (ldr-imm 3 +t2+ +st+ +misc-vregs+)
+   The flags stay as they are. +misc-fp+ is set before the first write: an interrupt's throw after it finds that there is
+   something to put back (direct-run)."
   (mrs-fpcr +t0+)
   (str-imm 3 +t0+ +st+ +misc-host-fpcr+)
+  (mrs-fpsr +t0+)
+  (str-imm 3 +t0+ +st+ +misc-host-fpsr+)
+  (mov-const +t2+ 1)
+  (str-imm 3 +t2+ +st+ +misc-fp+)
+  (ldr-imm 3 +t2+ +st+ +misc-vregs+)
+  (ldur-w +t3+ +t2+ +fpsr-off+)
+  (unless-equal +t0+ +t3+ (lambda () (msr-fpsr +t3+)))
+  (ldr-imm 3 +t0+ +st+ +misc-host-fpcr+)
   (ldur-w +t3+ +t2+ +fpcr-off+)
   (mask-fpcr +t3+ +t3+)
   (unless-equal +t0+ +t3+ (lambda () (msr-fpcr +t3+)))
-  (mrs-fpsr +t0+)
-  (str-imm 3 +t0+ +st+ +misc-host-fpsr+)
-  (ldur-w +t3+ +t2+ +fpsr-off+)
-  (unless-equal +t0+ +t3+ (lambda () (msr-fpsr +t3+)))
-  (mov-const +t0+ 1)
-  (str-imm 3 +t0+ +st+ +misc-fp+)
   (br +t1+))
 
 (defun emit-exit ()

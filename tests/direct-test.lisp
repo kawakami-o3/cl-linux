@@ -219,6 +219,9 @@
                         (unless (compare (list (random-word form) +svc+) 100) (incf wrong))
                         (when (> (getf (direct-stats) :native) (1+ before)) (incf translated))))
              (incf bad wrong)
+             (when (member (third form) '(fp-three fp-two fp-one-sd fp-compare fp-conditional-compare fp-integer
+                                          mrs-fpcr-fpsr msr-fpcr-fpsr))
+               (check (format nil "~(~a~) are translated" (third form)) (> translated 0)))
              (check (format nil "~(~a~): ~d of ~d instructions as kwemu (~d translated)" (third form) (- n wrong) n translated)
                     (zerop wrong))))
   ;; Together, with branches; the budget often ends inside
@@ -457,7 +460,28 @@
                    (sb-thread:join-thread th)
                    (when (and (= before (sb-vm:floating-point-modes)) (= 0 (st64 +misc-fp+))) (incf kept))))
         (check (format nil "nor when an interrupt throws out of it (~d of 40 thrown, ~d with the guest's modes)" thrown host-seen)
-               (and (= thrown kept 40) (> host-seen 0))))
+               (and (= thrown kept 40) (> host-seen 0)))
+        ;; Entered again and again, so that some throws come while the guest's FPCR is being put in place
+        (code 0 #x1e612800 +svc+)
+        (let ((wrong 0) (thrown 0) (n 1500))
+          (loop repeat n
+                do (let* ((ready nil)
+                          (th (sb-thread:make-thread
+                               (lambda ()
+                                 (loop until ready)
+                                 (let ((until (+ (get-internal-real-time) (rnd 300)))) (loop while (< (get-internal-real-time) until)))
+                                 (sb-thread:interrupt-thread me (lambda () (throw 'out :thrown)))))))
+                     (when (eq :thrown (catch 'out
+                                         (setf (m32 (+ +regs+ 268)) (ash 1 22) ready t)
+                                         (hot)
+                                         (loop (setf (pc) +code-va+) (run #'direct-run 100))))
+                       (incf thrown))
+                     (sb-thread:join-thread th)
+                     (unless (and (= before (sb-vm:floating-point-modes)) (= 0 (st64 +misc-fp+)))
+                       (incf wrong)
+                       (setf (st64 +misc-fp+) 0 (sb-vm:floating-point-modes) before))))
+          (check (format nil "at whatever moment (~d of ~d thrown, ~d left the guest's)" thrown n wrong)
+                 (and (= thrown n) (= wrong 0)))))
       (sb-int:set-floating-point-modes :rounding-mode :nearest)))))
 
 ;;; ---- The guest's page tables are not trusted ----
