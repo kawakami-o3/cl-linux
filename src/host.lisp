@@ -970,6 +970,7 @@
   (reset-jit)
   (init-table)
   (start-jit)
+  (start-direct)
   (init-imports)
   (init-devices)
   (let ((cmdline (concatenate 'string (map 'string #'code-char (custom-bytes "unkernel.cmdline")) *cmdline-extra*)))

@@ -1,0 +1,542 @@
+;;;; The guest's aarch64 instructions, translated to the host's: machine code for one block (direct.lisp runs it).
+;;;; A port of go-linux's internal/translate (decode.go, emit.go, translate.go).
+;;;;
+;;;; Host registers while a block runs:
+;;;;   x0-x15, x19-x23, x30   the guest's registers of the same numbers
+;;;;   x25 (+st+)             the state (direct.lisp has its layout)
+;;;;   x26 (+left+)           instructions left; a block returns when it would go negative
+;;;;   x16, x17, x24, x27     scratch (+t0+ to +t3+)
+;;;;   x18, x28, x29, sp      never touched
+;;;;   v0-v31, NZCV           the guest's
+;;;; The guest's other registers (x16-x18, x24-x29, sp) live in the state.
+;;;;
+;;;; An instruction is translated only when every bit of it is known here; any other is left to kwemu. That is
+;;;; what keeps the guest inside: nothing but the instructions below reaches the host, and every load and store
+;;;; goes through a TLB check.
+(in-package :cl-linux)
+
+(deftype word () '(unsigned-byte 32))
+(defconstant +st+ 25)
+(defconstant +left+ 26)
+(defconstant +t0+ 16)
+(defconstant +t1+ 17)
+(defconstant +t2+ 24)
+(defconstant +t3+ 27)
+(defconstant +zr+ 31)
+(defconstant +max-block+ 64 "Instructions in a block, at most")
+
+;;; Offsets in the state
+(defconstant +misc-tpidr+ 0)
+(defconstant +misc-irq+ 8 "Host address of the interrupt word")
+(defconstant +misc-reason+ 16 "Why the block returned: +exit-...+, and more above it (exit-word)")
+(defconstant +misc-pc+ 24 "The guest pc it returned at")
+(defconstant +misc-nzcv+ 32)
+(defconstant +misc-va+ 40 "The address of the access that missed the TLB")
+(defconstant +misc-vregs+ 48 "Host address of the guest's V registers")
+(defconstant +misc-epoch+ 56 "The jump cache's epoch, in bits 48-63")
+(defconstant +misc-zero+ 64 "The interrupt word when there is none")
+(defconstant +tlb+ 256 "Sets of two ways of {read tag, read page, write tag, write page}")
+(defconstant +tlb-bits+ 10)
+(defconstant +jump+ (+ +tlb+ (* 64 (ash 1 +tlb-bits+))) "The jump cache: {pc xor epoch, host address}")
+(defconstant +jump-bits+ 14)
+(defconstant +no-tag+ (1- (ash 1 64)))
+
+;;; Why a block returned
+(defconstant +exit-budget+ 1)
+(defconstant +exit-irq+ 2)
+(defconstant +exit-lookup+ 3)
+(defconstant +exit-syscall+ 4)
+(defconstant +exit-miss+ 5)
+
+;;; ---- The code being made. One block at a time: the machine's kernel tasks run one at a time ----
+
+(declaim (type (simple-array word (*)) **w**) (type (integer 0 #.(ash 1 40)) **pos** **at** **stub-exit** **stub-dispatch**)
+         (type fixnum **k** **n**))
+(sb-ext:defglobal **w** (make-array 8192 :element-type 'word))
+(sb-ext:defglobal **pos** 0)            ; the next word's index in **w**
+(sb-ext:defglobal **at** 0)             ; the word of the code area **w** will be copied to
+(sb-ext:defglobal **stub-exit** 0)      ; words of the code area
+(sb-ext:defglobal **stub-dispatch** 0)
+(sb-ext:defglobal **block-pc** 0)
+(sb-ext:defglobal **k** 0)              ; the instruction being translated
+(sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
+(sb-ext:defglobal **cold** '())         ; (branch . function): code after the body, and the branch to it
+(sb-ext:defglobal **starts** (make-array +max-block+ :initial-element 0)) ; the word each instruction starts at
+
+(defmacro bits (w hi lo) `(ldb (byte ,(1+ (- hi lo)) ,lo) ,w))
+(defmacro is (w mask value) `(= (logand ,w ,mask) ,value))
+(declaim (inline sext u64 put))
+(defun sext (v n) (if (logbitp (1- n) v) (- v (ash 1 n)) v))
+(defun u64 (v) (ldb (byte 64 0) v))
+(defun put (w)
+  (declare (type word w))
+  (setf (aref **w** **pos**) w)
+  (incf **pos**))
+
+(defun add-imm (d n imm)
+  "ADD Xd, Xn, #imm, or SUB for a negative one"
+  (let* ((op (if (minusp imm) #xd1000000 #x91000000)) (v (abs imm)))
+    (multiple-value-bind (field shift)
+        (cond ((< v 4096) (values v 0))
+              ((and (zerop (ldb (byte 12 0) v)) (< v (ash 1 24))) (values (ash v -12) 1))
+              (t (error "a64: add immediate ~d" imm)))
+      (put (logior op (ash shift 22) (ash field 10) (ash n 5) d)))))
+(defun add-const (d n v)
+  "d = n + v, |v| below 2^24"
+  (if (or (< (abs v) 4096) (zerop (ldb (byte 12 0) (abs v))))
+      (add-imm d n v)
+      (let ((s (signum v)) (a (abs v)))
+        (add-imm d n (* s (logandc2 a 4095)))
+        (add-imm d d (* s (logand a 4095))))))
+(defun add-reg (d n m shift) (put (logior #x8b000000 (ash m 16) (ash shift 10) (ash n 5) d)))
+(defun eor-lsr (d n m shift) (put (logior #xca400000 (ash m 16) (ash shift 10) (ash n 5) d)))
+(defun ubfx (d n lsb width) (put (logior #xd3400000 (ash lsb 16) (ash (+ lsb width -1) 10) (ash n 5) d)))
+(defun page-offset (d n) (put (logior #x92402c00 (ash n 5) d))) ; AND Xd, Xn, #0xfff
+(defun insert-page-offset (d n) (put (logior #xb3402c00 (ash n 5) d))) ; BFXIL Xd, Xn, #0, #12
+(defun mov-reg (d m) (put (logior #xaa0003e0 (ash m 16) d)))
+(defun mov-const (d v)
+  (let ((first t))
+    (dotimes (hw 4)
+      (let ((part (ldb (byte 16 (* 16 hw)) v)))
+        (unless (zerop part)
+          (put (logior (if first #xd2800000 #xf2800000) (ash hw 21) (ash part 5) d))
+          (setf first nil))))
+    (when first (put (logior #xd2800000 d)))))
+(defun ldr-imm (size rt n off) (put (logior #x39400000 (ash size 30) (ash (ash off (- size)) 10) (ash n 5) rt)))
+(defun str-imm (size rt n off) (put (logior #x39000000 (ash size 30) (ash (ash off (- size)) 10) (ash n 5) rt)))
+(defun ldp-x (r1 r2 n off) (put (logior #xa9400000 (ash (ldb (byte 7 0) (ash off -3)) 15) (ash r2 10) (ash n 5) r1)))
+(defun stp-x (r1 r2 n off) (put (logior #xa9000000 (ash (ldb (byte 7 0) (ash off -3)) 15) (ash r2 10) (ash n 5) r1)))
+(defun ldp-q (r1 r2 n off) (put (logior #xad400000 (ash (ldb (byte 7 0) (ash off -4)) 15) (ash r2 10) (ash n 5) r1)))
+(defun stp-q (r1 r2 n off) (put (logior #xad000000 (ash (ldb (byte 7 0) (ash off -4)) 15) (ash r2 10) (ash n 5) r1)))
+(defun cbz-x (r) (put (logior #xb4000000 r)))   ; the branches' offsets come with patch
+(defun cbnz-x (r) (put (logior #xb5000000 r)))
+(defun cbnz-w (r) (put (logior #x35000000 r)))
+(defun mrs-nzcv (r) (put (logior #xd53b4200 r)))
+(defun msr-nzcv (r) (put (logior #xd51b4200 r)))
+(defun br (r) (put (logior #xd61f0000 (ash r 5))))
+
+(defun patch (i target)
+  "Make the branch at word i go to word target."
+  (let ((w (aref **w** i)) (off (- target i)))
+    (flet ((field (bits pos)
+             (assert (<= (- (ash 1 (1- bits))) off (1- (ash 1 (1- bits)))))
+             (setf (aref **w** i) (dpb off (byte bits pos) w))))
+      (cond ((is w #x7c000000 #x14000000) (field 26 0))
+            ((or (is w #x7e000000 #x34000000) (is w #xff000010 #x54000000)) (field 19 5))
+            ((is w #x7e000000 #x36000000) (field 14 5))
+            (t (error "a64: patching ~8,'0x" w))))))
+(defun b-to (target) (put #x14000000) (patch (1- **pos**) target))
+(defun b-to-stub (stub) (b-to (- stub **at**)))
+
+(defun later (fn)
+  "The branch just emitted goes to what fn emits, after the body."
+  (push (cons (1- **pos**) fn) **cold**))
+
+;;; ---- Leaving a block ----
+
+(defun exit-word (reason &key (refund 0) (size 0) write)
+  "What a block returns with: the reason; the instructions charged that did not run; for a TLB miss, the log2 of
+   the access's bytes, and whether it is a store."
+  (logior reason (ash refund 3) (ash size 10) (if write (ash 1 13) 0)))
+(defun exit-at (pc word)
+  (mov-const +t1+ pc)
+  (mov-const +t0+ word)
+  (b-to-stub **stub-exit**))
+
+(defun insn-pc () (+ **block-pc** (* 4 **k**)))
+
+(defun jump-to (pc)
+  "Go on at the guest's pc: the block's own start (a loop) at once, any other through the jump cache."
+  (cond ((= pc **block-pc**)
+         (ldr-imm 3 +t0+ +st+ +misc-irq+)
+         (ldr-imm 2 +t0+ +t0+ 0)
+         (cbnz-w +t0+)
+         (later (lambda () (exit-at pc (exit-word +exit-irq+))))
+         (b-to 0))
+        (t (mov-const +t1+ pc)
+           (b-to-stub **stub-dispatch**))))
+
+(defun side-exit (target)
+  "The conditional branch just emitted leaves for target; the instructions it skips are given back. One further on
+   in the block is reached inside it."
+  (let ((k **k**) (pc (insn-pc)))
+    (later (lambda ()
+             (let ((to (ash (- target **block-pc**) -2)))
+               (if (and (> target pc) (< to **n**))
+                   (progn
+                     (unless (= to (1+ k)) (add-imm +left+ +left+ (- to k 1)))
+                     (b-to (aref **starts** to)))
+                   (progn
+                     (unless (= **n** (1+ k)) (add-imm +left+ +left+ (- **n** k 1)))
+                     (jump-to target))))))))
+
+;;; ---- Guest registers. 31 is sp in the state's array ----
+
+(declaim (inline home-p slot))
+(defun home-p (g) (or (<= g 15) (<= 19 g 23) (= g 30)))
+(defun slot (g) (- (* 8 g) 256))
+(defun load-slot (r g) (put (logior #xf8400000 (ash (ldb (byte 9 0) (slot g)) 12) (ash +st+ 5) r)))
+(defun store-slot (r g) (put (logior #xf8000000 (ash (ldb (byte 9 0) (slot g)) 12) (ash +st+ 5) r)))
+(defun load-reg (g scratch) (if (home-p g) g (progn (load-slot scratch g) scratch)))
+(defun load-reg-zr (g scratch) (if (= g 31) +zr+ (load-reg g scratch)))
+(defun dest-reg (g scratch) (if (home-p g) g scratch))
+(defun finish-reg (g r) (unless (home-p g) (store-slot r g)))
+(defun set-reg (g r)
+  (cond ((not (home-p g)) (store-slot r g))
+        ((/= g r) (mov-reg g r))))
+
+(defun copy-insn (w rd rn rm ra)
+  "The instruction as it is, its register fields pointing at the host's registers. rd: nil, :w (written), :rw, :sp
+   (written, 31 is sp); rn: nil, :r, :sp; rm and ra: whether there is one."
+  (let ((loaded '()) (scratch (list +t0+ +t1+ +t2+ +t3+)) (out w) (d (bits w 4 0)))
+    (flet ((source (g sp)
+             (cond ((and (= g 31) (not sp)) 31)
+                   ((home-p g) g)
+                   ((cdr (assoc g loaded)))
+                   (t (let ((r (pop scratch))) (load-slot r g) (push (cons g r) loaded) r)))))
+      (when rn (setf (ldb (byte 5 5) out) (source (bits w 9 5) (eq rn :sp))))
+      (when rm (setf (ldb (byte 5 16) out) (source (bits w 20 16) nil)))
+      (when ra (setf (ldb (byte 5 10) out) (source (bits w 14 10) nil)))
+      (let ((r (cond ((null rd) nil)
+                     ((and (= d 31) (not (eq rd :sp))) nil)
+                     ((home-p d) nil)
+                     ((eq rd :rw) (source d nil))
+                     ((cdr (assoc d loaded)))
+                     (t (pop scratch)))))
+        (when r (setf (ldb (byte 5 0) out) r))
+        (put out)
+        (when r (store-slot r d)))
+      :next)))
+
+;;; ---- Instructions. Each function emits one and answers :next, or :end after a block's last; nil, with nothing
+;;; emitted, for one left to kwemu ----
+
+(defun valid-bit-mask-p (n imms sf)
+  (let* ((v (logior (ash n 6) (logxor imms #x3f))) (len (1- (integer-length v))))
+    (and (>= len 1) (or (= sf 1) (<= len 5))
+         (let ((levels (1- (ash 1 len)))) (/= (logand imms levels) levels)))))
+
+(defun dp-imm (w)
+  (let ((sf (bits w 31 31)) (opc (bits w 30 29)) (n (bits w 22 22)) (d (bits w 4 0)))
+    (case (bits w 25 23)
+      ((0 1)                            ; ADR, ADRP
+       (let* ((imm (sext (logior (ash (bits w 23 5) 2) opc) 21))
+              (v (u64 (if (= sf 1) (+ (logandc2 (insn-pc) 4095) (ash imm 12)) (+ (insn-pc) imm)))))
+         (unless (= d 31)
+           (let ((r (dest-reg d +t0+))) (mov-const r v) (finish-reg d r)))
+         :next))
+      (2 (copy-insn w (if (= (bits w 29 29) 1) :w :sp) :sp nil nil))
+      (4 (unless (or (and (= sf 0) (= n 1)) (not (valid-bit-mask-p n (bits w 15 10) sf)))
+           (copy-insn w (if (= opc 3) :w :sp) :r nil nil)))
+      (5 (unless (or (= opc 1) (and (= sf 0) (>= (bits w 22 21) 2)))
+           (copy-insn w (if (= opc 3) :rw :w) nil nil nil)))
+      (6 (unless (or (= opc 3) (/= n sf) (and (= sf 0) (or (= (bits w 21 21) 1) (= (bits w 15 15) 1))))
+           (copy-insn w (if (= opc 1) :rw :w) :r nil nil)))
+      (7 (unless (or (/= opc 0) (/= (bits w 21 21) 0) (/= n sf) (and (= sf 0) (= (bits w 15 15) 1)))
+           (copy-insn w :w :r t nil))))))
+
+(defun dp-reg (w)
+  (let ((sf (bits w 31 31)) (op2 (bits w 24 21)) (opcode (bits w 15 10)))
+    (cond
+      ((= (bits w 28 28) 0)
+       (cond ((not (logbitp 3 op2))     ; logical
+              (unless (and (= sf 0) (logbitp 15 w)) (copy-insn w :w :r t nil)))
+             ((not (logbitp 0 op2))     ; add, subtract (shifted)
+              (unless (or (= (bits w 23 22) 3) (and (= sf 0) (logbitp 15 w))) (copy-insn w :w :r t nil)))
+             ((or (/= (bits w 23 22) 0) (> (bits w 12 10) 4)) nil)
+             (t (copy-insn w (if (logbitp 29 w) :w :sp) :sp t nil)))) ; (extended)
+      ((= op2 0) (when (= opcode 0) (copy-insn w :w :r t nil))) ; with carry
+      ((= op2 2)                        ; conditional compare
+       (when (and (logbitp 29 w) (not (logbitp 10 w)) (not (logbitp 4 w)))
+         (copy-insn w nil :r (not (logbitp 11 w)) nil)))
+      ((= op2 4) (unless (or (logbitp 29 w) (logbitp 11 w)) (copy-insn w :w :r t nil))) ; conditional select
+      ((= op2 6)
+       (cond ((logbitp 29 w) nil)
+             ((not (logbitp 30 w)) (when (member opcode '(2 3 8 9 10 11)) (copy-insn w :w :r t nil)))
+             ((/= (bits w 20 16) 0) nil)
+             ((or (<= opcode 2) (= opcode 4) (= opcode 5) (and (= opcode 3) (= sf 1))) (copy-insn w :w :r nil nil))))
+      ((logbitp 3 op2)                  ; three sources
+       (let ((op31 (bits w 23 21)))
+         (cond ((/= (bits w 30 29) 0) nil)
+               ((or (= op31 0) (and (= sf 1) (or (= op31 1) (= op31 5)))) (copy-insn w :w :r t t))
+               ((and (= sf 1) (or (= op31 2) (= op31 6)) (not (logbitp 15 w)) (= (bits w 14 10) 31))
+                (copy-insn w :w :r t nil))))))))
+
+(defun simd (w)
+  "Those that only move bits: they need nothing of FPCR and FPSR."
+  (cond ((is w #x7f20fc00 #x1e200000)   ; FMOV between a general register and a V one
+         (let ((ftype (bits w 23 22)) (sf (bits w 31 31)) (rmode (bits w 20 19)) (opcode (bits w 18 16)))
+           (when (and (>= opcode 6)
+                      (or (and (= rmode 0) (<= ftype 1) (= sf ftype)) (and (= rmode 1) (= ftype 2) (= sf 1))))
+             (if (= opcode 6) (copy-insn w :w nil nil nil) (copy-insn w nil :r nil nil)))))
+        ((or (and (is w #xffa07c00 #x1e204000) (<= (bits w 20 15) 2)) ; FMOV, FABS, FNEG
+             (is w #xffa00c00 #x1e200c00)                             ; FCSEL
+             (is w #xffa01fe0 #x1e201000))                            ; FMOV (immediate)
+         (copy-insn w nil nil nil nil))
+        ((is w #x9f20fc00 #x0e201c00) (copy-insn w nil nil nil nil)) ; logical
+        ((is w #xbfe0fc00 #x0e000c00)   ; DUP (general)
+         (let ((imm5 (bits w 20 16)))
+           (unless (or (= (logand imm5 15) 0) (and (= (logand imm5 15) 8) (not (logbitp 30 w))))
+             (copy-insn w nil :r nil nil))))
+        ((is w #x9ff80c00 #x0f000400)   ; MOVI and the like
+         (unless (and (= (bits w 15 12) 15) (logbitp 29 w) (not (logbitp 30 w))) (copy-insn w nil nil nil nil)))))
+
+(defun system (w)
+  (let ((read (logbitp 21 w)) (rt (bits w 4 0)) (reg (bits w 20 5)))
+    (cond
+      ((is w #xfffff01f #xd503201f) :next) ; hints
+      ((and (is w #xfffff01f #xd503301f) (<= 4 (bits w 7 5) 6)) :next) ; DSB, DMB, ISB: there is one CPU
+      ((member reg '(#xde82 #xda10))    ; TPIDR_EL0, NZCV
+       (let ((tpidr (= reg #xde82)))
+         (if read
+             (unless (= rt 31)
+               (let ((r (dest-reg rt +t0+)))
+                 (if tpidr (ldr-imm 3 r +st+ +misc-tpidr+) (mrs-nzcv r))
+                 (finish-reg rt r)))
+             (let ((r (load-reg-zr rt +t0+)))
+               (if tpidr (str-imm 3 r +st+ +misc-tpidr+) (msr-nzcv r))))
+         :next))
+      ((and read (member reg '(#xd801 #xd807))) ; CTR_EL0, DCZID_EL0: what kwemu says
+       (unless (= rt 31)
+         (let ((r (dest-reg rt +t0+))) (mov-const r (if (= reg #xd801) #x8444c004 4)) (finish-reg rt r)))
+       :next))))
+
+(defun branch-sys (w)
+  (flet ((target (off) (u64 (+ (insn-pc) off)))
+         (link () (mov-const 30 (+ (insn-pc) 4))))
+    (cond
+      ((is w #x7c000000 #x14000000)     ; B, BL
+       (when (logbitp 31 w) (link))
+       (jump-to (target (sext (ash (bits w 25 0) 2) 28)))
+       :end)
+      ((or (is w #x7e000000 #x34000000) (is w #x7e000000 #x36000000)) ; CBZ, CBNZ, TBZ, TBNZ
+       (let ((r (load-reg-zr (bits w 4 0) +t2+)) (test (logbitp 25 w)))
+         (put (logior (logandc2 w (if test #x7ffff #xffffff)) r))
+         (side-exit (target (if test (sext (ash (bits w 18 5) 2) 16) (sext (ash (bits w 23 5) 2) 21))))
+         :next))
+      ((is w #xff000010 #x54000000)     ; B.cond
+       (put (logandc2 w (ash #x7ffff 5)))
+       (side-exit (target (sext (ash (bits w 23 5) 2) 21)))
+       :next)
+      ((is w #xffe0001f #xd4000001)     ; SVC
+       (exit-at (+ (insn-pc) 4) (exit-word +exit-syscall+))
+       :end)
+      ((or (is w #xfffffc1f #xd61f0000) (is w #xfffffc1f #xd63f0000) (is w #xfffffc1f #xd65f0000)) ; BR, BLR, RET
+       (mov-reg +t1+ (load-reg-zr (bits w 9 5) +t1+))
+       (when (= (bits w 24 21) 1) (link))
+       (b-to-stub **stub-dispatch**)
+       :end)
+      ((is w #xffc00000 #xd5000000) (system w)))))
+
+;;; Loads and stores
+
+(defun tlb-check (write size)
+  "Check an access of 2^size bytes at t0, and leave the host address of its page in t1. An entry is found by the first
+   byte's page and tagged with the last one's, so an access of two pages always misses. The second way is looked at out
+   of line; a miss of both leaves the block, before anything of the instruction happened.
+   While the processor speculates past the check, t1 is another entry's page or 0, and the access stays in that page:
+   it never reaches an address of the guest's choice."
+  (let ((off (+ +tlb+ (if write 16 0))) (access 0) (k **k**) (pc (insn-pc)))
+    (flet ((way (off)
+             (ubfx +t1+ +t0+ 12 +tlb-bits+)
+             (add-reg +t1+ +st+ +t1+ 6)
+             (ldp-x +t3+ +t1+ +t1+ off)
+             (eor-lsr +t3+ +t3+ +t2+ 12)))
+      (add-imm +t2+ +t0+ (1- (ash 1 size)))
+      (way off)
+      (cbnz-x +t3+)
+      (setf access **pos**)
+      (later (lambda ()
+               (way (+ off 32))
+               (cbz-x +t3+)
+               (patch (1- **pos**) access)
+               (str-imm 3 +t0+ +st+ +misc-va+)
+               (exit-at pc (exit-word +exit-miss+ :refund (- **n** k) :size size :write write)))))))
+
+(defun access (w mode &key load pair simd form size (imm 0))
+  "One load or store: the address, the check, the access, the writeback. form: the bits of the host's instruction that
+   say what is accessed. size: the log2 of one register's bytes. mode: :offset, :pre, :post, :reg, :literal."
+  (let ((rt (bits w 4 0)) (rn (bits w 9 5)) (rt2 (bits w 14 10)))
+    (flet ((data-reg (g scratch)
+             (cond (simd g) ((= g 31) +zr+) (load (dest-reg g scratch)) (t (load-reg g scratch))))
+           (loaded (g r) (when (and load (not simd) (/= g 31)) (finish-reg g r))))
+      (case mode
+        (:literal (mov-const +t0+ (u64 (+ (insn-pc) imm))))
+        (:reg (let ((base (load-reg rn +t3+)) (index (load-reg-zr (bits w 20 16) +t2+)))
+                (put (logior #x8b200000 (ash index 16) (ash (bits w 15 13) 13) (ash (if (logbitp 12 w) size 0) 10)
+                              (ash base 5) +t0+))))
+        (t (add-const +t0+ (load-reg rn +t3+) (if (eq mode :post) 0 imm))))
+      (tlb-check (not load) (if pair (1+ size) size))
+      (if pair
+          (let ((r1 (data-reg rt +t2+)) (r2 (data-reg rt2 +t3+)))
+            (insert-page-offset +t1+ +t0+)
+            (put (logior form #x29000000 (ash r2 10) (ash +t1+ 5) r1))
+            (loaded rt r1)
+            (loaded rt2 r2))
+          (let ((r (data-reg rt +t3+)))
+            (page-offset +t2+ +t0+)
+            (put (logior form #x38206800 (ash +t2+ 16) (ash +t1+ 5) r))
+            (loaded rt r)))
+      (case mode
+        (:pre (set-reg rn +t0+))
+        (:post (add-const +t0+ +t0+ imm) (set-reg rn +t0+)))
+      :next)))
+
+(defun load-store (w)
+  (cond ((is w #x3b000000 #x18000000) (load-literal w))
+        ((is w #x38000000 #x28000000) (load-store-pair w))
+        ((or (is w #x3b000000 #x38000000) (is w #x3b000000 #x39000000)) (load-store-one w))))
+
+(defun load-literal (w)
+  (let ((opc (bits w 31 30)) (imm (sext (ash (bits w 23 5) 2) 21)))
+    (flet ((form (size form &optional simd) (access w :literal :load t :simd simd :form form :size size :imm imm)))
+      (if (logbitp 26 w)
+          (case opc
+            (0 (form 2 #x84400000 t))
+            (1 (form 3 #xc4400000 t))
+            (2 (form 4 #x04c00000 t)))
+          (case opc
+            (0 (form 2 #x80400000))
+            (1 (form 3 #xc0400000))
+            (2 (form 2 #x80800000))     ; LDRSW
+            (3 :next))))))              ; PRFM
+
+(defun load-store-pair (w)
+  (let ((index (bits w 25 23)) (opc (bits w 31 30)) (load (logbitp 22 w)) (simd (logbitp 26 w))
+        (rt (bits w 4 0)) (rt2 (bits w 14 10)) (rn (bits w 9 5)))
+    (unless (or (> index 3) (= opc 3)
+                (and (not simd) (= opc 1) (or (not load) (= index 0)))
+                ;; What the architecture leaves open, kwemu decides
+                (and load (= rt rt2))
+                (and load (not simd) (oddp index) (/= rn 31) (or (= rn rt) (= rn rt2))))
+      (let ((size (cond (simd (+ 2 opc)) ((= opc 2) 3) (t 2))))
+        (access w (case index (1 :post) (3 :pre) (t :offset))
+                :load load :pair t :simd simd :form (logand w #xc4400000) :size size
+                :imm (* (sext (bits w 21 15) 7) (ash 1 size)))))))
+
+(defun load-store-one (w)
+  (let* ((size (bits w 31 30)) (opc (bits w 23 22)) (simd (logbitp 26 w)) (unsigned (logbitp 24 w))
+         (kind (bits w 11 10)) (by-register (and (not unsigned) (logbitp 21 w)))
+         (scale (if (and simd (>= opc 2)) 4 size))
+         (mode (cond (unsigned :offset) (by-register :reg) ((= kind 1) :post) ((= kind 3) :pre) (t :offset)))
+         (writeback (member mode '(:pre :post)))
+         (load (if simd (oddp opc) (/= opc 0)))
+         (unprivileged (and (not unsigned) (not by-register) (= kind 2))))
+    (cond ((and simd (>= opc 2) (/= size 0)) nil)
+          ((and by-register (or (/= kind 2) (not (logbitp 14 w)))) nil)
+          ((and simd unprivileged) nil)
+          ((and (not simd) (= opc 2) (= size 3)) (unless (or writeback unprivileged) :next)) ; PRFM
+          ((and (not simd) (= opc 3) (> size 1)) nil)
+          ((and load (not simd) writeback (/= (bits w 9 5) 31) (= (bits w 9 5) (bits w 4 0))) nil)
+          (t (access w mode :load load :simd simd :form (logand w #xc4c00000) :size scale
+                     :imm (if unsigned (ash (bits w 21 10) scale) (sext (bits w 20 12) 9)))))))
+
+(defun emit-insn (w)
+  (cond ((is w #x1c000000 #x10000000) (dp-imm w))
+        ((is w #x1c000000 #x14000000) (branch-sys w))
+        ((is w #x0a000000 #x08000000) (load-store w))
+        ((is w #x0e000000 #x0a000000) (dp-reg w))
+        ((is w #x0e000000 #x0e000000) (simd w))))
+
+(defun translate-block (pc count word)
+  "Translate the block at the guest's pc, of at most count instructions; (funcall word k) is the k-th. Its code is
+   the first **pos** words of **w**, to run at word **at** of the code area. Returns its instructions: it ends at a
+   branch that is always taken, an SVC, or before an instruction left to kwemu (0 when that is the first)."
+  (declare (type function word))
+  (setf **pos** 0 **block-pc** pc **cold** '() **k** 0)
+  (add-imm +left+ +left+ 0)             ; the charge, once the block's length is known
+  (put (logior #xb7f80000 +left+))     ; TBNZ x26, #63
+  (later (lambda () (exit-at pc (exit-word +exit-budget+ :refund **n**))))
+  (let ((ended nil) (n 0))
+    (loop while (and (not ended) (< n (min count +max-block+)))
+          do (setf **k** n (aref **starts** n) **pos**)
+             (case (emit-insn (funcall word n))
+               (:next (incf n))
+               (:end (incf n) (setf ended t))
+               (t (return))))
+    (setf **n** n)
+    (when (plusp n)
+      (setf (aref **w** 0) (logior #xd1000000 (ash n 10) (ash +left+ 5) +left+))
+      (unless ended (jump-to (u64 (+ pc (* 4 n)))))
+      (loop while **cold**
+            do (destructuring-bind (branch . fn) (pop **cold**)
+                 (patch branch **pos**)
+                 (funcall (the function fn)))))
+    n))
+
+;;; ---- The code all blocks share ----
+
+(defparameter *home-pairs* '((0 1) (2 3) (4 5) (6 7) (8 9) (10 11) (12 13) (14 15) (19 20) (21 22)))
+
+(defun emit-entry ()
+  "Called as a C function: (state, block's code, instructions) -> instructions left."
+  (put #xd10303ff)                     ; SUB sp, sp, #192
+  (loop for (a b) in '((19 20) (21 22) (23 24) (25 26) (27 28) (29 30)) for off from 0 by 16 do (stp-x a b 31 off))
+  (loop for (a b) in '((8 9) (10 11) (12 13) (14 15)) for off from 96 by 16
+        do (put (logior #x6d000000 (ash (ash off -3) 15) (ash b 10) (ash 31 5) a))) ; STP Da, Db
+  (mov-reg +st+ 0) (mov-reg +t3+ 1) (mov-reg +left+ 2)
+  (put #xd5033fdf)                     ; ISB: another thread may have written the code
+  (ldr-imm 3 +t0+ +st+ +misc-vregs+)
+  (loop for q from 0 below 32 by 2 do (ldp-q q (1+ q) +t0+ (* 16 q)))
+  (ldr-imm 3 +t0+ +st+ +misc-nzcv+)
+  (msr-nzcv +t0+)
+  (add-imm +t0+ +st+ -256)
+  (loop for (a b) in *home-pairs* do (ldp-x a b +t0+ (* 8 a)))
+  (load-slot 23 23) (load-slot 30 30)
+  (br +t3+))
+
+(defun emit-exit ()
+  "t0: an exit-word, t1: the guest's pc"
+  (str-imm 3 +t0+ +st+ +misc-reason+)
+  (str-imm 3 +t1+ +st+ +misc-pc+)
+  (mrs-nzcv +t0+)
+  (str-imm 3 +t0+ +st+ +misc-nzcv+)
+  (add-imm +t0+ +st+ -256)
+  (loop for (a b) in *home-pairs* do (stp-x a b +t0+ (* 8 a)))
+  (store-slot 23 23) (store-slot 30 30)
+  (ldr-imm 3 +t0+ +st+ +misc-vregs+)
+  (loop for q from 0 below 32 by 2 do (stp-q q (1+ q) +t0+ (* 16 q)))
+  (mov-reg 0 +left+)
+  (loop for (a b) in '((8 9) (10 11) (12 13) (14 15)) for off from 96 by 16
+        do (put (logior #x6d400000 (ash (ash off -3) 15) (ash b 10) (ash 31 5) a)))
+  (loop for (a b) in '((19 20) (21 22) (23 24) (25 26) (27 28) (29 30)) for off from 0 by 16 do (ldp-x a b 31 off))
+  (put #x910303ff)                     ; ADD sp, sp, #192
+  (put #xd65f03c0))                    ; RET
+
+(defun jump-index (pc)
+  "The jump cache's entry of a pc; the other way is at (logxor index 2^13)."
+  (ldb (byte +jump-bits+ 2) (logxor pc (ash pc (- +jump-bits+)))))
+
+(defun emit-dispatch ()
+  "Go on at the guest's pc in t1. The flags stay as they are."
+  (let ((exits '()))
+    (flet ((leave (reason) (push (cons (1- **pos**) reason) exits))
+           (way (second)
+             (eor-lsr +t0+ +t1+ +t1+ +jump-bits+)
+             (ubfx +t0+ +t0+ 2 +jump-bits+)
+             (when second (put (logior #xd2400000 (ash (- 64 (1- +jump-bits+)) 16) (ash +t0+ 5) +t0+))) ; EOR #2^13
+             (add-reg +t0+ +st+ +t0+ 4)
+             (add-imm +t0+ +t0+ (logandc2 +jump+ 4095))
+             (ldr-imm 3 +t3+ +t0+ (logand +jump+ 4095))
+             (eor-lsr +t3+ +t3+ +t2+ 0)
+             (cbnz-x +t3+)
+             (let ((miss (1- **pos**)))
+               (ldr-imm 3 +t0+ +t0+ (+ (logand +jump+ 4095) 8))
+               (br +t0+)
+               miss)))
+      (ldr-imm 3 +t0+ +st+ +misc-irq+)
+      (ldr-imm 2 +t0+ +t0+ 0)
+      (cbnz-w +t0+)
+      (leave +exit-irq+)
+      ;; A pc of 2^48 or more, or not of a word, has no translation, and its tag could be another's
+      (put (logior #x92000000 (ash 1 22) (ash 16 16) (ash 17 10) (ash +t1+ 5) +t0+)) ; AND #0xffff000000000003
+      (cbnz-x +t0+)
+      (leave +exit-lookup+)
+      (ldr-imm 3 +t2+ +st+ +misc-epoch+)
+      (eor-lsr +t2+ +t2+ +t1+ 0)
+      (patch (way nil) **pos**)
+      (push (cons (way t) +exit-lookup+) exits)
+      (loop for (branch . reason) in exits
+            do (patch branch **pos**)
+               (mov-const +t0+ reason)
+               (b-to-stub **stub-exit**)))))

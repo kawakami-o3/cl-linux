@@ -1,0 +1,455 @@
+;;;; Tests of :jit :direct (src/a64.lisp, src/direct.lisp) against kwemu, the kernel's own interpreter: random
+;;;; instructions run by both from the same registers and memory must leave the same registers, memory and event.
+;;;; No kernel is booted: only its memory is set up, and its kw_run and flushes are called.
+;;;;   UNKERNEL_WASM=... sbcl --non-interactive --load scripts/load.lisp --load tests/direct-test.lisp
+;;;; DIRECT_TEST_CASES: how many random cases (20000); DIRECT_TEST_SEED: a number, for others than the usual ones.
+(in-package :cl-linux)
+
+(defvar *fails* 0)
+(defvar *checks* 0)
+(defun check (name ok)
+  (incf *checks*)
+  (unless ok (incf *fails*))
+  (format t "~&~:[FAIL~;ok  ~] ~a~%" ok name)
+  (finish-output))
+(defun env-number (name default)
+  (let ((v (sb-posix:getenv name))) (if (and v (string/= v "")) (parse-integer v) default)))
+
+#-(and arm64 darwin)
+(progn (format t "~&skip: :jit :direct is for macOS on arm64~%") (sb-ext:exit :code 0 :abort t))
+
+(setf *ram-bytes* (* 128 1024 1024) *direct* t *jit* nil)
+(instantiate (default-wasm) (default-cache (default-wasm)))
+
+;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
+
+(defconstant +tables+ (* 64 1024 1024))
+(defconstant +code-lin+ (+ +tables+ #x10000))    ; four pages
+(defconstant +data-lin+ (+ +tables+ #x20000))    ; eight pages
+(defconstant +regs+ (+ +tables+ #x30000))
+(defconstant +irq+ (+ +tables+ #x31000))
+(defconstant +code-va+ #x400000)
+(defconstant +data-va+ #x7f0000000)
+(defconstant +rwx+ #b11011111)
+(defconstant +rw+ #b11010111)
+(defconstant +ro+ #b11010011)
+(defconstant +rx+ #b11011011)
+
+(defun kernel-function (name)
+  (fdefinition (func-name (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i))))
+(defun set-pgd () (funcall (kernel-function "kw_set_pgd") +tables+))
+(defvar *cpu*)
+(defun flush-page (va) (funcall (kernel-function "kw_flush_tlb_range") *cpu* va (+ va 4096)))
+;; The kernel's stack, and what its boot does for kwemu
+(setf (aref cl-linux.kernel::**globals** 0) (- +tables+ 4096))
+(funcall (kernel-function "kw_cpu_setup"))
+(setf *cpu*                             ; kw_set_pgd says where the kernel's struct kw_cpu is
+  (progn (funcall (kernel-function "kw_set_pgd") #x123456789abcd000)
+         (- (loop for a from 0 below +tables+ by 8 when (= (m64 a) #x123456789abcd000) return a) 8)))
+
+(defvar *next-table* (+ +tables+ 4096))
+(defun map-page (va lin flags)
+  "Map a page (flags 0: unmap it), with no flush."
+  (let ((table +tables+))
+    (loop for shift in '(39 30 21)
+          do (let ((a (+ table (* 8 (ldb (byte 9 shift) va)))))
+               (when (zerop (m64 a)) (setf (m64 a) (logior 1 (ash (shiftf *next-table* (+ *next-table* 4096)) -2))))
+               (setf table (ash (ash (m64 a) -10) 12))))
+    (setf (m64 (+ table (* 8 (ldb (byte 9 12) va)))) (if (zerop flags) 0 (logior flags (ash (ash lin -12) 10))))))
+(defun reset-maps ()
+  (dotimes (i 4) (map-page (+ +code-va+ (* i 4096)) (+ +code-lin+ (* i 4096)) +rx+))
+  ;; Data: five pages read and written, one only read, one unmapped, one more
+  (dotimes (i 8) (map-page (+ +data-va+ (* i 4096)) (+ +data-lin+ (* i 4096)) (case i (5 +ro+) (6 0) (t +rw+)))))
+
+(setf (m64 *cpu*) 0 (m64 (+ *cpu* 16)) 0)
+(reset-maps)
+(set-pgd)
+
+(defun reg (g) (m64 (+ +regs+ (* 8 g))))
+(defun (setf reg) (v g) (setf (m64 (+ +regs+ (* 8 g))) v))
+(defun pc () (m64 (+ +regs+ 256)))
+(defun (setf pc) (v) (setf (m64 (+ +regs+ 256)) v))
+(defun code (at &rest words) (loop for w in words for a from (+ +code-lin+ at) by 4 do (setf (m32 a) w)))
+(defun hot () "The next block is translated at once." (fill **entries** (1- +threshold+)))
+(defun run (fn budget)
+  (setf (m64 (+ *cpu* 24)) budget)
+  ;; Kernel tasks run so too
+  (ldb (byte 32 0) (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow)
+                     (funcall fn *cpu* +regs+))))
+(defun direct (&optional (budget 1000)) (hot) (run #'direct-run budget))
+
+;;; ---- Random instructions ----
+
+(defvar *random* (sb-ext:seed-random-state (env-number "DIRECT_TEST_SEED" 1)))
+(defun rnd (n) (random n *random*))
+(defun pick (list) (nth (rnd (length list)) list))
+
+(defparameter *forms*
+  ;; (mask value name): the bits outside the mask are random. Broad ones take in what has no translation and what
+  ;; is no instruction; narrow ones make sure of what is rare among those.
+  '((#x1c000000 #x10000000 dp-immediate) (#x0e000000 #x0a000000 dp-register) (#x0e000000 #x0e000000 simd-fp)
+    (#x1f800000 #x12000000 logical-immediate) (#x7f800000 #x13000000 bitfield) (#x1f800000 #x12800000 move-wide)
+    (#x7fa00000 #x13800000 extract) (#x1f000000 #x0b000000 add-register) (#x1f000000 #x0a000000 logical-register)
+    (#x1fe00c00 #x1a400000 conditional-compare) (#x3fe00800 #x1a800000 conditional-select)
+    (#x7fe0c000 #x1ac00000 two-sources) (#x7fffe000 #x5ac00000 one-source) (#x7f000000 #x1b000000 three-sources)
+    (#x3b000000 #x39000000 load-store-unsigned) (#x3b200000 #x38000000 load-store-9) (#x3b200c00 #x38200800 load-store-register)
+    (#x3a000000 #x28000000 load-store-pair) (#x3f000000 #x08000000 exclusive) (#xbf000000 #x0c000000 structures)
+    (#x3b000000 #x18000000 load-literal) (#x9f20fc00 #x0e201c00 simd-logical) (#xbfe0fc00 #x0e000c00 dup)
+    (#x9ff80400 #x0f000400 movi) (#x7f20fc00 #x1e200000 fp-general) (#xff207c00 #x1e204000 fp-one)
+    (#xff200c00 #x1e200c00 fcsel) (#xff201fe0 #x1e201000 fmov-immediate)
+    (#x3b204c00 #x38204800 load-store-extended) (#x3f204c00 #x38204800 load-store-extended-x)
+    (#xfffefc00 #x9e660000 fmov-x-d) (#xfffefc00 #x1e260000 fmov-w-s) (#xfffefc00 #x9eae0000 fmov-x-high)
+    (#xffa67c00 #x1e204000 fmov-fabs-fneg) (#xfc000000 #xf8000000 load-store-x) (#xbf800000 #x29000000 pair-offset)
+    (#xffffffe0 #xd53bd040 mrs-tpidr) (#xffffffe0 #xd51bd040 msr-tpidr) (#xffffffe0 #xd53b4200 mrs-nzcv)
+    (#xffffffe0 #xd51b4200 msr-nzcv) (#xffffffe0 #xd53b0020 mrs-ctr) (#xffffffe0 #xd53b00e0 mrs-dczid)
+    (#xfffff01f #xd503201f hint) (#xfffff01f #xd503301f barrier) (#xffffffe0 #xd50b7420 dc-zva)
+    (#xffc00000 #xd5000000 system)))
+(defparameter *branches* '(b bl b.cond cbz tbz br blr ret))
+
+(defun random-insn (name k n)
+  "An instruction of the form name; branches go to a place in the n instructions around the k-th."
+  (let ((off (- (rnd n) k)))
+    (ecase name
+      (b (logior #x14000000 (ldb (byte 26 0) off)))
+      (bl (logior #x94000000 (ldb (byte 26 0) off)))
+      (b.cond (logior #x54000000 (ash (ldb (byte 19 0) off) 5) (rnd 16)))
+      (cbz (logior #x34000000 (ash (rnd 2) 31) (ash (rnd 2) 24) (ash (ldb (byte 19 0) off) 5) (rnd 32)))
+      (tbz (logior #x36000000 (ash (rnd 2) 31) (ash (rnd 2) 24) (ash (rnd 32) 19) (ash (ldb (byte 14 0) off) 5) (rnd 32)))
+      (br (logior #xd61f0000 (ash (rnd 32) 5))) (blr (logior #xd63f0000 (ash (rnd 32) 5)))
+      (ret (logior #xd65f0000 (ash (rnd 32) 5))))))
+(defun random-word (form)
+  (destructuring-bind (mask value name) form
+    (declare (ignore name))
+    (logior value (logandc2 (rnd (ash 1 32)) mask))))
+
+(defun random-regs ()
+  (dotimes (g 32)
+    (setf (reg g)
+          (case (rnd 10)
+            ((0 1 2 3 4) (+ +data-va+ (rnd (* 5 4096)))) ; an address (some accesses cross pages)
+            (5 (+ +data-va+ (* 8 (rnd 4096))))           ; aligned, also in the pages that fault
+            (6 (rnd 64))
+            (7 (+ +code-va+ (* 4 (rnd 32))))
+            (8 (u64 (- (rnd 256))))
+            (t (rnd (ash 1 64))))))
+  (setf (m32 (+ +regs+ 264)) (ash (rnd 16) 28) (m32 (+ +regs+ 268)) 0 (m32 (+ +regs+ 272)) 0
+        (m64 (+ +regs+ 280)) (rnd (ash 1 64)))
+  (dotimes (i 64) (setf (m64 (+ +regs+ 288 (* 8 i))) (rnd (ash 1 64)))))
+
+(defconstant +state-words+ (+ 100 (* 8 512))) ; struct kw_regs and the data pages
+(defun save (to)
+  (dotimes (i 100) (setf (aref to i) (m64 (+ +regs+ (* 8 i)))))
+  (dotimes (i (* 8 512)) (setf (aref to (+ 100 i)) (m64 (+ +data-lin+ (* 8 i))))))
+(defun restore (from)
+  (dotimes (i 100) (setf (m64 (+ +regs+ (* 8 i))) (aref from i)))
+  (dotimes (i (* 8 512)) (setf (m64 (+ +data-lin+ (* 8 i))) (aref from (+ 100 i)))))
+(defun new-state () (make-array +state-words+ :element-type 'u64))
+(defvar *before* (new-state))
+(defvar *a* (new-state))
+(defvar *b* (new-state))
+
+(defun outcome (fn budget)
+  "What a run answers: the event, its details and what is left of the budget; and how icount moved."
+  (let ((icount (m64 (+ *cpu* 32))) (ev (run fn budget)))
+    (list ev (m64 (+ *cpu* 24)) (- (m64 (+ *cpu* 32)) icount) (m32 (+ *cpu* 44)) (m64 (+ *cpu* 48)) (m64 (+ *cpu* 56)))))
+
+(defun differences ()
+  (loop for i below +state-words+
+        unless (= (aref *a* i) (aref *b* i))
+          collect (format nil "~a: kwemu ~x, translated ~x"
+                          (cond ((< i 31) (format nil "x~d" i)) ((= i 31) "sp") ((= i 32) "pc") ((= i 33) "nzcv, fpcr")
+                                ((< i 36) (format nil "regs+~d" (* 8 i))) ((< i 100) (format nil "v~d[~d]" (floor (- i 36) 2) (mod i 2)))
+                                (t (format nil "data+~x" (* 8 (- i 100)))))
+                          (aref *a* i) (aref *b* i))))
+
+(defvar *shown* 0)
+(defun compare (words budget)
+  "Run words at +code-va+ by kwemu and translated; true when both do the same."
+  (apply #'code 0 words)
+  (random-regs)
+  (setf (pc) +code-va+)
+  (dotimes (i 16) (setf (m64 (+ +data-lin+ (* 8 (rnd 4096)))) (rnd (ash 1 64))))
+  (save *before*)
+  (set-pgd)
+  (let ((a (outcome **kwemu** budget)) b)
+    (save *a*)
+    (restore *before*)
+    (set-pgd)                           ; the exclusive monitor closes, the TLBs are empty
+    (hot)
+    (setf b (outcome #'direct-run budget))
+    (save *b*)
+    (or (and (equal a b) (null (mismatch *a* *b*)))
+        (progn
+          (when (< (incf *shown*) 6)
+            (format t "~&  differs, budget ~d:~{ ~8,'0x~}~%    kwemu ~a, translated ~a~%~{    ~a~%~}" budget words a b
+                    (let ((d (differences))) (subseq d 0 (min 8 (length d))))))
+          nil))))
+
+(defconstant +svc+ #xd4000001)
+(let* ((cases (env-number "DIRECT_TEST_CASES" 20000)) (bad 0) (t0 (get-internal-real-time)) (native (getf (direct-stats) :native)))
+  ;; One at a time, every form as often
+  (loop for form in *forms*
+        do (let ((n (ceiling cases (* 2 (length *forms*)))) (wrong 0) (translated 0))
+             (loop repeat n
+                   do (let ((before (getf (direct-stats) :native)))
+                        (unless (compare (list (random-word form) +svc+) 100) (incf wrong))
+                        (when (> (getf (direct-stats) :native) (1+ before)) (incf translated))))
+             (incf bad wrong)
+             (check (format nil "~(~a~): ~d of ~d instructions as kwemu (~d translated)" (third form) (- n wrong) n translated)
+                    (zerop wrong))))
+  ;; Together, with branches; the budget often ends inside
+  (let ((n (ceiling cases 2)) (wrong 0))
+    (loop repeat n
+          do (let* ((len (1+ (rnd 30))) (budget (if (zerop (rnd 3)) (1+ (rnd 40)) 300)))
+               (unless (compare (append (loop for k below len
+                                              collect (if (< (rnd 6) 1)
+                                                          (random-insn (pick *branches*) k (1+ len))
+                                                          (random-word (pick (cdddr *forms*)))))
+                                        (list +svc+ +svc+))
+                                budget)
+                 (incf wrong))))
+    (incf bad wrong)
+    (check (format nil "~d of ~d blocks of random instructions as kwemu" (- n wrong) n) (zerop wrong)))
+  (format t "~&     ~d instructions translated, ~,1f s~%" (- (getf (direct-stats) :native) native)
+          (/ (- (get-internal-real-time) t0) 1e6)))
+
+;;; ---- What changes under a translation ----
+
+(defmacro mov (d imm) `(logior #xd2800000 (ash ,imm 5) ,d))
+(defun clean ()
+  (reset-maps)
+  (dotimes (i 4096) (setf (m64 (+ +data-lin+ (* 8 i))) 0))
+  (dotimes (g 32) (setf (reg g) 0))
+  (setf (m64 (+ *cpu* 16)) 0)
+  (set-pgd))
+(defun go-at (pc &optional (budget 1000)) (setf (pc) pc) (direct budget))
+(defun stat (name) (getf (direct-stats) name))
+
+(clean)
+(code 0 (mov 1 5) +svc+)
+(go-at +code-va+)
+(code 0 (mov 1 6))
+(flush-page +code-va+)
+(go-at +code-va+)
+(check "a code page changed by the kernel and flushed is translated again" (= (reg 1) 6))
+
+(let ((blocks (stat :blocks)))
+  (set-pgd) (go-at +code-va+)
+  (check "one that did not change keeps its translations over a flush" (and (= (reg 1) 6) (= blocks (stat :blocks)))))
+
+(clean)
+(code #x1000 (mov 1 7) +svc+)
+(code 0 (mov 1 6) +svc+)
+(go-at +code-va+)
+(map-page +code-va+ (+ +code-lin+ #x1000) +rx+)
+(flush-page +code-va+)
+(go-at +code-va+)
+(check "another page mapped at the address" (= (reg 1) 7))
+(map-page +code-va+ +code-lin+ +rx+)
+(flush-page +code-va+)
+(go-at +code-va+)
+(check "and the first one again" (= (reg 1) 6))
+
+(clean)
+(code 0 (mov 1 1) +svc+)
+(code 64 (mov 3 1) +svc+)
+(go-at +code-va+)
+(code 64 (mov 3 2))                     ; as read() into a page of which other code ran: no flush
+(go-at (+ +code-va+ 64))
+(check "code written where none was translated yet" (= (reg 3) 2))
+(code 64 (mov 3 1))
+(flush-page +code-va+)
+(go-at (+ +code-va+ 64))
+(check "and put back, with a flush" (= (reg 3) 1))
+
+(clean)                                 ; the data page is another mapping of the code page
+(map-page +data-va+ +code-lin+ +rw+)
+(code 0 #xb9000041 +svc+)               ; STR w1, [x2]
+(code 64 (mov 3 1) +svc+)
+(setf (reg 1) (mov 3 2) (reg 2) (+ +data-va+ 128))
+(go-at +code-va+)                       ; a store into the page, before all of it that will be is translated
+(check "a store into the page of the code that makes it" (= (m32 (+ +code-lin+ 128)) (mov 3 2)))
+(go-at (+ +code-va+ 64))
+(check "the code there runs" (= (reg 3) 1))
+(setf (reg 2) (+ +data-va+ 64))
+(go-at +code-va+)
+(go-at (+ +code-va+ 64))
+(check "a store into translated code, through another address, drops it" (= (reg 3) 2))
+
+(clean)                                 ; a write TLB entry from before the page had translations
+(map-page +data-va+ (+ +code-lin+ #x1000) +rw+)
+(code 0 #xb9000041 +svc+)
+(code #x1000 (mov 3 1) +svc+)
+(setf (reg 1) (mov 3 1) (reg 2) +data-va+)
+(go-at +code-va+)
+(go-at (+ +code-va+ #x1000))
+(setf (reg 1) (mov 3 2))
+(go-at +code-va+)
+(go-at (+ +code-va+ #x1000))
+(check "a page's write entries go when it is first translated" (= (reg 3) 2))
+
+(clean)
+(code 0 (mov 1 1) #xd4000001)
+(go-at +code-va+)
+(code 0 (mov 1 2))                      ; no flush
+(code 64 #xd50b7522 +svc+)              ; IC IVAU, x2
+(setf (reg 2) +code-va+)
+(go-at (+ +code-va+ 64))
+(go-at +code-va+)
+(check "IC IVAU drops a page's translations" (= (reg 1) 2))
+
+(clean)
+(code 0 #xf9400041 +svc+)               ; LDR x1, [x2]
+(setf (reg 2) +data-va+ (m64 +data-lin+) 42)
+(go-at +code-va+)
+(code 0 (mov 1 9))                      ; no flush, and the TLB is emptied of the data page only
+(flush-page +data-va+)
+(setf (reg 2) (+ +data-va+ (* 6 4096))) ; unmapped
+(check "code changed with no flush under an access that misses: the run goes on" (= (go-at +code-va+) +ev-syscall+))
+(check "with what is there now" (= (reg 1) 9))
+
+(clean)                                 ; one page of code at two addresses
+(map-page (+ +code-va+ 4096) +code-lin+ +rx+)
+(code 0 (mov 3 1) +svc+)
+(go-at +code-va+)
+(go-at (+ +code-va+ 4096))
+(map-page +code-va+ 0 0)
+(flush-page +code-va+)
+(go-at (+ +code-va+ 4096))              ; compared again, at the other address
+(code 0 (mov 3 2))
+(map-page +code-va+ +code-lin+ +rx+)    ; as at a fault: no flush
+(go-at +code-va+)
+(check "a page the kernel wrote while it was mapped elsewhere only" (= (reg 3) 2))
+
+(flet ((self-changing (translated)
+         ;; The first store makes the second, into a page with translations
+         (clean)
+         (map-page (+ +data-va+ #x1000) (+ +code-lin+ #x1000) +rw+)
+         (map-page +data-va+ +code-lin+ +rw+)
+         (code #x1000 (mov 5 1) +svc+)
+         (go-at (+ +code-va+ #x1000))
+         (if translated                 ; STLR, or STR
+             (code 0 #x889ffc41 #x4e20d400 #x4e20d400 +svc+)
+             (code 0 #xb9000041 #xd503201f #xd503201f +svc+))
+         (setf (reg 1) #xb9000083 (reg 2) (+ +data-va+ 8) (reg 3) (mov 5 2) (reg 4) (+ +data-va+ #x1000) (pc) +code-va+)
+         (if translated (direct) (progn (fill **entries** 0) (run #'direct-run 100)))
+         (go-at (+ +code-va+ #x1000))
+         (= (reg 5) 2)))
+  (check "a store that makes a later instruction a store, in code not translated yet" (self-changing nil))
+  (check "and among instructions that have no translation" (self-changing t)))
+
+(clean)                                 ; two pages of one TLB set, written in turn: both ways
+(let ((other (+ +data-va+ (* 1024 4096))))
+  (map-page other (+ +data-lin+ 4096) +rw+)
+  (code 0 #xb9000041 #xb9000061 #xb9000441 #xb9000461 #xb9400045 #xb9400066 +svc+)
+  (setf (reg 1) 77 (reg 2) +data-va+ (reg 3) other)
+  (let ((misses (stat :misses)))
+    (go-at +code-va+)
+    (go-at +code-va+)
+    (check "two pages of one TLB set are both kept"
+           (and (= 77 (m32 +data-lin+) (m32 (+ +data-lin+ 4100)) (reg 5) (reg 6)) (= (- (stat :misses) misses) 4))))
+  ;; The entry in the second way goes too when its page gets translations
+  (map-page (+ +code-va+ #x2000) +data-lin+ +rx+)
+  (setf (m32 +data-lin+) (mov 7 1) (m32 (+ +data-lin+ 4)) +svc+)
+  (go-at (+ +code-va+ #x2000))
+  (setf (reg 1) (mov 7 2))
+  (go-at +code-va+)
+  (setf (m32 (+ +data-lin+ 4)) +svc+)
+  (go-at (+ +code-va+ #x2000))
+  (check "a page's write entry in the second way goes when it is first translated" (= (reg 7) 2)))
+
+(clean)
+(code 0 #x91000421 #x14000002 0 #x91000421 +svc+) ; two blocks: the second is found by dispatch
+(check "the jump cache over 2^16 epochs"
+       (loop for i below 70000 do (new-epoch)
+             always (or (/= 0 (mod i 16)) (progn (setf (reg 1) 0) (go-at +code-va+) (= (reg 1) 2)))))
+
+(clean)
+(code 0 #x91000421 #x17ffffff)          ; ADD x1, x1, #1; B .-4
+(setf (m64 (+ *cpu* 16)) +irq+ (m32 +irq+) 0)
+(let ((th (sb-thread:make-thread (lambda () (sleep 0.05) (setf (m32 +irq+) 1)))))
+  (check "a loop sees the interrupt word" (= (go-at +code-va+ (ash 1 40)) +ev-interrupt+))
+  (sb-thread:join-thread th))
+(check "and stops between two instructions, all counted"
+       (= (- (ash 1 40) (m64 (+ *cpu* 24))) (- (* 2 (reg 1)) (if (= (pc) +code-va+) 0 1))))
+(check "set on entry, nothing runs" (let ((n (reg 1))) (and (= (go-at +code-va+) +ev-interrupt+) (= n (reg 1)))))
+
+(clean)
+(code 0 #x91000421 #x91000421 #x91000421 #x17fffffd)
+(check "the budget ends exactly, at every length"
+       (loop for n from 0 to 200
+             always (progn (setf (reg 1) 0)
+                           (and (= (go-at +code-va+ n) +ev-budget+) (= (m64 (+ *cpu* 24)) 0)
+                                (= (reg 1) (- n (floor n 4))) (= (pc) (+ +code-va+ (* 4 (mod n 4))))))))
+
+(check "pcs of no word, of 2^48 or more, unmapped"
+       (loop for pc in (list (+ +code-va+ 2) (+ (ash 1 48) +code-va+) (ash 1 50) #x900000 (u64 -4))
+             always (let ((a (progn (setf (pc) pc) (list (run **kwemu** 5) (pc) (m64 (+ *cpu* 48))))))
+                      (setf (pc) pc)
+                      (equal a (list (direct 5) (pc) (m64 (+ *cpu* 48)))))))
+
+;;; ---- The guest's page tables are not trusted ----
+
+(clean)
+(check "a page is found" (eql (walk *cpu* (+ +data-va+ 4100) +need-read+) (+ +data-lin+ 4096)))
+(check "one not writable is not, for a store" (and (walk *cpu* (+ +data-va+ #x5000) +need-read+)
+                                                   (null (walk *cpu* (+ +data-va+ #x5000) +need-write+))))
+(check "nothing outside the guest's memory is ever a page"
+       (loop for lin in (list *ram-bytes* (ash 1 32) (ash 1 40) (ash (1- (ash 1 44)) 12))
+             always (progn (map-page +data-va+ lin +rwx+)
+                           (notany (lambda (need) (walk *cpu* +data-va+ need)) (list +need-read+ +need-write+ +need-exec+)))))
+(check "nor a table there"
+       (loop for table in (list *ram-bytes* (ash 1 40) (ash (1- (ash 1 44)) 12) (- (ash 1 64) 4096))
+             always (progn (setf (m64 (+ *cpu* 8)) table) (null (walk *cpu* +data-va+ +need-read+)))))
+(set-pgd)
+(check "nor with a physical base past it"
+       (prog1 (loop for base in (list *ram-bytes* (ash 1 63) (- (ash 1 64) 4096) 2048)
+                    always (progn (setf (m64 *cpu*) base) (null (walk *cpu* +code-va+ +need-exec+))))
+         (setf (m64 *cpu*) 0)))
+(check "registers outside it are refused" (handler-case (progn (direct-run *cpu* (- *ram-bytes* 16)) nil) (error () t)))
+
+;;; ---- The code area full ----
+
+(clean)
+(reset-code)
+(let ((*direct-code-bytes* (* 4 (+ **code-pos** 8192 2000))) (resets (stat :resets)) (wrong 0))
+  (loop repeat 1000
+        do (let ((n (rnd 65536)))
+             (code 0 (mov 1 n) #x91000421 +svc+)
+             (flush-page +code-va+)
+             (setf (reg 1) 0)
+             (go-at +code-va+)
+             (unless (= (reg 1) (1+ n)) (incf wrong))))
+  (check "the code area is emptied when it is full, and the guest goes on" (and (> (stat :resets) (1+ resets)) (zerop wrong))))
+
+(clean)
+(reset-code)
+(let ((resets (stat :resets)) (wrong 0))
+  (loop for i from 0 below 9000
+        do (let ((lin (+ +tables+ #x100000 (* 4096 (mod i 9000)))) (va (+ +code-va+ #x2000)))
+             (map-page va lin +rx+)
+             (setf (m32 lin) (mov 1 (logand i 65535)) (m32 (+ lin 4)) +svc+)
+             (flush-page va)
+             (go-at va)
+             (unless (= (reg 1) (logand i 65535)) (incf wrong))))
+  (check "pages with translations are bounded" (and (= wrong 0) (= (stat :resets) (1+ resets)) (<= **npages** +max-pages+))))
+(clean)
+(code 0 (mov 1 3) +svc+)
+(loop for i below 5000
+      do (let ((va (+ #x10000000 (* i 4096)))) (map-page va +code-lin+ +rx+) (go-at va)))
+(check "and so are one page's blocks" (<= (cp-count (page-at +code-lin+)) +max-page-blocks+))
+
+(setf *direct* nil)
+(let ((name (func-name (loop for i being the hash-keys of *names* using (hash-value v) when (string= v "kw_run") return i))))
+  (start-direct)
+  (check "a machine without it gets the kernel's functions back" (eq (fdefinition name) **kwemu**)))
+
+(setf *direct* t)
+(start-direct)
+(let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
+  (setf (fdefinition name) other)       ; as another kernel loaded since
+  (stop-direct)
+  (check "nor puts them over another kernel's" (and (eq (fdefinition name) other) kept)))
+
+(format t "~&direct: ~d/~d passed~%" (- *checks* *fails*) *checks*)
+(sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)
