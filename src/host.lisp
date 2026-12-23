@@ -970,9 +970,9 @@
   (reset-jit)
   (init-table)
   (start-jit)
-  (start-direct)
   (init-imports)
   (init-devices)
+  (start-direct)                        ; runs a little of the kernel, which calls imports
   (let ((cmdline (concatenate 'string (map 'string #'code-char (custom-bytes "unkernel.cmdline")) *cmdline-extra*)))
     (setf *args* (list (sb-ext:string-to-octets (format nil "vmlinux~c" (code-char 0)))
                        (sb-ext:string-to-octets (format nil "~a~c" cmdline (code-char 0)))))

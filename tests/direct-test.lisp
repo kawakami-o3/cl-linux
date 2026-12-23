@@ -105,6 +105,9 @@
     (#xffa67c00 #x1e204000 fmov-fabs-fneg) (#xfc000000 #xf8000000 load-store-x) (#xbf800000 #x29000000 pair-offset)
     (#xffffffe0 #xd53bd040 mrs-tpidr) (#xffffffe0 #xd51bd040 msr-tpidr) (#xffffffe0 #xd53b4200 mrs-nzcv)
     (#xffffffe0 #xd51b4200 msr-nzcv) (#xffffffe0 #xd53b0020 mrs-ctr) (#xffffffe0 #xd53b00e0 mrs-dczid)
+    (#x3fff7c00 #x085f7c00 load-exclusive) (#x3fe07c00 #x08007c00 store-exclusive)
+    (#xbfff0000 #x887f0000 load-exclusive-pair) (#xbfe00000 #x88200000 store-exclusive-pair)
+    (#x3ffffc00 #x08dffc00 load-acquire) (#x3ffffc00 #x089ffc00 store-release) (#xfffff0ff #xd503305f clrex)
     (#xfffff01f #xd503201f hint) (#xfffff01f #xd503301f barrier) (#xffffffe0 #xd50b7420 dc-zva)
     (#xffc00000 #xd5000000 system)))
 (defparameter *branches* '(b bl b.cond cbz tbz br blr ret))
@@ -143,6 +146,7 @@
             (6 (logior (ash (+ 127 62 (rnd 3)) 23) (rnd (ash 1 23)))) (7 (logior (ash (+ 127 30 (rnd 3)) 23) (rnd (ash 1 23))))
             (t (logior (ash (+ 127 -20 (rnd 40)) 23) (rnd (ash 1 23)))))))
 
+(defvar *aligned* nil "Whether most registers are addresses that exclusives can use")
 (defun random-regs ()
   (dotimes (g 32)
     (setf (reg g)
@@ -158,12 +162,22 @@
         (m64 (+ +regs+ 280)) (rnd (ash 1 64)))
   (dotimes (i 64)
     (setf (m64 (+ +regs+ 288 (* 8 i)))
-          (case (rnd 3) (0 (rnd (ash 1 64))) (1 (random-double)) (t (logior (random-single) (ash (random-single) 32)))))))
+          (case (rnd 3) (0 (rnd (ash 1 64))) (1 (random-double)) (t (logior (random-single) (ash (random-single) 32))))))
+  (when *aligned*
+    (dotimes (g 32)
+      (when (< (rnd 10) 8)
+        (setf (reg g) (+ +data-va+ (* 4096 (if (< (rnd 6) 5) (rnd 5) (rnd 9))) (if (zerop (rnd 4)) (- 4096 (* 16 (1+ (rnd 4)))) (* 16 (rnd 256)))
+                         (if (zerop (rnd 12)) (rnd 16) 0)))))))
 
-(defconstant +state-words+ (+ 100 (* 8 512))) ; struct kw_regs and the data pages
+(defconstant +state-words+ (+ 102 (* 8 512))) ; struct kw_regs, the data pages and the exclusive monitor
+(defconstant +monitor-word+ (+ 100 (* 8 512)))
 (defun save (to)
   (dotimes (i 100) (setf (aref to i) (m64 (+ +regs+ (* 8 i)))))
-  (dotimes (i (* 8 512)) (setf (aref to (+ 100 i)) (m64 (+ +data-lin+ (* 8 i))))))
+  (dotimes (i (* 8 512)) (setf (aref to (+ 100 i)) (m64 (+ +data-lin+ (* 8 i)))))
+  ;; Its size says nothing when it is closed
+  (let ((address (m64 (+ *cpu* **resv-off**))))
+    (setf (aref to +monitor-word+) address
+          (aref to (1+ +monitor-word+)) (if (= address +no-tag+) 0 (m32 (+ *cpu* **resv-size-off**))))))
 (defun restore (from)
   (dotimes (i 100) (setf (m64 (+ +regs+ (* 8 i))) (aref from i)))
   (dotimes (i (* 8 512)) (setf (m64 (+ +data-lin+ (* 8 i))) (aref from (+ 100 i)))))
@@ -183,11 +197,12 @@
           collect (format nil "~a: kwemu ~x, translated ~x"
                           (cond ((< i 31) (format nil "x~d" i)) ((= i 31) "sp") ((= i 32) "pc") ((= i 33) "nzcv, fpcr")
                                 ((< i 36) (format nil "regs+~d" (* 8 i))) ((< i 100) (format nil "v~d[~d]" (floor (- i 36) 2) (mod i 2)))
+                                ((>= i +monitor-word+) (nth (- i +monitor-word+) '("monitor" "monitor's size")))
                                 (t (format nil "data+~x" (* 8 (- i 100)))))
                           (aref *a* i) (aref *b* i))))
 
 (defvar *shown* 0)
-(defun compare (words budget)
+(defun compare (words budget &optional (translated #'direct-run))
   "Run words at +code-va+ by kwemu and translated; true when both do the same."
   (apply #'code 0 words)
   (random-regs)
@@ -200,7 +215,7 @@
     (restore *before*)
     (set-pgd)                           ; the exclusive monitor closes, the TLBs are empty
     (hot)
-    (setf b (outcome #'direct-run budget))
+    (setf b (outcome translated budget))
     (save *b*)
     (or (and (equal a b) (null (mismatch *a* *b*)))
         (progn
@@ -210,6 +225,7 @@
           nil))))
 
 (defconstant +svc+ #xd4000001)
+(defun clean-data () (dotimes (i 4096) (setf (m64 (+ +data-lin+ (* 8 i))) 0)))
 (let* ((cases (env-number "DIRECT_TEST_CASES" 20000)) (bad 0) (t0 (get-internal-real-time)) (native (getf (direct-stats) :native)))
   ;; One at a time, every form as often
   (loop for form in *forms*
@@ -220,7 +236,8 @@
                         (when (> (getf (direct-stats) :native) (1+ before)) (incf translated))))
              (incf bad wrong)
              (when (member (third form) '(fp-three fp-two fp-one-sd fp-compare fp-conditional-compare fp-integer
-                                          mrs-fpcr-fpsr msr-fpcr-fpsr))
+                                          mrs-fpcr-fpsr msr-fpcr-fpsr load-exclusive store-exclusive load-exclusive-pair
+                                          store-exclusive-pair load-acquire store-release clrex dc-zva))
                (check (format nil "~(~a~) are translated" (third form)) (> translated 0)))
              (check (format nil "~(~a~): ~d of ~d instructions as kwemu (~d translated)" (third form) (- n wrong) n translated)
                     (zerop wrong))))
@@ -237,6 +254,41 @@
                  (incf wrong))))
     (incf bad wrong)
     (check (format nil "~d of ~d blocks of random instructions as kwemu" (- n wrong) n) (zerop wrong)))
+  ;; Exclusives in pairs that mostly fit, with others between, at addresses that are mostly right; also changing between
+  ;; kwemu and translated code at any place
+  (let ((n (ceiling cases 2)) (wrong 0) (*aligned* t) (stored 0) (failed 0))
+    (flet ((form (name) (random-word (find name *forms* :key #'third)))
+           (at (w rn) (dpb rn (byte 5 5) w))
+           (in-turn (first second k)
+             (lambda (cpu regs)
+               (let ((budget (m64 (+ cpu 24))))
+                 (setf (m64 (+ cpu 24)) (min k budget))
+                 (let ((ev (funcall first cpu regs)))
+                   (if (or (/= ev 0) (<= budget k))
+                       (progn (when (> budget k) (incf (m64 (+ cpu 24)) (- budget k))) ev)
+                       (progn (setf (m64 (+ cpu 24)) (- budget k)) (hot) (funcall second cpu regs))))))))
+      (loop repeat n
+            do (let* ((pair (zerop (rnd 3))) (rn (rnd 32)) (rs (rnd 31)) (load (at (form (if pair 'load-exclusive-pair 'load-exclusive)) rn))
+                      (store (dpb rs (byte 5 16) (at (form (if pair 'store-exclusive-pair 'store-exclusive)) (if (zerop (rnd 10)) (rnd 32) rn))))
+                      (store (if (zerop (rnd 8)) store (dpb (ldb (byte 2 30) load) (byte 2 30) store)))
+                      (words (append (list load)
+                                     (loop repeat (rnd 3)
+                                           collect (case (rnd 8) (0 (form 'clrex)) (1 (form 'store-release)) (2 (form 'dc-zva)) (3 (form 'load-acquire))
+                                                     (4 (form 'store-exclusive)) (5 (form 'load-store-9)) (t (form 'hint))))
+                                     (list store store +svc+)))
+                      (budget (if (zerop (rnd 3)) (1+ (rnd 6)) 100)) (k (1+ (rnd 5))))
+                 (unless (compare words budget (case (rnd 3) (0 #'direct-run) (1 (in-turn **kwemu** #'direct-run k)) (t (in-turn #'direct-run **kwemu** k))))
+                   (incf wrong))))
+      ;; That both ways of a store are taken: the plain case, and a store with no load before
+      (clean-data)
+      (loop for (word status) in '((#xc85f7c20 0) (#xd503201f 1))
+            do (code 0 word #xc8027c23 +svc+) ; LDXR X0, [X1] or NOP; STXR W2, X3, [X1]
+               (setf (reg 1) +data-va+ (reg 2) 7 (reg 3) 5 (pc) +code-va+ (m64 +data-lin+) 0)
+               (set-pgd) (hot) (run #'direct-run 100)
+               (when (and (= (reg 2) status) (= (m64 +data-lin+) (if (= status 0) 5 0))) (if (= status 0) (incf stored) (incf failed)))))
+    (incf bad wrong)
+    (check "a store-exclusive stores after its load, and does not without" (= stored failed 1))
+    (check (format nil "~d of ~d runs of exclusives as kwemu" (- n wrong) n) (zerop wrong)))
   (format t "~&     ~d instructions translated, ~,1f s~%" (- (getf (direct-stats) :native) native)
           (/ (- (get-internal-real-time) t0) 1e6)))
 
@@ -414,6 +466,28 @@
              always (let ((a (progn (setf (pc) pc) (list (run **kwemu** 5) (pc) (m64 (+ *cpu* 48))))))
                       (setf (pc) pc)
                       (equal a (list (direct 5) (pc) (m64 (+ *cpu* 48)))))))
+
+;;; ---- Exclusives ----
+
+(check "the exclusive monitor was found" (and **monitor** (> **resv-off** 0) (> **resv-size-off** 0)))
+(clean)
+;; The code page also mapped to be written: an exclusive store there changes code that has run
+(map-page (+ +data-va+ 4096) +code-lin+ +rw+)
+(code #x100 (mov 5 1) +svc+)
+(go-at (+ +code-va+ #x100))
+(code 0 #x885f7c20 #x88027c23 +svc+)    ; LDXR W0, [X1]; STXR W2, W3, [X1]
+(setf (reg 1) (+ +data-va+ 4096 #x100) (reg 3) (mov 5 2))
+(go-at +code-va+)
+(let ((status (reg 2)))
+  (go-at (+ +code-va+ #x100))
+  (check "an exclusive store into translated code is seen" (and (= status 0) (= (reg 5) 2))))
+(clean)
+;; A counter, as a lock's or an atomic's: LDAXR, ADD, STLXR, CBNZ back, SUBS, B.NE back, SVC
+(code 0 #xc85ffc20 #x91000400 #xc802fc20 #x35ffffa2 #xf1000463 #x54ffff61 +svc+)
+(setf (reg 1) +data-va+ (reg 3) 10000)
+(let ((native (stat :native)) (kwemu (stat :kwemu)))
+  (go-at +code-va+ 100000)
+  (check "a loop of exclusives is translated, and counts" (and (= (m64 +data-lin+) 10000) (> (- (stat :native) native) 59000) (< (- (stat :kwemu) kwemu) 50))))
 
 ;;; ---- FPCR: the guest's while its code runs, the host's in Lisp ----
 
