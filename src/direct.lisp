@@ -123,6 +123,7 @@
     (setf **entry** (+ (sb-sys:sap-int **code**) (* 4 (stub #'emit-entry)))
           **stub-exit** (stub #'emit-exit)
           **stub-dispatch** (stub #'emit-dispatch)
+          **stub-fp-load** (stub #'emit-fp-load)
           **stubs-end** **code-pos**)))
 
 ;;; ---- The caches of translated code: the TLB and the jump cache ----
@@ -549,7 +550,7 @@
       (install-stubs-code)
       (setf **ram** *ram-bytes* **pages** (make-array (ceiling *ram-bytes* +page+) :initial-element nil)
             **npages** 0
-            **nfilled** 129 (st64 +misc-epoch+) 0 (st64 +misc-zero+) 0)
+            **nfilled** 129 (st64 +misc-epoch+) 0 (st64 +misc-fp+) 0 (st64 +misc-zero+) 0)
       (fill **entries** 0)
       (fill **stats** 0)
       (clear-jump)

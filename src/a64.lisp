@@ -35,6 +35,11 @@
 (defconstant +misc-vregs+ 48 "Host address of the guest's V registers")
 (defconstant +misc-epoch+ 56 "The jump cache's epoch, in bits 48-63")
 (defconstant +misc-zero+ 64 "The interrupt word when there is none")
+(defconstant +misc-host-fpcr+ 72 "The host's FPCR and FPSR while the guest's are in their place")
+(defconstant +misc-host-fpsr+ 80)
+(defconstant +misc-fp+ 88 "1: they are (emit-fp-load)")
+(defconstant +fpcr-bits+ #x07c00000 "What kwemu keeps of FPCR: AHP, DN, FZ, RMode; no trap enables, nothing newer")
+(defconstant +fpsr-bits+ #x0800009f "And of FPSR: QC, IDC and the other exceptions' flags")
 (defconstant +tlb+ 256 "Sets of two ways of {read tag, read page, write tag, write page}")
 (defconstant +tlb-bits+ 10)
 (defconstant +jump+ (+ +tlb+ (* 64 (ash 1 +tlb-bits+))) "The jump cache: {pc xor epoch, host address}")
@@ -50,13 +55,14 @@
 
 ;;; ---- The code being made. One block at a time: the machine's kernel tasks run one at a time ----
 
-(declaim (type (simple-array word (*)) **w**) (type (integer 0 #.(ash 1 40)) **pos** **at** **stub-exit** **stub-dispatch**)
+(declaim (type (simple-array word (*)) **w**) (type (integer 0 #.(ash 1 40)) **pos** **at** **stub-exit** **stub-dispatch** **stub-fp-load**)
          (type fixnum **k** **n**))
 (sb-ext:defglobal **w** (make-array 8192 :element-type 'word))
 (sb-ext:defglobal **pos** 0)            ; the next word's index in **w**
 (sb-ext:defglobal **at** 0)             ; the word of the code area **w** will be copied to
 (sb-ext:defglobal **stub-exit** 0)      ; words of the code area
 (sb-ext:defglobal **stub-dispatch** 0)
+(sb-ext:defglobal **stub-fp-load** 0)
 (sb-ext:defglobal **block-pc** 0)
 (sb-ext:defglobal **k** 0)              ; the instruction being translated
 (sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
@@ -113,6 +119,16 @@
 (defun cbnz-w (r) (put (logior #x35000000 r)))
 (defun mrs-nzcv (r) (put (logior #xd53b4200 r)))
 (defun msr-nzcv (r) (put (logior #xd51b4200 r)))
+(defun ldur-w (rt n off) (put (logior #xb8400000 (ash (ldb (byte 9 0) off) 12) (ash n 5) rt)))
+(defun stur-w (rt n off) (put (logior #xb8000000 (ash (ldb (byte 9 0) off) 12) (ash n 5) rt)))
+(defun mrs-fpcr (r) (put (logior #xd53b4400 r)))
+(defun msr-fpcr (r) (put (logior #xd51b4400 r)))
+(defun mrs-fpsr (r) (put (logior #xd53b4420 r)))
+(defun msr-fpsr (r) (put (logior #xd51b4420 r)))
+(defun mask-fpcr (d n) (put (logior #x120a1000 (ash n 5) d))) ; AND Wd, Wn, #+fpcr-bits+
+(defun adr-back (d target)
+  "ADR Xd, to word target of **w**, before this one"
+  (put (logior #x10000000 (ash (ldb (byte 19 0) (- target **pos**)) 5) d)))
 (defun br (r) (put (logior #xd61f0000 (ash r 5))))
 
 (defun patch (i target)
@@ -262,9 +278,38 @@
                ((and (= sf 1) (or (= op31 2) (= op31 6)) (not (logbitp 15 w)) (= (bits w 14 10) 31))
                 (copy-insn w :w :r t nil))))))))
 
+(defun fp-arithmetic-p (w)
+  "Whether the word is scalar floating point of single or double precision that goes by FPCR and sets FPSR, or may
+   be, but for conversions to and from general registers: those of ARMv8.0, all of whose bits are checked."
+  (and (not (logbitp 23 w))             ; half precision
+       (or (is w #xff000000 #x1f000000) ; FMADD, FMSUB, FNMADD, FNMSUB
+           (and (is w #xff200c00 #x1e200800) (<= (bits w 15 12) 8)) ; FMUL, FDIV, FADD, FSUB, FMAX, FMIN, ... FNMUL
+           (is w #xff200c00 #x1e200400) ; FCCMP, FCCMPE
+           (and (is w #xff20fc07 #x1e202000) (or (not (logbitp 3 w)) (= (bits w 20 16) 0))) ; FCMP, FCMPE
+           (and (is w #xff207c00 #x1e204000)
+                (let ((opcode (bits w 20 15)) (double (logbitp 22 w)))
+                  (or (= opcode 3)                                       ; FSQRT
+                      (= opcode (if double 4 5))                         ; FCVT
+                      (<= 8 opcode 12) (<= 14 opcode 15)))))))           ; FRINT
+(defun fp-conversion (w)
+  "Of an integer in a general register: :to it, :from it, or nil for another instruction"
+  (when (and (is w #x7f20fc00 #x1e200000) (not (logbitp 23 w)))
+    (let ((rmode (bits w 20 19)) (opcode (bits w 18 16)))
+      (cond ((<= opcode 1) :to)         ; FCVTNS ... FCVTZU
+            ((/= rmode 0) nil)
+            ((<= opcode 3) :from)       ; SCVTF, UCVTF
+            ((<= opcode 5) :to)))))     ; FCVTAS, FCVTAU
+(defun fp-state-word-p (w)
+  "Whether the instruction needs the guest's FPCR and FPSR in the host's."
+  (or (is w #xffdfffc0 #xd51b4400)      ; MRS, MSR of either
+      (fp-arithmetic-p w)
+      (and (fp-conversion w) t)))
+
 (defun simd (w)
-  "Those that only move bits: they need nothing of FPCR and FPSR."
-  (cond ((is w #x7f20fc00 #x1e200000)   ; FMOV between a general register and a V one
+  "Scalar floating point, and those that only move bits."
+  (cond ((fp-arithmetic-p w) (copy-insn w nil nil nil nil))
+        ((fp-conversion w) (if (eq (fp-conversion w) :to) (copy-insn w :w nil nil nil) (copy-insn w nil :r nil nil)))
+        ((is w #x7f20fc00 #x1e200000)   ; FMOV between a general register and a V one
          (let ((ftype (bits w 23 22)) (sf (bits w 31 31)) (rmode (bits w 20 19)) (opcode (bits w 18 16)))
            (when (and (>= opcode 6)
                       (or (and (= rmode 0) (<= ftype 1) (= sf ftype)) (and (= rmode 1) (= ftype 2) (= sf 1))))
@@ -296,6 +341,19 @@
              (let ((r (load-reg-zr rt +t0+)))
                (if tpidr (str-imm 3 r +st+ +misc-tpidr+) (msr-nzcv r))))
          :next))
+      ((member reg '(#xda20 #xda21))    ; FPCR, FPSR: the host's are the guest's here (translate-block)
+       (let ((fpcr (= reg #xda20)))
+         (cond ((not read)
+                (let ((r (load-reg-zr rt +t0+)))
+                  (cond (fpcr (mask-fpcr +t2+ r) (msr-fpcr +t2+))
+                        (t (mov-const +t3+ +fpsr-bits+)
+                           (put (logior #x0a000000 (ash +t3+ 16) (ash r 5) +t2+)) ; AND Wd, Wn, Wm
+                           (msr-fpsr +t2+)))))
+               ((/= rt 31)
+                (let ((r (dest-reg rt +t0+)))
+                  (if fpcr (mrs-fpcr r) (mrs-fpsr r))
+                  (finish-reg rt r)))))
+       :next)
       ((and read (member reg '(#xd801 #xd807))) ; CTR_EL0, DCZID_EL0: what kwemu says
        (unless (= rt 31)
          (let ((r (dest-reg rt +t0+))) (mov-const r (if (= reg #xd801) #x8444c004 4)) (finish-reg rt r)))
@@ -438,6 +496,14 @@
         ((is w #x0e000000 #x0a000000) (dp-reg w))
         ((is w #x0e000000 #x0e000000) (simd w))))
 
+(defun fp-ahead-p (count word)
+  "Whether an instruction up to the block's end needs the guest's FPCR and FPSR."
+  (declare (type function word))
+  (loop for k below (min count +max-block+)
+        for w = (funcall word k)
+        do (cond ((fp-state-word-p w) (return t))
+                 ((or (is w #x7c000000 #x14000000) (is w #xfe000000 #xd6000000) (is w #xffe0001f #xd4000001)) (return nil)))))
+
 (defun translate-block (pc count word)
   "Translate the block at the guest's pc, of at most count instructions; (funcall word k) is the k-th. Its code is
    the first **pos** words of **w**, to run at word **at** of the code area. Returns its instructions: it ends at a
@@ -447,6 +513,14 @@
   (add-imm +left+ +left+ 0)             ; the charge, once the block's length is known
   (put (logior #xb7f80000 +left+))     ; TBNZ x26, #63
   (later (lambda () (exit-at pc (exit-word +exit-budget+ :refund **n**))))
+  ;; At the head, for a branch inside the block could skip it anywhere else
+  (when (fp-ahead-p count word)
+    (ldr-imm 3 +t0+ +st+ +misc-fp+)
+    (cbz-x +t0+)
+    (let ((back **pos**))
+      (later (lambda ()
+               (adr-back +t1+ back)
+               (b-to-stub **stub-fp-load**)))))
   (let ((ended nil) (n 0))
     (loop while (and (not ended) (< n (min count +max-block+)))
           do (setf **k** n (aref **starts** n) **pos**)
@@ -485,6 +559,32 @@
   (load-slot 23 23) (load-slot 30 30)
   (br +t3+))
 
+(defun unless-equal (a b fn)
+  "The code of fn, passed over when registers a and b are the same; a is lost."
+  (eor-lsr a a b 0)
+  (cbz-x a)
+  (let ((at (1- **pos**))) (funcall fn) (patch at **pos**)))
+
+(defconstant +fpcr-off+ -20 "From the guest's V registers, in struct kw_regs")
+(defconstant +fpsr-off+ -16)
+
+(defun emit-fp-load ()
+  "The guest's FPCR and FPSR in place of the host's, which are kept; go on at t1. A write is dear: only of what differs.
+   The flags stay as they are."
+  (ldr-imm 3 +t2+ +st+ +misc-vregs+)
+  (mrs-fpcr +t0+)
+  (str-imm 3 +t0+ +st+ +misc-host-fpcr+)
+  (ldur-w +t3+ +t2+ +fpcr-off+)
+  (mask-fpcr +t3+ +t3+)
+  (unless-equal +t0+ +t3+ (lambda () (msr-fpcr +t3+)))
+  (mrs-fpsr +t0+)
+  (str-imm 3 +t0+ +st+ +misc-host-fpsr+)
+  (ldur-w +t3+ +t2+ +fpsr-off+)
+  (unless-equal +t0+ +t3+ (lambda () (msr-fpsr +t3+)))
+  (mov-const +t0+ 1)
+  (str-imm 3 +t0+ +st+ +misc-fp+)
+  (br +t1+))
+
 (defun emit-exit ()
   "t0: an exit-word, t1: the guest's pc"
   (str-imm 3 +t0+ +st+ +misc-reason+)
@@ -496,6 +596,20 @@
   (store-slot 23 23) (store-slot 30 30)
   (ldr-imm 3 +t0+ +st+ +misc-vregs+)
   (loop for q from 0 below 32 by 2 do (stp-q q (1+ q) +t0+ (* 16 q)))
+  ;; The guest's FPCR and FPSR go back to struct kw_regs, and the host's to their place, if emit-fp-load was there
+  (ldr-imm 3 +t1+ +st+ +misc-fp+)
+  (cbz-x +t1+)
+  (let ((not-loaded (1- **pos**)))
+    (mrs-fpcr +t1+)
+    (stur-w +t1+ +t0+ +fpcr-off+)
+    (ldr-imm 3 +t2+ +st+ +misc-host-fpcr+)
+    (unless-equal +t1+ +t2+ (lambda () (msr-fpcr +t2+)))
+    (mrs-fpsr +t1+)
+    (stur-w +t1+ +t0+ +fpsr-off+)
+    (ldr-imm 3 +t2+ +st+ +misc-host-fpsr+)
+    (unless-equal +t1+ +t2+ (lambda () (msr-fpsr +t2+)))
+    (str-imm 3 +zr+ +st+ +misc-fp+)
+    (patch not-loaded **pos**))
   (mov-reg 0 +left+)
   (loop for (a b) in '((8 9) (10 11) (12 13) (14 15)) for off from 96 by 16
         do (put (logior #x6d400000 (ash (ash off -3) 15) (ash b 10) (ash 31 5) a)))

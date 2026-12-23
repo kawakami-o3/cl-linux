@@ -98,6 +98,9 @@
     (#x9ff80400 #x0f000400 movi) (#x7f20fc00 #x1e200000 fp-general) (#xff207c00 #x1e204000 fp-one)
     (#xff200c00 #x1e200c00 fcsel) (#xff201fe0 #x1e201000 fmov-immediate)
     (#x3b204c00 #x38204800 load-store-extended) (#x3f204c00 #x38204800 load-store-extended-x)
+    (#xff800000 #x1f000000 fp-three) (#xffa00c00 #x1e200800 fp-two) (#xffa07c00 #x1e204000 fp-one-sd)
+    (#xffa0fc07 #x1e202000 fp-compare) (#xffa00c00 #x1e200400 fp-conditional-compare) (#x7fa0fc00 #x1e200000 fp-integer)
+    (#xffffffc0 #xd53b4400 mrs-fpcr-fpsr) (#xffffffc0 #xd51b4400 msr-fpcr-fpsr)
     (#xfffefc00 #x9e660000 fmov-x-d) (#xfffefc00 #x1e260000 fmov-w-s) (#xfffefc00 #x9eae0000 fmov-x-high)
     (#xffa67c00 #x1e204000 fmov-fabs-fneg) (#xfc000000 #xf8000000 load-store-x) (#xbf800000 #x29000000 pair-offset)
     (#xffffffe0 #xd53bd040 mrs-tpidr) (#xffffffe0 #xd51bd040 msr-tpidr) (#xffffffe0 #xd53b4200 mrs-nzcv)
@@ -122,6 +125,24 @@
     (declare (ignore name))
     (logior value (logandc2 (rnd (ash 1 32)) mask))))
 
+(defun random-double ()
+  "The bits of a double, one in two of a kind that arithmetic treats apart"
+  (logior (ash (rnd 2) 63)
+          (case (rnd 12)
+            (0 0) (1 #x7ff0000000000000) (2 #x7ff8000000000000)
+            (3 (logior #x7ff8000000000000 (rnd (ash 1 51)))) (4 (logior #x7ff0000000000001 (rnd (ash 1 51)))) ; NaNs
+            (5 (rnd (ash 1 52)))        ; denormal
+            (6 (logior (ash (+ 1023 62 (rnd 3)) 52) (* (rnd 2) (rnd (ash 1 52))))) ; near the bounds of integers
+            (7 (logior (ash (+ 1023 30 (rnd 3)) 52) (rnd (ash 1 52))))
+            (t (logior (ash (+ 1023 -30 (rnd 60)) 52) (rnd (ash 1 52)))))))
+(defun random-single ()
+  (logior (ash (rnd 2) 31)
+          (case (rnd 12)
+            (0 0) (1 #x7f800000) (2 #x7fc00000) (3 (logior #x7fc00000 (rnd (ash 1 22)))) (4 (logior #x7f800001 (rnd (ash 1 21))))
+            (5 (rnd (ash 1 23)))
+            (6 (logior (ash (+ 127 62 (rnd 3)) 23) (rnd (ash 1 23)))) (7 (logior (ash (+ 127 30 (rnd 3)) 23) (rnd (ash 1 23))))
+            (t (logior (ash (+ 127 -20 (rnd 40)) 23) (rnd (ash 1 23)))))))
+
 (defun random-regs ()
   (dotimes (g 32)
     (setf (reg g)
@@ -132,9 +153,12 @@
             (7 (+ +code-va+ (* 4 (rnd 32))))
             (8 (u64 (- (rnd 256))))
             (t (rnd (ash 1 64))))))
-  (setf (m32 (+ +regs+ 264)) (ash (rnd 16) 28) (m32 (+ +regs+ 268)) 0 (m32 (+ +regs+ 272)) 0
+  (setf (m32 (+ +regs+ 264)) (ash (rnd 16) 28) (m32 (+ +regs+ 268)) (if (zerop (rnd 3)) 0 (ash (rnd 32) 22))
+        (m32 (+ +regs+ 272)) (if (zerop (rnd 3)) (logand (rnd (ash 1 32)) #x0800009f) 0)
         (m64 (+ +regs+ 280)) (rnd (ash 1 64)))
-  (dotimes (i 64) (setf (m64 (+ +regs+ 288 (* 8 i))) (rnd (ash 1 64)))))
+  (dotimes (i 64)
+    (setf (m64 (+ +regs+ 288 (* 8 i)))
+          (case (rnd 3) (0 (rnd (ash 1 64))) (1 (random-double)) (t (logior (random-single) (ash (random-single) 32)))))))
 
 (defconstant +state-words+ (+ 100 (* 8 512))) ; struct kw_regs and the data pages
 (defun save (to)
@@ -387,6 +411,36 @@
              always (let ((a (progn (setf (pc) pc) (list (run **kwemu** 5) (pc) (m64 (+ *cpu* 48))))))
                       (setf (pc) pc)
                       (equal a (list (direct 5) (pc) (m64 (+ *cpu* 48)))))))
+
+;;; ---- FPCR: the guest's while its code runs, the host's in Lisp ----
+
+(defun modes () (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow) (sb-int:get-floating-point-modes)))
+(defun a-third () (/ 1d0 (float (length (list 1 2 3)) 1d0)))
+(clean)
+;; v0 += v1, for ever, rounding up
+(code 0 #x1e612800 #x17ffffff)
+(flet ((sum (fn budget)
+         (setf (pc) +code-va+ (m64 (+ +regs+ 288)) 0 (m64 (+ +regs+ 304)) #x3fb999999999999a
+               (m32 (+ +regs+ 268)) (ash 1 22) (m32 (+ +regs+ 272)) 0)
+         (hot)
+         (list (run fn budget) (m64 (+ +regs+ 288)) (m32 (+ +regs+ 268)) (m32 (+ +regs+ 272)))))
+  (let ((modes (modes)) (budget 60000000) (third (a-third)) (gcs 0) (interrupts 0) (wrong 0) (done nil) (me sb-thread:*current-thread*))
+    (check "what floating point leaves in FPCR and FPSR" (equal (sum **kwemu** 1000) (sum #'direct-run 1000)))
+    (check "the host's FPCR is back" (equal modes (modes)))
+    (let* ((quiet (sum #'direct-run budget))
+           (th (sb-thread:make-thread
+                (lambda ()
+                  (loop until done
+                        do (sb-ext:gc) (incf gcs)
+                           (sb-thread:interrupt-thread me (lambda () (incf interrupts) (unless (= third (a-third)) (incf wrong))))
+                           (sleep 0.002)))))
+           (disturbed (loop repeat 5 collect (sum #'direct-run budget))))
+      (setf done t)
+      (sb-thread:join-thread th)
+      (check (format nil "~d collections and ~d interrupts meanwhile do not change the guest's sum" gcs interrupts)
+             (and (> gcs 5) (> interrupts 5) (every (lambda (d) (equal d quiet)) disturbed)))
+      (check (format nil "nor the guest's rounding a third computed in an interrupt (~d wrong)" wrong) (= wrong 0)))
+    (check "nor the host's FPCR" (equal modes (modes)))))
 
 ;;; ---- The guest's page tables are not trusted ----
 
