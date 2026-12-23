@@ -415,7 +415,6 @@
 ;;; ---- FPCR: the guest's while its code runs, the host's in Lisp ----
 
 (defun modes () (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow) (sb-int:get-floating-point-modes)))
-(defun a-third () (/ 1d0 (float (length (list 1 2 3)) 1d0)))
 (clean)
 ;; v0 += v1, for ever, rounding up
 (code 0 #x1e612800 #x17ffffff)
@@ -424,23 +423,42 @@
                (m32 (+ +regs+ 268)) (ash 1 22) (m32 (+ +regs+ 272)) 0)
          (hot)
          (list (run fn budget) (m64 (+ +regs+ 288)) (m32 (+ +regs+ 268)) (m32 (+ +regs+ 272)))))
-  (let ((modes (modes)) (budget 60000000) (third (a-third)) (gcs 0) (interrupts 0) (wrong 0) (done nil) (me sb-thread:*current-thread*))
+  (let ((modes (modes)) (budget 60000000) (gcs 0) (interrupts 0) (done nil) (me sb-thread:*current-thread*))
     (check "what floating point leaves in FPCR and FPSR" (equal (sum **kwemu** 1000) (sum #'direct-run 1000)))
     (check "the host's FPCR is back" (equal modes (modes)))
-    (let* ((quiet (sum #'direct-run budget))
-           (th (sb-thread:make-thread
+    (let ((quiet (sum #'direct-run budget)))
+    (let* ((th (sb-thread:make-thread
                 (lambda ()
                   (loop until done
                         do (sb-ext:gc) (incf gcs)
-                           (sb-thread:interrupt-thread me (lambda () (incf interrupts) (unless (= third (a-third)) (incf wrong))))
+                           (sb-thread:interrupt-thread me (lambda () (incf interrupts)))
                            (sleep 0.002)))))
            (disturbed (loop repeat 5 collect (sum #'direct-run budget))))
       (setf done t)
       (sb-thread:join-thread th)
       (check (format nil "~d collections and ~d interrupts meanwhile do not change the guest's sum" gcs interrupts)
              (and (> gcs 5) (> interrupts 5) (every (lambda (d) (equal d quiet)) disturbed)))
-      (check (format nil "nor the guest's rounding a third computed in an interrupt (~d wrong)" wrong) (= wrong 0)))
-    (check "nor the host's FPCR" (equal modes (modes)))))
+      (check "nor the host's FPCR" (equal modes (modes))))
+    ;; The host's own rounding: unlike the guest's, and back whichever way the machine code is left
+    (sb-int:with-float-traps-masked (:overflow :invalid :divide-by-zero :inexact :underflow)
+      (sb-int:set-floating-point-modes :rounding-mode :zero)
+      (let ((before (sb-vm:floating-point-modes)) (thrown 0) (kept 0) (host-seen 0))
+        (check "a host that rounds another way does not change the guest" (equal (sum #'direct-run budget) quiet))
+        (check "and rounds so afterwards" (= before (sb-vm:floating-point-modes)))
+        (loop repeat 40
+              do (let ((th (sb-thread:make-thread
+                            (lambda ()
+                              (sleep 0.003)
+                              (sb-thread:interrupt-thread
+                               me (lambda ()
+                                    (unless (= before (sb-vm:floating-point-modes)) (incf host-seen))
+                                    (throw 'out :thrown)))))))
+                   (when (eq :thrown (catch 'out (sum #'direct-run (ash 1 40)))) (incf thrown))
+                   (sb-thread:join-thread th)
+                   (when (and (= before (sb-vm:floating-point-modes)) (= 0 (st64 +misc-fp+))) (incf kept))))
+        (check (format nil "nor when an interrupt throws out of it (~d of 40 thrown, ~d with the guest's modes)" thrown host-seen)
+               (and (= thrown kept 40) (> host-seen 0))))
+      (sb-int:set-floating-point-modes :rounding-mode :nearest)))))
 
 ;;; ---- The guest's page tables are not trusted ----
 

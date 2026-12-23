@@ -422,23 +422,31 @@
 
 (defun direct-run (cpu regs)
   "kw_run(cpu, regs): run guest code from regs until an event, and answer its kind."
+  ;; An interrupt's function may leave translated code by a throw, past its way out: the guest's FPCR would stay
+  (let ((modes (sb-vm:floating-point-modes)))
+    (unwind-protect (run-guest cpu regs)
+      (unless (= 0 (st64 +misc-fp+))
+        (setf (st64 +misc-fp+) 0
+              (sb-vm:floating-point-modes) modes)))))
+
+(defun run-guest (cpu regs)
   (let ((cpu (u64 cpu)) (regs (u64 regs)) (left 0) (pc 0) (last-miss +no-tag+))
     (declare (type u64 left pc last-miss))
     (unless (and (<= cpu (- **ram** +cpu-size+)) (zerop (logand cpu 7))
                  (<= regs (- **ram** +regs-size+)) (zerop (logand regs 15)))
       (error "kw_run: struct kw_cpu at ~x and struct kw_regs at ~x are not in the guest's memory" cpu regs))
     (setf left (r64 (+ cpu +cpu-budget+)))
-    (when (= left 0) (return-from direct-run (direct-event cpu +ev-budget+ 0)))
+    (when (= left 0) (return-from run-guest (direct-event cpu +ev-budget+ 0)))
     (let ((irq (r64 (+ cpu +cpu-irq+))))
       (if (and (/= irq 0) (<= irq (- **ram** 4)) (zerop (logand irq 3)))
-          (progn (when (/= 0 (r32 irq)) (return-from direct-run (direct-event cpu +ev-interrupt+ left)))
+          (progn (when (/= 0 (r32 irq)) (return-from run-guest (direct-event cpu +ev-interrupt+ left)))
                  (setf (st64 +misc-irq+) (+ (mem-base) irq)))
           (setf (st64 +misc-irq+) (+ (sb-sys:sap-int **st**) +misc-zero+))))
     (setf (st64 +misc-vregs+) (+ (mem-base) regs +regs-v+)
           pc (load-regs regs))
     (flet ((event (kind)
              (store-regs regs pc)
-             (return-from direct-run (direct-event cpu kind left)))
+             (return-from run-guest (direct-event cpu kind left)))
            (kwemu (n)
              ;; Run n instructions there. Only the first may store
              (let ((n (min n left)))
@@ -451,7 +459,7 @@
                  (decf left ran)
                  (unless (and (= ev +ev-budget+) (= ran n))
                    (setf (r64 (+ cpu +cpu-budget+)) left)
-                   (return-from direct-run ev)))
+                   (return-from run-guest ev)))
                (setf pc (load-regs regs)))))
       (loop
         (cl-linux.kernel::loop-check)
