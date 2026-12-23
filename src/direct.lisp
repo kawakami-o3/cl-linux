@@ -22,7 +22,8 @@
 (defconstant +cpu-budget+ 24)
 (defconstant +cpu-icount+ 32)
 (defconstant +cpu-event+ 40)
-(defconstant +cpu-size+ 64)
+(defconstant +cpu-size+ 64)            ; what of it is public
+(defconstant +cpu-all+ (* 9 1024 1024) "KW_CPU_SIZE: with what is kwemu's own")
 (defconstant +regs-pc+ 256)
 (defconstant +regs-nzcv+ 264)
 (defconstant +regs-tpidr+ 280)
@@ -574,7 +575,7 @@
                (funcall set-pgd marker)
                (let ((at (words-equal 0 image 8 marker :any)))
                  (when (and at (null (rest at)))
-                   (let* ((cpu (- (first at) +cpu-pgd+)) (end (min image (+ cpu (* 9 1024 1024)))) (addresses :any) (sizes :any))
+                   (let* ((cpu (- (first at) +cpu-pgd+)) (end (min image (+ cpu +cpu-all+))) (addresses :any) (sizes :any))
                      (loop for shift in '(39 30 21 12) for table from tables by 4096
                            do (setf (r64 (+ table (* 8 (logand 511 (ash va (- shift))))))
                                     (if (= shift 12) (logior #b11011011 (ash (ash code -12) 10)) (logior 1 (ash (ash (+ table 4096) -12) 10)))))
@@ -662,4 +663,6 @@
 (pushnew 'forget-direct-areas sb-ext:*save-hooks*)
 
 (defun direct-stats ()
-  (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i))))
+  "Counts, and :monitor: whether exclusives are translated (find-monitor)."
+  (append (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i)))
+          (list :monitor **monitor**)))

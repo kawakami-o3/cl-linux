@@ -18,8 +18,16 @@
 #-(and arm64 darwin)
 (progn (format t "~&skip: :jit :direct is for macOS on arm64~%") (sb-ext:exit :code 0 :abort t))
 
-(setf *ram-bytes* (* 128 1024 1024) *direct* t *jit* nil)
-(instantiate (default-wasm) (default-cache (default-wasm)))
+(setf *ram-bytes* (* 128 1024 1024) *jit* nil)
+(flet ((booted (direct)
+         (setf *direct* direct)
+         (instantiate (default-wasm) (default-cache (default-wasm)))
+         (let ((memory (make-array (ash *ram-bytes* -3) :element-type '(unsigned-byte 64))))
+           (sb-sys:with-pinned-objects (memory)
+             (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** 0 (sb-sys:vector-sap memory) 0 *ram-bytes*))
+           (list memory (copy-seq cl-linux.kernel::**globals**)))))
+  (let ((without (booted nil)) (with (booted t)))
+    (check "looking for the exclusive monitor leaves memory and globals as they were" (and **monitor** (equalp without with)))))
 
 ;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
 
@@ -407,8 +415,8 @@
          (map-page +data-va+ +code-lin+ +rw+)
          (code #x1000 (mov 5 1) +svc+)
          (go-at (+ +code-va+ #x1000))
-         (if translated                 ; STLR, or STR
-             (code 0 #x889ffc41 #x4e20d400 #x4e20d400 +svc+)
+         (if translated                 ; SWP, or STR
+             (code 0 #xb821805f #x4e20d400 #x4e20d400 +svc+)
              (code 0 #xb9000041 #xd503201f #xd503201f +svc+))
          (setf (reg 1) #xb9000083 (reg 2) (+ +data-va+ 8) (reg 3) (mov 5 2) (reg 4) (+ +data-va+ #x1000) (pc) +code-va+)
          (if translated (direct) (progn (fill **entries** 0) (run #'direct-run 100)))
@@ -492,6 +500,29 @@
   (go-at (+ +code-va+ #x100))
   (check "an exclusive store into translated code is seen" (and (= status 0) (= (reg 5) 2))))
 (clean)
+;; So is a compare-and-swap that also acquires, though it has a load's bit: kwemu runs both
+(loop for (name word) in '(("CASA" #x88e67c28) ("CASPA" #x08667c28)) ; W6 (and W7) for W8 (and W9) at X1
+      do (clean)
+         (map-page (+ +data-va+ 4096) +code-lin+ +rw+)
+         (code #x100 (mov 5 1) +svc+)
+         (go-at (+ +code-va+ #x100))
+         (code #x1000 word +svc+)       ; in another page: the one written is not looked at for it
+         (setf (reg 1) (+ +data-va+ 4096 #x100) (reg 6) (mov 5 1) (reg 7) +svc+ (reg 8) (mov 5 2) (reg 9) +svc+)
+         (go-at (+ +code-va+ #x1000))
+         (go-at (+ +code-va+ #x100))
+         (check (format nil "and a ~a" name) (= (reg 5) 2)))
+;; A pair's load of one register twice is kwemu's, but no store
+(clean)
+(map-page (+ +data-va+ 4096) (+ +code-lin+ 4096) +rw+)
+(code #x1000 (mov 5 1) +svc+ 7 0)
+(go-at (+ +code-va+ #x1000))
+(code 0 #xc87f1425 +svc+)               ; LDXP X5, X5, [X1]
+(go-at (+ +code-va+ 4))                 ; the page's old translations go now
+(setf (reg 1) (+ +data-va+ 4096))
+(let ((dropped (stat :dropped)))
+  (go-at +code-va+)
+  (check "LDXP drops no translations" (and (= (reg 5) (m64 (+ +code-lin+ #x1008))) (= dropped (stat :dropped)))))
+(clean)
 ;; A counter, as a lock's or an atomic's: LDAXR, ADD, STLXR, CBNZ back, SUBS, B.NE back, SVC
 (code 0 #xc85ffc20 #x91000400 #xc802fc20 #x35ffffa2 #xf1000463 #x54ffff61 +svc+)
 (setf (reg 1) +data-va+ (reg 3) 10000)
@@ -520,7 +551,8 @@
                         do (sb-ext:gc) (incf gcs)
                            (sb-thread:interrupt-thread me (lambda () (incf interrupts)))
                            (sleep 0.002)))))
-           (disturbed (loop repeat 5 collect (sum #'direct-run budget))))
+           (disturbed (loop for i from 1 to 300 ; on a busy machine the other thread gets few turns
+                              collect (sum #'direct-run budget) until (and (>= i 5) (> gcs 5) (> interrupts 5)))))
       (setf done t)
       (sb-thread:join-thread th)
       (check (format nil "~d collections and ~d interrupts meanwhile do not change the guest's sum" gcs interrupts)
