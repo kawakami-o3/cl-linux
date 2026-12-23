@@ -894,7 +894,7 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "2"
+(defparameter *translator-version* "3"
   "Bump when the translator's output changes. It is part of the default cache location, so stale caches are not used.")
 
 (defun default-wasm ()

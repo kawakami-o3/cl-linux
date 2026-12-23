@@ -169,7 +169,7 @@
 
 ;;; ---- On disk ----
 
-(defparameter *jit-format-version* "1"
+(defparameter *jit-format-version* "2"
   "Bump when what a module's fasl holds changes without the translator's version changing: the rules of what
    module is taken (jit-module-form), or the form a fasl is written in. A fasl found on disk is installed without
    those checks, so the directory must name them.")

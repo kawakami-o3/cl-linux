@@ -76,7 +76,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
   and the guest's files, child processes, pipes and connections, all as that process and with its permissions.
 - The guest's files from the host: `machine-fs` gives an object with the `fs-*` methods, which works on the guest's
   files in place, as root.
-- Speed: the guest benchmarks take 1.7 to 2.0 times as long as on go-linux (both without a JIT).
+- Speed: the guest benchmarks take 1.1 to 1.4 times as long as on go-linux (both without a JIT).
 - A JIT (`new-machine :jit t`, go-linux's `RegionJIT`): the kernel's interpreter of the guest's code hands hot code
   over as small wasm modules, which go through the same translator as the kernel and SBCL's `compile`, on threads
   of their own while the guest goes on. Once compiled, a shell loop runs 1.8 times as fast, `sort` 1.9 times and
@@ -150,6 +150,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 ```sh
 export UNKERNEL_WASM=/path/to/unkernel-up.wasm
 # Without booting the kernel
+sbcl --non-interactive --load scripts/load.lisp --load tests/translate-test.lisp  # the translator; all of the kernel too with UNKERNEL_WASM
 sbcl --non-interactive --load scripts/load.lisp --load tests/vsock-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 sbcl --non-interactive --load scripts/load.lisp --load tests/block-test.lisp

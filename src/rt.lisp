@@ -29,21 +29,31 @@
 ;;; ---- Integer arithmetic ----
 (defmacro w32 (x) `(sb-c::mask-signed-field 32 ,x))
 (defmacro w64 (x) `(sb-c::mask-signed-field 64 ,x))
-(defmacro u32 (x) `(ldb (byte 32 0) ,x))
-(defmacro u64 (x) `(ldb (byte 64 0) ,x))
+;;; logand, not ldb: the machine code is the same, and the compiler needs half the time
+(defmacro u32 (x)
+  ;; What only the low 32 bits of are wanted need not be cut to a signed i32 first (an address, mostly)
+  (let ((op (and (consp x) (first x))))
+    (case op
+      (w32 `(logand #xffffffff ,(second x)))
+      ((i32.add i32.sub i32.mul)
+       `(logand #xffffffff (,(ecase op (i32.add '+) (i32.sub '-) (i32.mul '*)) ,@(rest x))))
+      (t `(logand #xffffffff ,x)))))
+(defmacro u64 (x) `(logand #xffffffffffffffff ,x))
 (defmacro b (x) `(if ,x 1 0))
 
 (defmacro i32.add (a b) `(w32 (+ ,a ,b)))
 (defmacro i32.sub (a b) `(w32 (- ,a ,b)))
 (defmacro i32.mul (a b) `(w32 (* ,a ,b)))
-(defmacro i64.add (a b) `(w64 (+ ,a ,b)))
-(defmacro i64.sub (a b) `(w64 (- ,a ,b)))
-(defmacro i64.mul (a b) `(w64 (* ,a ,b)))
+;;; On unsigned words, cut to a word: SBCL then uses the machine's one instruction. Of signed ones it computes the
+;;; bits above the word too, and drops them.
+(defmacro i64.add (a b) `(w64 (u64 (+ (u64 ,a) (u64 ,b)))))
+(defmacro i64.sub (a b) `(w64 (u64 (- (u64 ,a) (u64 ,b)))))
+(defmacro i64.mul (a b) `(w64 (u64 (* (u64 ,a) (u64 ,b)))))
 
 (defmacro i32.shl (a b) `(w32 (ash (u32 ,a) (logand ,b 31))))
 (defmacro i32.shr_s (a b) `(ash ,a (- (logand ,b 31))))
 (defmacro i32.shr_u (a b) `(w32 (ash (u32 ,a) (- (logand ,b 31)))))
-(defmacro i64.shl (a b) `(w64 (ash (u64 ,a) (logand ,b 63))))
+(defmacro i64.shl (a b) `(w64 (u64 (ash (u64 ,a) (logand ,b 63)))))
 (defmacro i64.shr_s (a b) `(ash ,a (- (logand ,b 63))))
 (defmacro i64.shr_u (a b) `(w64 (ash (u64 ,a) (- (logand ,b 63)))))
 
