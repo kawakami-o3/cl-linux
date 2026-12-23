@@ -144,7 +144,8 @@
       (let ((ft (aref (module-types m) (func-type (aref funcs 0)))))
         (when (and (equal (functype-params ft) '(:i64 :i64 :i64 :i64))
                    (equal (functype-results ft) '(:i64)))
-          (multiple-value-bind (form unsupported) (translate-function m (aref funcs 0))
+          (multiple-value-bind (form unsupported)
+              (let ((*split-bytes* nil)) (translate-function m (aref funcs 0))) ; one lambda, whatever its size
             (destructuring-bind (defun name args &rest body) form
               (declare (ignore defun name))
               (let ((l `(lambda ,args ,@body)))
