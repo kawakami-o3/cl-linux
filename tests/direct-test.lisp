@@ -470,6 +470,16 @@
 ;;; ---- Exclusives ----
 
 (check "the exclusive monitor was found" (and **monitor** (> **resv-off** 0) (> **resv-size-off** 0)))
+;; Without it they are kwemu's, and work
+(clean)
+(setf **monitor** nil)
+(code 0 #x885f7c20 #x88027c23 +svc+)
+(setf (reg 1) +data-va+ (reg 3) 9)
+(let ((kwemu (stat :kwemu)))
+  (go-at +code-va+)
+  (check "a kernel whose monitor is not found runs them by kwemu" (and (= (reg 2) 0) (= (m64 +data-lin+) 9) (= 2 (- (stat :kwemu) kwemu)))))
+(setf **monitor** t)
+(flush-page +code-va+)
 (clean)
 ;; The code page also mapped to be written: an exclusive store there changes code that has run
 (map-page (+ +data-va+ 4096) +code-lin+ +rw+)

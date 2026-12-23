@@ -359,7 +359,8 @@
         ((is w #xffffffe0 #xd50b7420) (range (logandc2 (x (bits w 4 0)) 63) 64)) ; DC ZVA
         ((not (is w #x0a000000 #x08000000)) nil)
         ((is w #x3f000000 #x08000000)   ; exclusive, ordered, CAS
-         (unless (and (logbitp 22 w) (not (logbitp 21 w))) (range base 16)))
+         ;; Bit 21: CAS, which stores, or a pair
+         (unless (and (logbitp 22 w) (or (not (logbitp 21 w)) (and (not (logbitp 23 w)) (logbitp 31 w)))) (range base 16)))
         ((is w #xbe000000 #x0c000000) (unless (logbitp 22 w) (range base 64))) ; structures
         ((is w #x3b000000 #x18000000) nil)
         ((is w #x38000000 #x28000000)
@@ -549,7 +550,8 @@
 (defun find-monitor (cpu-setup set-pgd run)
   "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
    different addresses and sizes there, before the kernel runs, and look for the words that follow them. Memory and
-   globals are as before after it. True if each was found, in one place only."
+   globals are as before after it. True if each was found, in one place only, and is all that an exclusive store goes by
+   (with several CPUs it also goes by the value that was loaded)."
   (declare (type function cpu-setup set-pgd run))
   (let* ((ram *ram-bytes*) (scratch-bytes (* 512 1024)) (scratch (- ram scratch-bytes)) (image (initial-memory-bytes))
          (globals (copy-seq cl-linux.kernel::**globals**))
@@ -590,7 +592,15 @@
                               (unless (= (funcall run cpu regs) +ev-budget+) (return-from find-monitor nil))
                               (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
                               (when size (setf sizes (words-equal cpu end 4 size sizes))))
-                     (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+))
+                     (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
+                                ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
+                                (loop initially (setf (r64 (+ regs +regs-pc+)) (+ va 256) (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
+                                                      (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
+                                      repeat 2
+                                      do (setf (r64 (+ cpu +cpu-budget+)) 1)
+                                      always (= (funcall run cpu regs) +ev-budget+)
+                                      do (incf (r64 data)))
+                                (= 0 (r64 (+ regs 16))))
                        (setf **resv-off** (first addresses) **resv-size-off** (first sizes))
                        t)))))
           (restore saved 0)
@@ -629,8 +639,10 @@
       (fill **stats** 0)
       (clear-jump)
       (flush-all)
-      (setf **monitor** (apply #'find-monitor (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
-                                                    collect (ensure-compiled (kernel-function-index name)))))
+      ;; A kernel where it cannot be found runs too: its exclusives are kwemu's
+      (setf **monitor** (handler-case (apply #'find-monitor (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
+                                                                  collect (ensure-compiled (kernel-function-index name))))
+                          (error () nil)))
       ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
       (loop for (i . wrap) in functions
             do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))
