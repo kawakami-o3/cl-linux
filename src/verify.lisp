@@ -12,7 +12,7 @@
 ;;;;    and of constants: never a host address;
 ;;;;  - it names none of x18, x28, x29 and sp, never writes x25, and changes x26 only by the charge at its start and by
 ;;;;    giving some of it back. Every loop in it passes the charge, and no path gives all of it back;
-;;;;  - it leaves for Lisp with a constant reason that Lisp knows, and with it the refund that goes with the pc;
+;;;;  - it leaves for Lisp with a constant reason that Lisp knows, and with the refund that goes with it: at a miss with the pc too;
 ;;;;  - what goes by FPCR and FPSR, or writes them, runs only with the guest's in the host's (stub-fp-load), and nothing
 ;;;;    but FPCR's known bits is written there.
 ;;;; That the instructions do what the guest's do is not its business: the tests compare them with kwemu.
@@ -20,25 +20,36 @@
 ;;;; floating point, a64.lisp's word on which instructions exist. None of those touches memory.
 (in-package :cl-linux)
 
-;;; ---- Values. What a scratch register holds: nil, unknown, or a list ----
-;;;   (:guest at const)      a value of the guest's: the word that wrote it, what it is if that is known
-;;;   (:last at k)           t0 + k, for the t0 written at that word (also the guest's, as those up to :fpcr)
-;;;   (:offset at)           t0's offset in its page
-;;;   (:index at)            the TLB's set for t0
-;;;   (:fpcr)                FPCR's known bits of something
-;;;   (:set at) (:tag at half way) (:page at half way)   the set's address, an entry's tag, its page
-;;;   (:match at half way k) 0 if the tag is that of t0 + k
-;;;   (:checked at half k)   the page, once it was; (:host at half k): with t0's offset put in
-;;;   (:irq) (:irq-word) (:fp-flag) (:monitor) (:monitor-size)   what the state's words of these names hold or point at
-;;;   (:code word)           the address of a word of the block
-;;;   (:link index)          what a link slot holds
-;;; The control flow has no loops but through word 0, where nothing is known: the same word wrote it, so the same write.
+;;; ---- Values: what a scratch register holds, in a fixnum ----
+;;; :unknown
+;;; :guest at             a value of the guest's; at: the word that wrote it, for t0
+;;; :last at k            t0 + k, for the t0 written at that word (also the guest's, as those up to :fpcr)
+;;; :offset at            t0's offset in its page
+;;; :index at             the TLB's set for t0
+;;; :fpcr                 FPCR's known bits of something
+;;; :set at, :tag at entry, :page at entry   the set's address, the tag of one of its four entries, its page
+;;; :match at entry k     0 if the tag is that of t0 + k
+;;; :checked at entry k   the page, once it was; :host at entry k: with t0's offset put in
+;;; :irq :irq-word :fp-flag :monitor :monitor-size   what the state's words of these names hold or point at
+;;; :code at              the address of a word of the block
+;;; :link                 what a link slot holds; its index is where a constant is
+;;; Beside each there is the constant it is, or -1. The control flow has no loops but through word 0, where nothing is
+;;; known: so what the same word wrote was written at the same time.
 
-(declaim (inline guest-kind-p))
-(defun guest-kind-p (v) (and v (member (first (the list v)) '(:guest :last :offset :index :fpcr)) t))
-
-(declaim (inline known))
-(defun known (v) "The constant a value is, if it is one" (and (eq (first (the list v)) :guest) (third (the list v))))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *value-kinds*
+    '(:unknown :guest :last :offset :index :fpcr :set :tag :page :match :checked :host :irq :irq-word :fp-flag :monitor
+      :monitor-size :code :link))
+  (defun kind-number (kind) (or (position kind *value-kinds*) (error "no kind of value: ~s" kind))))
+(defconstant +guest+ (kind-number :guest))
+(defmacro value (kind &key (at 0) (entry 0) (k 0))
+  "entry: 1 for a store's, plus 2 for the second way's"
+  `(the fixnum (logior ,(kind-number kind) (ash (the (integer 0 8191) ,at) 5) (ash (the (integer 0 3) ,entry) 18) (ash (the (integer 0 63) ,k) 20))))
+(defmacro value-at (v) `(ldb (byte 13 5) ,v))
+(defmacro value-entry (v) `(ldb (byte 2 18) ,v))
+(defmacro value-k (v) `(ldb (byte 6 20) ,v))
+(defmacro kind-p (v kind) `(= (ldb (byte 5 0) ,v) ,(kind-number kind)))
+(defmacro guest-kind-p (v) `(<= ,(kind-number :guest) (ldb (byte 5 0) ,v) ,(kind-number :fpcr)))
 
 (defun integer-fields (w)
   "The register fields of a data-processing instruction on general registers, as in copy-insn (rd rn rm ra), if it is
@@ -107,20 +118,30 @@
                    ((= size 1) (when load (values :pair t 2 nil))) ; LDPSW
                    ((/= size 3) (values :pair load (if (= size 2) 3 2) nil))))))))
 
+;;; By word of the block. Kept from one to the next, as **w** is: made anew for each they would bring the collector on
+(declaim (type (simple-array fixnum (8192)) **next** **other** **given-at** **order**) (type (simple-vector 8192) **fp-at**)
+         (type (simple-array fixnum (65536)) **values-at**) (type (simple-array bit (8192)) **come-to** **done**))
+(sb-ext:defglobal **next** (make-array 8192 :element-type 'fixnum))   ; where it goes: on, or -1
+(sb-ext:defglobal **other** (make-array 8192 :element-type 'fixnum))  ; and by a branch, or -1
+(sb-ext:defglobal **values-at** (make-array 65536 :element-type 'fixnum)) ; what t0 to t3 hold before it, and the constants
+(sb-ext:defglobal **fp-at** (make-array 8192 :initial-element nil))   ; :own, the host's own FPCR is there; :guest, the guest's
+;; The most of the charge that was given back; -1: straight from the test of the charge; -2: no path came there yet
+(sb-ext:defglobal **given-at** (make-array 8192 :element-type 'fixnum))
+(sb-ext:defglobal **order** (make-array 8192 :element-type 'fixnum)) ; the words that are reached, each before those it goes to
+(sb-ext:defglobal **come-to** (make-array 8192 :element-type 'bit))
+(sb-ext:defglobal **done** (make-array 8192 :element-type 'bit))
+
 (defun verify-block (n &optional (count **pos**))
   "nil if the first count words of **w**, a block of n instructions to run at word **at** of the code area, are as the
    head of this file says; else (word reason)."
   (declare (type (integer 0 64) n) (type (integer 0 8192) count))
-  (let ((w **w**) (cur (make-array 4 :initial-element nil)) (fp nil) (given -1)
-        ;; By word: where it goes (next: on; other: by a branch), and what is known before it, once a path came there
-        (next (make-array count :element-type 'fixnum :initial-element -1))
-        (other (make-array count :element-type 'fixnum :initial-element -1))
-        (values-at (make-array (* 4 count) :initial-element nil))
-        (fp-at (make-array count :initial-element nil)) ; :own, the host's own FPCR is there; :guest, the guest's
-        ;; The most of the charge that was given back; -1: straight from the test of the charge
-        (given-at (make-array count :element-type 'fixnum :initial-element -2))
-        (order '()) (links-from (+ (ash +links+ -3) (* 2 **nlinks**))))
-    (declare (type fixnum given links-from))
+  (let ((w **w**) (cur (make-array 8 :element-type 'fixnum)) (fp nil) (given -1)
+        (next **next**) (other **other**) (values-at **values-at**) (fp-at **fp-at**) (given-at **given-at**)
+        (from count) (links-from (+ (ash +links+ -3) (* 2 **nlinks**))))
+    (declare (type fixnum given links-from) (type (integer 0 8192) from) (dynamic-extent cur))
+    (fill next -1 :end count)
+    (fill other -1 :end count)
+    (fill given-at -2 :end count)
     (labels
         ((refuse (i reason) (return-from verify-block (list i reason)))
          (target (i off) (let ((to (+ i off))) (if (< -1 to count) to (refuse i "a branch out of the block"))))
@@ -153,20 +174,26 @@
                      (t (on))))))
          (sort-words ()
            "Every word the block's start leads to, each before those it goes to; a loop that misses word 0 has no such order."
-           (let ((state (make-array count :element-type 'bit :initial-element 0)) ; 1: come to
-                 (done (make-array count :element-type 'bit :initial-element 0))
-                 (stack (list 0)))
-             (setf (aref state 0) 1)
+           (let ((state **come-to**) (done **done**) (order **order**) (depth 1)) ; what is not done, from order's start
+             (declare (type fixnum depth))
+             (fill state 0 :end count)
+             (fill done 0 :end count)
+             (setf (aref state 0) 1 (aref order 0) 0)
              (find-successors 0)
-             (loop while stack
-                   do (let* ((i (first stack))
+             (loop while (plusp depth)
+                   do (let* ((i (aref order (1- depth)))
                              (to (flet ((new-p (to)
                                           (and (plusp to)
                                                (cond ((= 0 (aref state to)))
                                                      ((= 0 (aref done to)) (refuse i "a loop that misses the charge"))))))
                                    (cond ((new-p (aref next i)) (aref next i)) ((new-p (aref other i)) (aref other i))))))
-                        (cond (to (setf (aref state to) 1) (find-successors to) (push to stack))
-                              (t (setf (aref done i) 1) (push i order) (pop stack)))))))
+                        (cond (to (setf (aref state to) 1 (aref order depth) to)
+                                  (incf depth)
+                                  (find-successors to))
+                              ;; What is done goes to the end, the last first: a word is in one of the two places
+                              (t (setf (aref done i) 1)
+                                 (decf depth)
+                                 (setf (aref order (decf from)) i)))))))
          (flow (to)
            "What is known now holds before word to, or as much of it as another path there agrees with."
            (declare (type fixnum to))
@@ -175,33 +202,37 @@
              (refuse to "more than its exit runs after a charge that was too much"))
            (when (plusp to)             ; at word 0 nothing is ever known
              (if (= (aref given-at to) -2)
-                 (progn (replace values-at cur :start1 (* 4 to))
+                 (progn (replace values-at cur :start1 (* 8 to))
                         (setf (aref fp-at to) fp (aref given-at to) given))
                  (progn
                    (dotimes (k 4)
-                     (let ((old (aref values-at (+ (* 4 to) k))) (new (aref cur k)))
-                       (unless (equal old new)
-                         (setf (aref values-at (+ (* 4 to) k)) (and (guest-kind-p old) (guest-kind-p new) '(:guest nil nil))))))
+                     (let* ((at (+ (* 8 to) k)) (old (aref values-at at)) (new (aref cur k)))
+                       (unless (= old new) (setf (aref values-at at) (if (and (guest-kind-p old) (guest-kind-p new)) +guest+ 0)))
+                       (unless (= (aref values-at (+ at 4)) (aref cur (+ k 4))) (setf (aref values-at (+ at 4)) -1))))
                    (unless (eq (aref fp-at to) fp) (setf (aref fp-at to) nil))
                    (unless (eq (= given -1) (= (aref given-at to) -1)) (refuse to "the exit of the charge's test in the block's way"))
                    (setf (aref given-at to) (max given (aref given-at to)))))))
 
          ;; Registers
          (scratch (g) (case g (#.+t0+ 0) (#.+t1+ 1) (#.+t2+ 2) (#.+t3+ 3)))
-         (holds (g) (cond ((scratch g) (aref cur (scratch g))) ((home-p g) '(:guest nil nil))))
+         (holds (g) (cond ((scratch g) (aref cur (scratch g))) ((home-p g) +guest+) (t 0)))
+         (known (k) "The constant scratch register k is, or nil" (let ((c (aref cur (+ k 4)))) (and (>= c 0) c)))
          (need-guest (i g) (unless (or (= g 31) (guest-kind-p (holds g))) (refuse i "it takes what is not the guest's")))
-         (set-value (i g v)
-           (cond ((scratch g) (setf (aref cur (scratch g)) v))
+         (set-value (i g v &optional (const -1))
+           (declare (type fixnum v const))
+           (cond ((scratch g) (setf (aref cur (scratch g)) v (aref cur (+ 4 (scratch g))) const))
                  ((not (home-p g)) (refuse i "a write of a register that is not a block's"))
                  ((not (guest-kind-p v)) (refuse i "what is not the guest's goes into its register"))))
-         (set-guest (i g &optional const) (unless (= g 31) (set-value i g (list :guest i const))))
-         (address () "The word that wrote t0, an address of the guest's" (let ((v (aref cur 0))) (and (eq (first v) :guest) (second v))))
+         (set-guest (i g &optional (const -1))
+           (unless (= g 31) (set-value i g (if (= g +t0+) (value :guest :at i) +guest+) (if (typep const 'fixnum) const -1))))
+         (address () "The word that wrote t0, an address of the guest's; or nil"
+           (let ((v (aref cur 0))) (and (kind-p v :guest) (plusp (value-at v)) (value-at v))))
 
          ;; Leaving
          (leave (i)
            "To Lisp, which takes the reason and the refund on trust, and the pc as the guest's word"
-           (let* ((x (known (aref cur 0))) (pc (known (aref cur 1))) (k (if pc (ash (- (the u64 pc) **block-pc**) -2) -1)))
-             (declare (type (or null u64) x pc))
+           (let* ((x (and (kind-p (aref cur 0) :guest) (known 0))) (pc (known 1)) (k (if pc (ash (- (the u64 pc) **block-pc**) -2) -1)))
+             (declare (type (or null (and fixnum unsigned-byte)) x pc))
              (unless (and x (< x (ash 1 14))) (refuse i "an exit with no reason known"))
              (unless (guest-kind-p (aref cur 1)) (refuse i "a pc that is not the guest's"))
              (let ((back (bits x 9 3)) (rest (ash x -10)))
@@ -210,7 +241,7 @@
                          (#.+exit-budget+ (and (= rest 0) (= given -1) (= back n) (eql pc **block-pc**)))
                          ((#.+exit-irq+ #.+exit-syscall+) (and (= rest 0) (= back 0)))
                          ;; At instruction k, of which and of all after it nothing ran
-                         (#.+exit-miss+ (and (<= (bits x 12 10) 6) (< -1 k n) (= back (- n k)) (<= given k))))
+                         (#.+exit-miss+ (and (<= (bits x 12 10) 6) (< -1 k n) (eql pc (+ **block-pc** (* 4 k))) (= back (- n k)) (<= given k))))
                  (refuse i "an exit Lisp would count wrongly")))))
 
          ;; Memory
@@ -223,10 +254,10 @@
                   (if (logbitp 22 x) (progn (when (= rt 31) (refuse i "a load into nothing")) (set-guest i rt)) (need-guest i rt))))
                ((is x #xffc00000 #xf9400000) ; LDR X
                 (let ((v (case (ash (bits x 21 10) 3)
-                           (#.+misc-tpidr+ (list :guest i nil)) (#.+misc-irq+ '(:irq)) (#.+misc-fp+ '(:fp-flag))
+                           (#.+misc-tpidr+ (value :guest :at i)) (#.+misc-irq+ (value :irq)) (#.+misc-fp+ (value :fp-flag))
                            ((#.+misc-resv+ #.+misc-resv-size+)
                             (unless **monitor** (refuse i "the exclusive monitor, which was not found"))
-                            (if (= (ash (bits x 21 10) 3) +misc-resv+) '(:monitor) '(:monitor-size)))
+                            (if (= (ash (bits x 21 10) 3) +misc-resv+) (value :monitor) (value :monitor-size)))
                            (t (refuse i "a load of the state that is not a block's")))))
                   (set-value i rt v)))
                ((and (is x #xffc00000 #xf9000000) (member (ash (bits x 21 10) 3) '(#.+misc-tpidr+ #.+misc-va+))) (need-guest i rt))
@@ -234,57 +265,57 @@
          (guest-access (i x kind load size v)
            (let* ((page (aref cur 1)) (rt (bits x 4 0)) (rt2 (bits x 14 10)) (bytes (ash 1 size)))
              (if (eq kind :one)
-                 (unless (and (= (bits x 9 5) +t1+) (eq (first page) :checked) (eql (second page) (address))
-                              (equal (aref cur 2) (list :offset (second page))))
+                 (unless (and (= (bits x 9 5) +t1+) (kind-p page :checked) (eql (value-at page) (address))
+                              (= (aref cur 2) (value :offset :at (value-at page))))
                    (refuse i "an access at no address that was checked"))
                  (let ((off (* bytes (bits x 21 15))))
-                   (unless (and (= (bits x 9 5) +t1+) (eq (first page) :host)) (refuse i "a pair at no address that was checked"))
+                   (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a pair at no address that was checked"))
                    (unless (or (= off 0) (and (not load) (not v) (= size 3) (= rt rt2 31))) (refuse i "a pair further on"))
                    (setf bytes (+ off (* 2 bytes)))))
-             (unless (eq (third page) (if load :read :write)) (refuse i "a TLB entry for another kind of access"))
-             (unless (<= bytes (1+ (the fixnum (fourth page)))) (refuse i "more bytes than were checked"))
+             (unless (eq (logbitp 0 (value-entry page)) (not load)) (refuse i "a TLB entry for another kind of access"))
+             (unless (<= bytes (1+ (value-k page))) (refuse i "more bytes than were checked"))
              (when (and load (eq kind :pair) (= rt rt2)) (refuse i "a pair into one register"))
              (unless v
                (dolist (g (if (eq kind :pair) (list rt rt2) (list rt)))
                  (if load (set-guest i g) (need-guest i g))))))
          (through-pointer (i x)
-           "At what t0 or t1 points at, with no offset. True if it is one of those"
-           (let ((base (first (holds (bits x 9 5)))) (rt (bits x 4 0)))
+           "At what a scratch register points at, with no offset. True if it is one of those"
+           (let* ((base (holds (bits x 9 5))) (rt (bits x 4 0)) (size (kind-p base :monitor-size)) (monitor (kind-p base :monitor)))
              (case (logand x #xfffffc00)
-               (#xb9400000 (case base (:irq (set-value i rt '(:irq-word)) t) (:monitor-size (set-guest i rt) t)))
-               (#xb9000000 (when (eq base :monitor-size) (need-guest i rt) t))
-               (#xf9400000 (when (eq base :monitor) (set-guest i rt) t))
-               (#xf9000000 (when (eq base :monitor) (need-guest i rt) t)))))
+               (#xb9400000 (cond ((kind-p base :irq) (set-value i rt (value :irq-word)) t) (size (set-guest i rt) t)))
+               (#xb9000000 (when size (need-guest i rt) t))
+               (#xf9400000 (when monitor (set-guest i rt) t))
+               (#xf9000000 (when monitor (need-guest i rt) t)))))
          (tlb-step (i x)
            "A step of tlb-check or what follows it. True if it is one; else it may still be an instruction of the guest's"
            (let ((at (address)) (v1 (aref cur 1)) (v2 (aref cur 2)) (v3 (aref cur 3)))
-             (flet ((into (k v) (setf (aref cur k) v) t))
+             (flet ((into (k v) (setf (aref cur k) v (aref cur (+ k 4)) -1) t))
                (cond
-                 ((and (is x #xffff03ff (logior #x91000000 (ash +t0+ 5) +t2+)) at) (into 2 (list :last at (bits x 15 10)))) ; ADD t2, t0, #k: k < 64
-                 ((and (= x (logior #xd3400000 (ash 12 16) (ash (+ 11 +tlb-bits+) 10) (ash +t0+ 5) +t1+)) at) (into 1 (list :index at)))
-                 ((and (= x (logior #x92402c00 (ash +t0+ 5) +t2+)) at) (into 2 (list :offset at)))
-                 ((and (= x (logior #x8b000000 (ash +t1+ 16) (ash 6 10) (ash +st+ 5) +t1+)) (eq (first v1) :index))
-                  (into 1 (list :set (second v1))))
-                 ((and (is x #xffc07fff (logior #xa9400000 (ash +t1+ 10) (ash +t1+ 5) +t3+)) (eq (first v1) :set))
-                  (let ((off (- (* 8 (bits x 21 15)) +tlb+)))
-                    (unless (member off '(0 16 32 48)) (refuse i "a load of a TLB set outside it"))
-                    (let ((entry (list (second v1) (if (logtest off 16) :write :read) (ash off -5))))
-                      (into 3 (cons :tag entry))
-                      (into 1 (cons :page entry)))))
-                 ((and (= x (logior #xca400000 (ash +t2+ 16) (ash 12 10) (ash +t3+ 5) +t3+)) (eq (first v3) :tag))
-                  (unless (and (eq (first v2) :last) (eql (second v2) (second v3))) (refuse i "a tag compared with no last byte's page"))
-                  (into 3 (append '(:match) (rest v3) (list (third v2)))))
-                 ((and (= x (logior #xb3402c00 (ash +t0+ 5) +t1+)) (eq (first v1) :checked))
-                  (unless (eql (second v1) at) (refuse i "a page checked for another address"))
-                  (into 1 (cons :host (rest v1))))))))
+                 ((and at (is x #xffff03ff (logior #x91000000 (ash +t0+ 5) +t2+))) (into 2 (value :last :at at :k (bits x 15 10)))) ; ADD t2, t0, #k: k < 64
+                 ((and at (= x (logior #xd3400000 (ash 12 16) (ash (+ 11 +tlb-bits+) 10) (ash +t0+ 5) +t1+))) (into 1 (value :index :at at)))
+                 ((and at (= x (logior #x92402c00 (ash +t0+ 5) +t2+))) (into 2 (value :offset :at at)))
+                 ((and (kind-p v1 :index) (= x (logior #x8b000000 (ash +t1+ 16) (ash 6 10) (ash +st+ 5) +t1+)))
+                  (into 1 (value :set :at (value-at v1))))
+                 ((and (kind-p v1 :set) (is x #xffc07fff (logior #xa9400000 (ash +t1+ 10) (ash +t1+ 5) +t3+)))
+                  (let ((entry (- (bits x 21 15) (ash +tlb+ -3))))
+                    (unless (member entry '(0 2 4 6)) (refuse i "a load of a TLB set outside it"))
+                    (into 3 (value :tag :at (value-at v1) :entry (ash entry -1)))
+                    (into 1 (value :page :at (value-at v1) :entry (ash entry -1)))))
+                 ((and (kind-p v3 :tag) (= x (logior #xca400000 (ash +t2+ 16) (ash 12 10) (ash +t3+ 5) +t3+)))
+                  (unless (and (kind-p v2 :last) (= (value-at v2) (value-at v3))) (refuse i "a tag compared with no last byte's page"))
+                  (into 3 (value :match :at (value-at v3) :entry (value-entry v3) :k (value-k v2))))
+                 ((and (kind-p v1 :checked) (= x (logior #xb3402c00 (ash +t0+ 5) +t1+)))
+                  (unless (eql (value-at v1) at) (refuse i "a page checked for another address"))
+                  (into 1 (value :host :at at :entry (value-entry v1) :k (value-k v1))))))))
          (if-matched ()
-           "The page's tag matched: it is checked"
-           (destructuring-bind (at half way k) (rest (aref cur 3))
-             (when (equal (aref cur 1) (list :page at half way)) (setf (aref cur 1) (list :checked at half k)))))
+           "The page's tag matched: it is checked. Which way it was in no longer matters"
+           (let* ((match (aref cur 3)) (at (value-at match)) (entry (value-entry match)))
+             (when (= (aref cur 1) (value :page :at at :entry entry))
+               (setf (aref cur 1) (value :checked :at at :entry (logand entry 1) :k (value-k match))))))
 
          ;; One word: check it, change what is known, and pass that on
          (branch-on-zero (i x)
-           (let* ((g (bits x 4 0)) (kind (first (holds g))) (wide (logbitp 31 x)) (nonzero (logbitp 24 x)))
+           (let* ((g (bits x 4 0)) (v (holds g)) (wide (logbitp 31 x)) (nonzero (logbitp 24 x)))
              (flet ((both (if-zero &optional (if-not #'identity))
                       ;; next is the way of what the branch does not branch on
                       (let ((saved-1 (aref cur 1)) (saved-fp fp))
@@ -292,9 +323,9 @@
                           (setf (aref cur 1) saved-1 fp saved-fp)
                           (if zero (funcall (the function if-zero)) (funcall (the function if-not) nil))
                           (flow (if (eq zero nonzero) (aref next i) (aref other i)))))))
-               (cond ((and (eq kind :match) wide) (both #'if-matched))
-                     ((and (eq kind :fp-flag) wide) (both (lambda () (setf fp :own)) (lambda (x) (declare (ignore x)) (setf fp :guest))))
-                     (t (unless (and (eq kind :irq-word) (not wide)) (need-guest i g))
+               (cond ((and (kind-p v :match) wide) (both #'if-matched))
+                     ((and (kind-p v :fp-flag) wide) (both (lambda () (setf fp :own)) (lambda (x) (declare (ignore x)) (setf fp :guest))))
+                     (t (unless (and (kind-p v :irq-word) (not wide)) (need-guest i g))
                         (flow (aref next i))
                         (flow (aref other i)))))))
          (copied (i x)
@@ -308,10 +339,10 @@
                  (when ra (need-guest i (bits x 14 10)))
                  (when (eq rd :rw) (need-guest i d))
                  (when rd
-                   (set-guest i d (let ((shift (* 16 (bits x 22 21))))
-                                    (cond ((is x #xff800000 #xd2800000) (ash (bits x 20 5) shift)) ; MOVZ, MOVK: constants
-                                          ((and (is x #xff800000 #xf2800000) (known (holds d)))
-                                           (dpb (bits x 20 5) (byte 16 shift) (known (holds d))))))))))))
+                   (let ((shift (* 16 (bits x 22 21))) (old (and (scratch d) (known (scratch d)))))
+                     (set-guest i d (cond ((is x #xff800000 #xd2800000) (ash (bits x 20 5) shift)) ; MOVZ, MOVK: constants
+                                          ((and old (is x #xff800000 #xf2800000)) (dpb (bits x 20 5) (byte 16 shift) old))
+                                          (t -1)))))))))
          (straight (i x)
            "A word that is no branch"
            (cond
@@ -319,12 +350,12 @@
               (incf given (bits x 21 10))
               (unless (and (< given n) (plusp (bits x 21 10))) (refuse i "all of the charge given back")))
              ((is x #x9f000000 #x10000000)
-              (setf (aref cur 1) (list :code (or (adr-target i) (refuse i "an address that is not a block's")))))
+              (set-value i +t1+ (value :code :at (or (adr-target i) (refuse i "an address that is not a block's")))))
              ((= x (logior #xf8607800 (ash +t1+ 16) (ash +st+ 5) +t0+)) ; a link slot
-              (let ((index (known (aref cur 1))))
+              (let ((index (known 1)))
                 (unless (and index (<= links-from index) (< index (+ links-from (* 2 (length (the list **links**))))) (evenp (- index links-from)))
                   (refuse i "a link slot that is not the block's"))
-                (setf (aref cur 0) (list :link index))))
+                (set-value i +t0+ (value :link) index)))
              ((tlb-step i x))
              ((and (is x #x0a000000 #x08000000) (= (bits x 9 5) +st+)) (state-access i x))
              ((and (is x #x0a000000 #x08000000) (through-pointer i x)))
@@ -339,8 +370,8 @@
                   ((is x #xffffffc0 #xd53b4400) (set-guest i (bits x 4 0))) ; FPCR, FPSR
                   ((is x #xffffffe0 #xd51b4420) (need-guest i (bits x 4 0)))
                   ((is x #xffffffe0 #xd51b4400)
-                   (unless (eq (first (holds (bits x 4 0))) :fpcr) (refuse i "FPCR written with more than its known bits")))
-                  ((is x #xfffffc1f (logior #x120a1000 +t2+)) (need-guest i (bits x 9 5)) (setf (aref cur 2) '(:fpcr)))
+                   (unless (kind-p (holds (bits x 4 0)) :fpcr) (refuse i "FPCR written with more than its known bits")))
+                  ((is x #xfffffc1f (logior #x120a1000 +t2+)) (need-guest i (bits x 9 5)) (set-value i +t2+ (value :fpcr)))
                   (t (copied i x))))))
          (check-word (i)
            (let ((x (aref w i)))
@@ -353,30 +384,31 @@
                       (:dispatch (when (= given -1) (refuse i "another exit after a charge that was too much"))
                                  (unless (guest-kind-p (aref cur 1)) (refuse i "a pc that is not the guest's")))
                       (:fp-load
-                       (unless (equal (aref cur 1) (list :code (aref other i))) (refuse i "stub-fp-load with no way back"))
+                       (unless (= (aref cur 1) (value :code :at (aref other i))) (refuse i "stub-fp-load with no way back"))
                        (unless (eq fp :own) (refuse i "stub-fp-load where it may have been"))
-                       (fill cur nil)
+                       (fill cur 0) (fill cur -1 :start 4)
                        (setf fp :guest)
                        (flow (aref other i))))))
                ((is x #xff000010 #x54000000) (flow (aref next i)) (flow (aref other i)))
                ((is x #x7e000000 #x34000000) (branch-on-zero i x))
                ((is x #x7e000000 #x36000000) (need-guest i (bits x 4 0)) (flow (aref next i)) (flow (aref other i)))
                ((= x (logior #xd61f0000 (ash +t0+ 5)))
-                (unless (and (eq (first (aref cur 0)) :link) (eql (second (aref cur 0)) (known (aref cur 1))))
+                (unless (and (kind-p (aref cur 0) :link) (known 0) (eql (known 0) (known 1))) ; two unknown ones are not the same
                   (refuse i "a branch to no link slot's address")))
                (t (straight i x) (flow (aref next i)))))))
       (declare (dynamic-extent #'refuse))
       (when (or (< count 3) (< n 1)) (refuse 0 "no block"))
       (sort-words)
+      (fill cur 0)
+      (fill cur -1 :start 4)
       ;; The charge, and the way out when it was too much
       (unless (= (aref w 0) (logior #xd1000000 (ash n 10) (ash +left+ 5) +left+)) (refuse 0 "no charge of the block's instructions"))
       (unless (is (aref w 1) #xfff8001f (logior #xb7f80000 +left+)) (refuse 1 "no test of the charge"))
       (flow (aref other 1))
       (setf given 0)
       (flow (aref next 1))
-      (dolist (i order nil)
-        (declare (type fixnum i))
+      (loop for at of-type fixnum from from below count for i = (aref **order** at) do
         (when (> i 1)
-          (replace cur values-at :start2 (* 4 i))
+          (replace cur values-at :start2 (* 8 i))
           (setf fp (aref fp-at i) given (aref given-at i))
           (check-word i))))))

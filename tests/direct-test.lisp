@@ -1096,6 +1096,38 @@
       (hand "a TLB set past the last"
             (mov-reg +t0+ 2) (add-imm +t2+ +t0+ 7) (ubfx +t1+ +t0+ 12 +tlb-bits+) (add-reg +t1+ +st+ +t1+ 6)
             (wrong (ldp-x +t3+ +t1+ +t1+ (+ +tlb+ 64))) (right (ldp-x +t3+ +t1+ +t1+ +tlb+)))
+      (hand "a tag compared with another register's page"
+            (mov-reg +t0+ 2) (right (add-imm +t2+ +t0+ 7)) (wrong (mov-reg +t2+ 3))
+            (ubfx +t1+ +t0+ 12 +tlb-bits+) (add-reg +t1+ +st+ +t1+ 6) (ldp-x +t3+ +t1+ +t1+ +tlb+) (eor-lsr +t3+ +t3+ +t2+ 12))
+      (hand "a link slot that is another's on one way there"
+            (push +code-va+ **links**)
+            (mov-const +t1+ (+ (ash +links+ -3) (* 2 **nlinks**)))
+            (cbz-x 3)
+            (let ((branch (1- **pos**)))
+              (wrong (mov-const +t1+ 0)) (right (mov-reg 5 5))
+              (patch branch **pos**))
+            (put (logior #xf8607800 (ash +t1+ 16) (ash +st+ 5) +t0+))
+            (br +t0+))
+      (flet ((slot-of (link) (mov-const +t1+ (+ (ash +links+ -3) (* 2 (+ **nlinks** link)))) (put (logior #xf8607800 (ash +t1+ 16) (ash +st+ 5) +t0+))))
+        (hand "one of two link slots, with a number of the guest's"
+              (push +code-va+ **links**) (push +code-va+ **links**)
+              (cbz-x 3)
+              (let ((branch (1- **pos**)))
+                (slot-of 0) (right (br +t0+)) (put #x14000000)
+                (let ((over (1- **pos**)))
+                  (patch branch **pos**) (slot-of 1) (patch over **pos**)))
+              (wrong (mov-reg +t1+ 2)) (br +t0+))
+        (hand "the same, the number changed on one way only"
+              (push +code-va+ **links**) (push +code-va+ **links**)
+              (cbz-x 3)
+              (let ((branch (1- **pos**)))
+                (slot-of 0) (right (br +t0+)) (put #x14000000)
+                (let ((over (1- **pos**)))
+                  (patch branch **pos**) (slot-of 1) (wrong (mov-reg +t1+ 2)) (patch over **pos**)))
+              (br +t0+)))
+      (hand "a miss at a pc between two instructions"
+            (cbz-x 3) (let ((off 0)) (wrong (setf off 2)) (exit-at (+ +code-va+ 4 off) (exit-word +exit-miss+ :refund 2)))
+            (patch 2 **pos**))
       (hand "a register's slot loaded into nothing" (wrong (put (logior #xf8400000 (ash (ldb (byte 9 0) (slot 16)) 12) (ash +st+ 5) 31))))
       (hand "a pointer of the state's in a guest's register" (wrong (ldr-imm 3 5 +st+ +misc-irq+)) (right (ldr-imm 3 +t0+ +st+ +misc-irq+)))
       (hand "a branch by a bit of the host's" (ldr-imm 3 +t0+ +st+ +misc-irq+)
@@ -1248,7 +1280,7 @@
     (setf *faults* nil)
     (sb-int:unencapsulate 'verify-block 'fault)
     (check (format nil "~d blocks with a fault passed and ran, and did nothing to the host" *ran-with-fault*)
-           (and (null harm) (> *ran-with-fault* (floor cases 20))))
+           (and (null harm) (> *ran-with-fault* (floor cases 40))))
     (let ((after (make-array (ash *ram-bytes* -3) :element-type 'u64)) (changed '()))
       (copy-memory after)
       (loop for a below *ram-bytes* by 8
