@@ -40,12 +40,19 @@
 (defconstant +misc-fp+ 88 "1: they are (emit-fp-load)")
 (defconstant +misc-resv+ 96 "Host addresses of the exclusive monitor's two fields, in kwemu's part of struct kw_cpu")
 (defconstant +misc-resv-size+ 104)
+(defconstant +misc-link-slot+ 112 "The slot a link stub is at work on")
+(defconstant +misc-linked+ 120 "How many slots of links to other pages are noted (emit-dispatch)")
 (defconstant +fpcr-bits+ #x07c00000 "What kwemu keeps of FPCR: AHP, DN, FZ, RMode; no trap enables, nothing newer")
 (defconstant +fpsr-bits+ #x0800009f "And of FPSR: QC, IDC and the other exceptions' flags")
 (defconstant +tlb+ 256 "Sets of two ways of {read tag, read page, write tag, write page}")
 (defconstant +tlb-bits+ 10)
 (defconstant +jump+ (+ +tlb+ (* 64 (ash 1 +tlb-bits+))) "The jump cache: {pc xor epoch, host address}")
 (defconstant +jump-bits+ 14)
+(defconstant +links+ (+ +jump+ (ash 16 +jump-bits+)) "The links' slots: {host address, guest's pc} (jump-to)")
+(defconstant +max-links+ (ash 1 18))
+(defconstant +linked+ (+ +links+ (* 16 +max-links+)) "The addresses of the slots to undo at the next epoch")
+(defconstant +linked-bits+ 12)
+(defconstant +state-end+ (+ +linked+ (ash 8 +linked-bits+)))
 (defconstant +no-tag+ (1- (ash 1 64)))
 
 ;;; Why a block returned
@@ -58,7 +65,7 @@
 ;;; ---- The code being made. One block at a time: the machine's kernel tasks run one at a time ----
 
 (declaim (type (simple-array word (*)) **w**) (type (integer 0 #.(ash 1 40)) **pos** **at** **stub-exit** **stub-dispatch** **stub-fp-load**)
-         (type fixnum **k** **n**))
+         (type fixnum **k** **n** **nlinks**))
 (sb-ext:defglobal **w** (make-array 8192 :element-type 'word))
 (sb-ext:defglobal **pos** 0)            ; the next word's index in **w**
 (sb-ext:defglobal **at** 0)             ; the word of the code area **w** will be copied to
@@ -71,6 +78,9 @@
 (sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
 (sb-ext:defglobal **cold** '())         ; (branch . function): code after the body, and the branch to it
 (sb-ext:defglobal **starts** (make-array +max-block+ :initial-element 0)) ; the word each instruction starts at
+
+(sb-ext:defglobal **links** '())        ; the pcs the block's links go to, the last one first
+(sb-ext:defglobal **nlinks** 0)         ; slots taken by the blocks before it
 
 (defmacro bits (w hi lo) `(ldb (byte ,(1+ (- hi lo)) ,lo) ,w))
 (defmacro is (w mask value) `(= (logand ,w ,mask) ,value))
@@ -119,6 +129,7 @@
 (defun stp-q (r1 r2 n off) (put (logior #xad000000 (ash (ldb (byte 7 0) (ash off -4)) 15) (ash r2 10) (ash n 5) r1)))
 (defun cbz-x (r) (put (logior #xb4000000 r)))   ; the branches' offsets come with patch
 (defun cbnz-x (r) (put (logior #xb5000000 r)))
+(defun tbnz (r bit) (put (logior #x37000000 (ash bit 19) r))) ; bit below 32
 (defun cbnz-w (r) (put (logior #x35000000 r)))
 (defun mrs-nzcv (r) (put (logior #xd53b4200 r)))
 (defun msr-nzcv (r) (put (logior #xd51b4200 r)))
@@ -164,16 +175,23 @@
 
 (defun insn-pc () (+ **block-pc** (* 4 **k**)))
 
-(defun jump-to (pc)
-  "Go on at the guest's pc: the block's own start (a loop) at once, any other through the jump cache."
-  (cond ((= pc **block-pc**)
-         (ldr-imm 3 +t0+ +st+ +misc-irq+)
-         (ldr-imm 2 +t0+ +t0+ 0)
-         (cbnz-w +t0+)
-         (later (lambda () (exit-at pc (exit-word +exit-irq+))))
-         (b-to 0))
-        (t (mov-const +t1+ pc)
-           (b-to-stub **stub-dispatch**))))
+(defun same-page-p (a b) (= (ash a -12) (ash b -12)))
+(defun jump-to (pc &optional (from (insn-pc)))
+  "Go on at the guest's pc, from the instruction at from: the block's own start (a loop) at once, any other through a
+   link, a slot in the state. It holds the address of a stub that finds the block in the jump cache and puts the block's
+   address in its place (emit-dispatch). A link to another page is undone at each new epoch, as the jump cache is. One
+   within a page stays: the page's blocks are dropped together, so while the one runs the other is there.
+   Linked code looks at the interrupt word nowhere else: a branch back is in every cycle of blocks, so there it does."
+  (unless (> pc from)
+    (ldr-imm 3 +t0+ +st+ +misc-irq+)
+    (ldr-imm 2 +t0+ +t0+ 0)
+    (cbnz-w +t0+)
+    (later (lambda () (exit-at pc (exit-word +exit-irq+)))))
+  (cond ((= pc **block-pc**) (b-to 0))
+        (t (mov-const +t1+ (+ (ash +links+ -3) (* 2 (+ **nlinks** (length **links**)))))
+           (push pc **links**)
+           (put (logior #xf8607800 (ash +t1+ 16) (ash +st+ 5) +t0+)) ; LDR t0, [st, t1, LSL #3]
+           (br +t0+))))
 
 (defun side-exit (target)
   "The conditional branch just emitted leaves for target; the instructions it skips are given back. One further on
@@ -187,7 +205,7 @@
                      (b-to (aref **starts** to)))
                    (progn
                      (unless (= **n** (1+ k)) (add-imm +left+ +left+ (- **n** k 1)))
-                     (jump-to target))))))))
+                     (jump-to target pc))))))))
 
 ;;; ---- Guest registers. 31 is sp in the state's array ----
 
@@ -584,7 +602,7 @@
    the first **pos** words of **w**, to run at word **at** of the code area. Returns its instructions: it ends at a
    branch that is always taken, an SVC, or before an instruction left to kwemu (0 when that is the first)."
   (declare (type function word))
-  (setf **pos** 0 **block-pc** pc **cold** '() **k** 0)
+  (setf **pos** 0 **block-pc** pc **cold** '() **k** 0 **links** '())
   (add-imm +left+ +left+ 0)             ; the charge, once the block's length is known
   (put (logior #xb7f80000 +left+))     ; TBNZ x26, #63
   (later (lambda () (exit-at pc (exit-word +exit-budget+ :refund **n**))))
@@ -606,7 +624,7 @@
     (setf **n** n)
     (when (plusp n)
       (setf (aref **w** 0) (logior #xd1000000 (ash n 10) (ash +left+ 5) +left+))
-      (unless ended (jump-to (u64 (+ pc (* 4 n)))))
+      (unless ended (jump-to (u64 (+ pc (* 4 n))) (u64 (+ pc (* 4 (1- n))))))
       (loop while **cold**
             do (destructuring-bind (branch . fn) (pop **cold**)
                  (patch branch **pos**)
@@ -698,23 +716,45 @@
   "The jump cache's entry of a pc; the other way is at (logxor index 2^13)."
   (ldb (byte +jump-bits+ 2) (logxor pc (ash pc (- +jump-bits+)))))
 
-(defun emit-dispatch ()
-  "Go on at the guest's pc in t1. The flags stay as they are."
+(defun emit-dispatch (&optional link)
+  "Go on at the guest's pc in t1. The flags stay as they are.
+   link: a slot goes there (t1: its place in the state, in 8 bytes), and from now on straight to the block found. For :far,
+   a link to another page, its address is noted for new-epoch, before anything is in it: an interrupt's throw between the
+   two must not leave a link nobody undoes. With no room to note it, it stays as it is."
   (let ((exits '()))
-    (flet ((leave (reason) (push (cons (1- **pos**) reason) exits))
-           (way (second)
-             (eor-lsr +t0+ +t1+ +t1+ +jump-bits+)
-             (ubfx +t0+ +t0+ 2 +jump-bits+)
-             (when second (put (logior #xd2400000 (ash (- 64 (1- +jump-bits+)) 16) (ash +t0+ 5) +t0+))) ; EOR #2^13
-             (add-reg +t0+ +st+ +t0+ 4)
-             (add-imm +t0+ +t0+ (logandc2 +jump+ 4095))
-             (ldr-imm 3 +t3+ +t0+ (logand +jump+ 4095))
-             (eor-lsr +t3+ +t3+ +t2+ 0)
-             (cbnz-x +t3+)
-             (let ((miss (1- **pos**)))
+    (labels ((leave (reason) (push (cons (1- **pos**) reason) exits))
+             (set-link ()
+               (let ((full nil))
+                 (ldr-imm 3 +t2+ +st+ +misc-link-slot+)
+                 (when (eq link :far)
+                   (ldr-imm 3 +t3+ +st+ +misc-linked+)
+                   (tbnz +t3+ +linked-bits+)
+                   (setf full (1- **pos**))
+                   (add-reg +t1+ +st+ +t3+ 3)
+                   (add-imm +t1+ +t1+ (logandc2 +linked+ 4095))
+                   (str-imm 3 +t2+ +t1+ (logand +linked+ 4095))
+                   (add-imm +t3+ +t3+ 1)
+                   (str-imm 3 +t3+ +st+ +misc-linked+))
+                 (str-imm 3 +t0+ +t2+ 0)
+                 (when full (patch full **pos**))))
+             (way (second)
+               (eor-lsr +t0+ +t1+ +t1+ +jump-bits+)
+               (ubfx +t0+ +t0+ 2 +jump-bits+)
+               (when second (put (logior #xd2400000 (ash (- 64 (1- +jump-bits+)) 16) (ash +t0+ 5) +t0+))) ; EOR #2^13
+               (add-reg +t0+ +st+ +t0+ 4)
+               (add-imm +t0+ +t0+ (logandc2 +jump+ 4095))
+               (ldr-imm 3 +t3+ +t0+ (logand +jump+ 4095))
+               (eor-lsr +t3+ +t3+ +t2+ 0)
+               (cbnz-x +t3+)
+               (1- **pos**))
+             (hit ()
                (ldr-imm 3 +t0+ +t0+ (+ (logand +jump+ 4095) 8))
-               (br +t0+)
-               miss)))
+               (when link (set-link))
+               (br +t0+)))
+      (when link
+        (add-reg +t2+ +st+ +t1+ 3)
+        (str-imm 3 +t2+ +st+ +misc-link-slot+)
+        (ldr-imm 3 +t1+ +t2+ 8))
       (ldr-imm 3 +t0+ +st+ +misc-irq+)
       (ldr-imm 2 +t0+ +t0+ 0)
       (cbnz-w +t0+)
@@ -725,8 +765,11 @@
       (leave +exit-lookup+)
       (ldr-imm 3 +t2+ +st+ +misc-epoch+)
       (eor-lsr +t2+ +t2+ +t1+ 0)
-      (patch (way nil) **pos**)
+      (let ((miss (way nil)))
+        (hit)
+        (patch miss **pos**))
       (push (cons (way t) +exit-lookup+) exits)
+      (hit)
       (loop for (branch . reason) in exits
             do (patch branch **pos**)
                (mov-const +t0+ reason)
