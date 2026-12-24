@@ -718,7 +718,7 @@
 
 (defun emit-dispatch (&optional link)
   "Go on at the guest's pc in t1. The flags stay as they are.
-   link: a slot goes there (t1: its index in words of the state), and from now on straight to the block found. For :far,
+   link: a slot goes there (t1: its place in the state, in 8 bytes), and from now on straight to the block found. For :far,
    a link to another page, its address is noted for new-epoch, before anything is in it: an interrupt's throw between the
    two must not leave a link nobody undoes. With no room to note it, it stays as it is."
   (let ((exits '()))

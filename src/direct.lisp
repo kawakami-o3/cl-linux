@@ -205,18 +205,19 @@
           do (when (= (st64 (+ o 8)) host) (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0)))))
 
 (defun cache-block (b)
-  "Let dispatch find a block with code."
+  "Let dispatch find a block with code. A tag is there only while its address is: a link made from an entry half written
+   could stay."
   (let* ((pc (cb-pc b)) (i (jump-index pc)) (epoch (st64 +misc-epoch+)) (tag (logxor pc epoch))
          (one (+ +jump+ (* 16 i))) (two (+ +jump+ (* 16 (logxor i (ash 1 (1- +jump-bits+)))))))
     (declare (type u64 epoch tag) (type (unsigned-byte 14) i))
     (flet ((current (o) (and (/= (st64 o) +no-tag+) (= (ash (st64 o) -48) (ash epoch -48))))
-           (set-entry (o) (setf (st64 o) tag (st64 (+ o 8)) (cb-code b))))
+           (set-entry (o tag code) (setf (st64 o) +no-tag+ (st64 (+ o 8)) code (st64 o) tag)))
       (setf (aref **cached** (logand (ash pc -12) 65535)) 1)
       (cond ((or (= (st64 one) tag) (= (st64 two) tag)))
-            ((not (current one)) (set-entry one))
-            ((not (current two)) (set-entry two))
-            (t (setf (st64 two) (st64 one) (st64 (+ two 8)) (st64 (+ one 8)))
-               (set-entry one))))))
+            ((not (current one)) (set-entry one tag (cb-code b)))
+            ((not (current two)) (set-entry two tag (cb-code b)))
+            (t (set-entry two (st64 one) (st64 (+ one 8)))
+               (set-entry one tag (cb-code b)))))))
 
 ;;; ---- The guest's page tables ----
 
@@ -268,12 +269,12 @@
 (defun page-at (lin) (declare (type index lin)) (svref **pages** (ash lin -12)))
 
 (defun drop-page (lin)
-  "Forget the translations of a page."
+  "Forget the translations of a page, the ways to them first."
   (declare (type index lin))
   (count-direct :dropped)
+  (new-epoch)
   (when (page-at lin) (decf **npages**))
-  (setf (svref **pages** (ash lin -12)) nil)
-  (new-epoch))
+  (setf (svref **pages** (ash lin -12)) nil))
 
 (defun same-as-translated-p (p lin)
   (declare (type code-page p) (type index lin) (optimize speed))
@@ -362,10 +363,10 @@
 (defun reset-code ()
   "The code area is full: start over. It is taken for free last, when nothing leads to what is there."
   (count-direct :resets)
-  (fill **pages** nil)
-  (setf **npages** 0)
   (clear-jump)
   (new-epoch)
+  (fill **pages** nil)
+  (setf **npages** 0)
   (setf **code-pos** **stubs-end** **nlinks** 0))
 
 ;;; ---- What kwemu runs ----

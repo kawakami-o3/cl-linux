@@ -518,6 +518,19 @@
            (sb-thread:join-thread th)
            (check "between two instructions, all counted" (= (- budget (m64 (+ *cpu* 24))) (- (* 2 (reg 1)) (if (= (logand (pc) 4) 0) 0 1))))))
 
+(clean)                                 ; back by a branch in the middle of a block: what of it did not run is given back
+(code 0 #x91000421 (b 4 #x40))          ; ADD x1, x1, #1; B
+(code #x40 #x91000421 #xb5fffde1 #x91000421 +svc+) ; ADD; CBNZ x1 back to 0
+(setf (m64 (+ *cpu* 16)) +irq+ (m32 +irq+) 0)
+(go-at +code-va+ 100)
+(let ((th (sb-thread:make-thread (lambda () (sleep 0.05) (setf (m32 +irq+) 1)))) (budget (ash 1 33)))
+  (setf (reg 1) 0)
+  (check "a conditional branch back sees the interrupt word, all counted"
+         (and (= (go-at +code-va+ budget) +ev-interrupt+)
+              (= (- budget (m64 (+ *cpu* 24)))
+                 (+ (* 4 (floor (reg 1) 2)) (ecase (- (pc) +code-va+) (0 0) (#x40 2))))))
+  (sb-thread:join-thread th))
+
 (clean)
 (code 0 (b 0 #x1000))
 (code #x1000 (mov 3 1) +svc+)
@@ -543,13 +556,16 @@
          (map-page +data-va+ (+ +code-lin+ (logandc2 target 4095)) +rw+)
          (code 0 #xb9000041 (b 4 target))       ; STR w1, [x2]
          (code target (mov 3 1) +svc+)
-         (setf (reg 1) (mov 3 1) (reg 2) (+ +data-va+ (logand target 4095)))
-         (go-at +code-va+) (go-at +code-va+)
-         (setf (reg 1) (mov 3 2))
-         (go-at +code-va+)
-         (check (format nil "a store just before a link, into the code it goes to, in ~a" name) (= (reg 3) 2)))
+         (reset-code)
+         (setf (reg 1) (mov 3 2) (reg 2) (+ +data-va+ 8192)) ; elsewhere at first
+         (loop repeat 4 do (go-at +code-va+))
+         (let ((linked (length (slots))) (r3 (reg 3)))
+           (setf (reg 2) (+ +data-va+ (logand target 4095)))
+           (go-at +code-va+)
+           (check (format nil "a store just before a link, into the code it goes to, in ~a" name) (and (= linked r3 1) (= (reg 3) 2)))))
 
 (clean)
+(reset-code)
 (code 0 (b 0 #x40))
 (code #x40 (mov 3 1) +svc+)
 (code #x1000 (b 0 #x40))
@@ -621,7 +637,7 @@
            (code #x1000 +svc+)
            (flush-page +code-va+)
            (loop for x2 in '(0 1 0 1) do (setf (reg 5) 70000 (reg 2) x2) (go-at +code-va+)
-                 (unless (and (= (reg 1) i) (= (pc) (+ +code-va+ #x1004))) (incf wrong))))
+                 (unless (and (= (reg 1) i) (= (reg 5) (if (= x2 0) i 70000)) (= (pc) (+ +code-va+ #x1004))) (incf wrong))))
   (check "links are bounded" (and (> (stat :resets) (1+ resets)) (= wrong 0) (<= **nlinks** 300))))
 
 ;; Thrown out of at any moment of linking: no link that a new epoch would leave
@@ -835,9 +851,14 @@
   (start-direct)
   (check "a machine without it gets the kernel's functions back" (eq (fdefinition name) **kwemu**)))
 
-(setf *direct* t)
-(start-direct)
-(check "one started after another has none of its links" (and (= 0 **nlinks** (st64 +misc-linked+)) (> **code-pos** 0)))
+(clean)
+(code 0 (b 0 #x1000))
+(code #x1000 +svc+)
+(go-at +code-va+) (go-at +code-va+)
+(let ((before (list **nlinks** (st64 +misc-linked+))))
+  (setf *direct* t)
+  (start-direct)
+  (check "one started after another has none of its links" (and (every #'plusp before) (= 0 **nlinks** (st64 +misc-linked+)))))
 (let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
   (setf (fdefinition name) other)       ; as another kernel loaded since
   (stop-direct)
