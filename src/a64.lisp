@@ -324,10 +324,149 @@
   "Whether the instruction needs the guest's FPCR and FPSR in the host's."
   (or (is w #xffdfffc0 #xd51b4400)      ; MRS, MSR of either
       (fp-arithmetic-p w)
-      (and (fp-conversion w) t)))
+      (and (fp-conversion w) t)
+      (eq (simd-kind w) :state)))
+
+;;; ---- AdvSIMD ----
+;;; What is here must be what kwemu runs, no more: the host knows newer instructions that the guest must see as illegal.
+;;; Left to kwemu: the cryptographic ones, 64-bit PMULL, SDOT and UDOT (the kernel can turn them off).
+
+(defmacro with-simd-fields ((w) &body body)
+  "scalar, q, u, sz, size: the fields of w; (sizes MASK): whether the elements' size is one of MASK's bits, and not
+   one lone 64-bit element in a vector; fp-fits: the same for floating point; (fp-op OP V0 V1 V2 V3 S0 S1 S2 S3): whether
+   OP is in the list for its u and bit 23, of the vector ones or the scalar ones."
+  `(let* ((scalar (logbitp 28 ,w)) (q (logbitp 30 ,w)) (u (logbitp 29 ,w)) (size (bits ,w 23 22))
+          (sz (logbitp 22 ,w)) (fp-fits (or scalar q (not sz))))
+     (declare (ignorable scalar q u size sz fp-fits))
+     (flet ((sizes (mask) (and (logbitp size mask) (or scalar q (< size 3))))
+            (fp-op (op &rest lists)
+              (and fp-fits (member op (nth (+ (if scalar 4 0) (if u 2 0) (ash size -1)) lists)) :state)))
+       (declare (ignorable #'sizes #'fp-op))
+       ,@body)))
+
+(defun simd-three-same (w)
+  (with-simd-fields (w)
+    (let ((op (bits w 15 11)))
+      (flet ((int (kind vectors scalars) (and (sizes (if scalar scalars vectors)) kind)))
+        (case op
+          ((0 2 4 12 13 14 15 18 20 21) (int :bits #b0111 0)) ; halving, maximum, difference, MLA, pairwise maximum
+          ((1 5 9 11) (int :state #b1111 #b1111))             ; saturating: add, subtract, shift
+          (3 (unless scalar :bits))                           ; logical
+          ((6 7 8 10 16 17) (int :bits #b1111 #b1000))        ; compare, shift, add, subtract
+          (19 (int :bits (if u #b0001 #b0111) 0))             ; PMUL, MUL
+          (22 (int :state #b0110 #b0110))                     ; SQDMULH, SQRDMULH
+          (23 (unless u (int :bits #b1111 0)))                ; ADDP
+          ;; U 0: 24 FMAXNM, FMINNM; 25 FMLA, FMLS; 26 FADD, FSUB; 27 FMULX; 28 FCMEQ; 30 FMAX, FMIN; 31 FRECPS, FRSQRTS
+          ;; U 1: 24, 30 the pairwise ones; 26 FADDP, FABD; 27 FMUL; 28 FCMGE, FCMGT; 29 FACGE, FACGT; 31 FDIV
+          (t (fp-op op '(24 25 26 27 28 30 31) '(24 25 26 30 31) '(24 26 27 28 29 30 31) '(24 26 28 29 30)
+                    '(27 28 31) '(31) '(28 29) '(26 28 29))))))))
+
+(defun simd-two-misc (w)
+  (with-simd-fields (w)
+    (let ((op (bits w 16 12)) (narrow (< size 3)))
+      (case op
+        ((3 7) (and (sizes #b1111) :state)) ; SUQADD, USQADD, SQABS, SQNEG
+        ((8 9 10 11) (and (not (and u (= op 10))) (sizes (if scalar #b1000 #b1111)) :bits)) ; compare with 0, ABS, NEG
+        (15 (and (not scalar) (>= size 2) fp-fits :bits)) ; FABS, FNEG
+        (18 (if u (and narrow :state) (and narrow (not scalar) :bits))) ; SQXTUN, XTN
+        (20 (and narrow :state))                                        ; SQXTN, UQXTN
+        (22 (and (= (logand size 2) 0) (if u sz (not scalar)) :state))  ; FCVTN, FCVTXN
+        (23 (and (= (logand size 2) 0) (not u) (not scalar) :state))    ; FCVTL
+        (t (or (and (not scalar)
+                    (case op
+                      (0 (and (< size (if u 2 3)) :bits)) ; REV
+                      (1 (and (not u) (= size 0) :bits))
+                      ((2 4 6) (and narrow :bits)) ; pairwise long add, CLS, CLZ
+                      (5 (and (<= size (if u 1 0)) :bits)) ; CNT, NOT, RBIT
+                      (19 (and u narrow :bits))            ; SHLL
+                      (28 (and (= size 2) :bits))))        ; URECPE, URSQRTE
+               ;; 12, 13, 14 compare with 0; 24, 25 FRINT and 26, 27, 28 FCVT to integers, by rounding; 29 SCVTF, UCVTF,
+               ;; FRECPE, FRSQRTE; 31 FSQRT, FRECPX
+               (fp-op op '(24 25 26 27 28 29) '(12 13 14 24 25 26 27 29) '(24 25 26 27 28 29) '(12 13 25 26 27 29 31)
+                      '(26 27 28 29) '(12 13 14 26 27 29 31) '(26 27 28 29) '(12 13 26 27 29))))))))
+
+(defun simd-across (w)
+  "Across lanes; for a scalar, the pair of them."
+  (with-simd-fields (w)
+    (let ((op (bits w 16 12)))
+      (if scalar
+          (case op
+            (27 (and (not u) (= size 3) :bits)) ; ADDP
+            ((12 15) (and u :state))            ; FMAXNMP, FMINNMP, FMAXP, FMINP
+            (13 (and u (< size 2) :state)))     ; FADDP
+          (case op
+            ((3 10 26 27) (and (not (and u (= op 27))) (< size (if q 3 2)) :bits)) ; ADDLV, MAXV, MINV, ADDV
+            ((12 15) (and u q (not sz) :state)))))))
+
+(defun simd-three-different (w)
+  (with-simd-fields (w)
+    (case (bits w 15 12)
+      ((0 1 2 3 4 5 6 7 8 10 12) (and (not scalar) (< size 3) :bits))
+      ((9 11 13) (and (not u) (<= 1 size 2) :state)) ; SQDMLAL, SQDMLSL, SQDMULL
+      (14 (and (not u) (not scalar) (= size 0) :bits))))) ; PMULL
+
+(defun simd-shift (w)
+  "Shifts by an immediate; the element's size is where the highest bit of immh is."
+  (with-simd-fields (w)
+    (let* ((element (1- (integer-length (bits w 22 19)))) (narrow (< element 3)) (whole (or scalar q narrow)))
+      (case (bits w 15 11)
+        ((0 2 4 6 10) (and (if scalar (not narrow) whole) :bits)) ; SSHR, SSRA, SRSHR, SRSRA, SHL, SLI
+        (8 (and u (if scalar (not narrow) whole) :bits))          ; SRI
+        (12 (and u whole :state))                                 ; SQSHLU
+        (14 (and whole :state))                                   ; SQSHL, UQSHL
+        ((16 17) (and narrow (if u :state (and (not scalar) :bits)))) ; SQSHRUN, SHRN
+        ((18 19) (and narrow :state))                             ; SQSHRN, UQSHRN
+        (20 (and (not scalar) narrow :bits))                      ; SSHLL, USHLL
+        ((28 31) (and (>= element 2) whole :state))))))           ; to and from fixed point
+
+(defun simd-by-element (w)
+  (with-simd-fields (w)
+    (let ((op (bits w 15 12)) (int (<= 1 size 2)))
+      (case op
+        ((1 5 9) (and (or (not u) (= op 9)) ; FMLA, FMLS, FMUL, FMULX
+                       (>= size 2) fp-fits (not (and sz (logbitp 21 w))) :state))
+        ((0 4) (and u (not scalar) int :bits))         ; MLA, MLS
+        (8 (and (not u) (not scalar) int :bits))       ; MUL
+        ((2 6 10) (and (not scalar) int :bits))        ; MLAL, MLSL, MULL
+        ((3 7 11 12 13) (and (not u) int :state))))))  ; SQDMLAL, SQDMLSL, SQDMULL, SQDMULH, SQRDMULH
+
+(defun simd-copy (w)
+  (with-simd-fields (w)
+    (let* ((imm5 (bits w 20 16)) (size (1- (integer-length (logand imm5 (- imm5))))) (whole (or q (< size 3))))
+      (and (/= (logand imm5 15) 0)
+           (if u
+               q                        ; INS (element)
+               (case (bits w 14 11)
+                 ((0 1) whole)          ; DUP
+                 (3 q)                  ; INS (general)
+                 (5 (< size (if q 3 2))) ; SMOV
+                 (7 (eq q (= size 3))))) ; UMOV
+           :bits))))
+
+(defun simd-kind (w)
+  "How the host can run an AdvSIMD instruction as it is: :bits, one that neither goes by FPCR nor changes FPSR; :state,
+   one that may (saturating integers set FPSR's QC); nil for any other word."
+  (flet ((vector-or-scalar (mask value)
+           (or (is w (logior mask #x90000000) value)
+               (is w (logior mask #xd0000000) (logior value #x50000000)))))
+    (cond ((not (is w #x8e000000 #x0e000000)) nil)
+          ((vector-or-scalar #x0f200400 #x0e200400) (simd-three-same w))
+          ((vector-or-scalar #x0f3e0c00 #x0e300800) (simd-across w))
+          ((vector-or-scalar #x0f3e0c00 #x0e200800) (simd-two-misc w))
+          ((vector-or-scalar #x0f200c00 #x0e200000) (simd-three-different w))
+          ((is w #x9ff80400 #x0f000400) ; MOVI and the like
+           (unless (or (logbitp 11 w) (and (= (bits w 15 12) 15) (logbitp 29 w) (not (logbitp 30 w)))) :bits))
+          ((vector-or-scalar #x0f800400 #x0f000400) (when (/= (bits w 22 19) 0) (simd-shift w)))
+          ((vector-or-scalar #x0f000400 #x0f000000) (simd-by-element w))
+          ((is w #x9fe08400 #x0e000400) (simd-copy w))
+          ((is w #xffe0fc00 #x5e000400) (when (/= (bits w 19 16) 0) :bits)) ; DUP (element), scalar
+          ((is w #xbfe08c00 #x0e000000) :bits)                              ; TBL, TBX
+          ((is w #xbf208c00 #x0e000800)                                     ; UZP, TRN, ZIP
+           (when (and (/= (bits w 13 12) 0) (or (logbitp 30 w) (/= (bits w 23 22) 3))) :bits))
+          ((is w #xbfe08400 #x2e000000) (when (or (logbitp 30 w) (not (logbitp 14 w))) :bits))))) ; EXT
 
 (defun simd (w)
-  "Scalar floating point, and those that only move bits."
+  "Scalar floating point and AdvSIMD."
   (cond ((fp-arithmetic-p w) (copy-insn w nil nil nil nil))
         ((fp-conversion w) (if (eq (fp-conversion w) :to) (copy-insn w :w nil nil nil) (copy-insn w nil :r nil nil)))
         ((is w #x7f20fc00 #x1e200000)   ; FMOV between a general register and a V one
@@ -339,13 +478,10 @@
              (is w #xffa00c00 #x1e200c00)                             ; FCSEL
              (is w #xffa01fe0 #x1e201000))                            ; FMOV (immediate)
          (copy-insn w nil nil nil nil))
-        ((is w #x9f20fc00 #x0e201c00) (copy-insn w nil nil nil nil)) ; logical
-        ((is w #xbfe0fc00 #x0e000c00)   ; DUP (general)
-         (let ((imm5 (bits w 20 16)))
-           (unless (or (= (logand imm5 15) 0) (and (= (logand imm5 15) 8) (not (logbitp 30 w))))
-             (copy-insn w nil :r nil nil))))
-        ((is w #x9ff80c00 #x0f000400)   ; MOVI and the like
-         (unless (and (= (bits w 15 12) 15) (logbitp 29 w) (not (logbitp 30 w))) (copy-insn w nil nil nil nil)))))
+        ((null (simd-kind w)) nil)
+        ((is w #xbfe0ec00 #x0e002c00) (copy-insn w :w nil nil nil)) ; SMOV, UMOV
+        ((is w #xbfe0ec00 #x0e000c00) (copy-insn w nil :r nil nil)) ; DUP, INS (general)
+        (t (copy-insn w nil nil nil nil))))
 
 (defun system (w)
   (let ((read (logbitp 21 w)) (rt (bits w 4 0)) (reg (bits w 20 5)))
