@@ -22,7 +22,8 @@
 (defconstant +cpu-budget+ 24)
 (defconstant +cpu-icount+ 32)
 (defconstant +cpu-event+ 40)
-(defconstant +cpu-size+ 64)
+(defconstant +cpu-size+ 64)            ; what of it is public
+(defconstant +cpu-all+ (* 9 1024 1024) "KW_CPU_SIZE: with what is kwemu's own")
 (defconstant +regs-pc+ 256)
 (defconstant +regs-nzcv+ 264)
 (defconstant +regs-tpidr+ 280)
@@ -76,6 +77,9 @@
 (sb-ext:defglobal **fetch-flushes** (make-array 1024 :element-type 'fixnum :initial-element -1))
 (sb-ext:defglobal **filled** (make-array 128 :element-type 'fixnum)) ; TLB sets filled since the last flush of all
 (sb-ext:defglobal **nfilled** 0)        ; 129: more than there is room for
+(sb-ext:defglobal **resv-off** 0)       ; the exclusive monitor's address in struct kw_cpu, and its size (find-monitor)
+(sb-ext:defglobal **resv-size-off** 0)
+(declaim (type index **resv-off** **resv-size-off**))
 (sb-ext:defglobal **kwemu** nil)        ; the kernel's own kw_run
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -356,7 +360,8 @@
         ((is w #xffffffe0 #xd50b7420) (range (logandc2 (x (bits w 4 0)) 63) 64)) ; DC ZVA
         ((not (is w #x0a000000 #x08000000)) nil)
         ((is w #x3f000000 #x08000000)   ; exclusive, ordered, CAS
-         (unless (and (logbitp 22 w) (not (logbitp 21 w))) (range base 16)))
+         ;; Bit 21: CAS, which stores, or a pair
+         (unless (and (logbitp 22 w) (or (not (logbitp 21 w)) (and (not (logbitp 23 w)) (logbitp 31 w)))) (range base 16)))
         ((is w #xbe000000 #x0c000000) (unless (logbitp 22 w) (range base 64))) ; structures
         ((is w #x3b000000 #x18000000) nil)
         ((is w #x38000000 #x28000000)
@@ -443,6 +448,9 @@
           (progn (when (/= 0 (r32 irq)) (return-from run-guest (direct-event cpu +ev-interrupt+ left)))
                  (setf (st64 +misc-irq+) (+ (mem-base) irq)))
           (setf (st64 +misc-irq+) (+ (sb-sys:sap-int **st**) +misc-zero+))))
+    (when **monitor**
+      (unless (<= (+ cpu (max **resv-off** **resv-size-off**)) (- **ram** 8)) (error "kw_run: struct kw_cpu at ~x is cut off" cpu))
+      (setf (st64 +misc-resv+) (+ (mem-base) cpu **resv-off**) (st64 +misc-resv-size+) (+ (mem-base) cpu **resv-size-off**)))
     (setf (st64 +misc-vregs+) (+ (mem-base) regs +regs-v+)
           pc (load-regs regs))
     (flet ((event (kind)
@@ -532,22 +540,90 @@
 
 ;;; ---- The machine's start and end ----
 
+(defun words-equal (start end step value among)
+  "The offsets from start of the words of step (4 or 8) bytes that are value: of those among, or of all (:any)."
+  (declare (type index start end) (type (member 4 8) step) (type u64 value) (optimize speed))
+  (flet ((found (a) (declare (type index a)) (= value (if (= step 8) (r64 a) (r32 a)))))
+    (if (eq among :any)
+        (loop for a of-type index from start to (- end step) by step when (found a) collect (- a start))
+        (remove-if-not (lambda (off) (declare (type index off)) (found (the index (+ start off)))) (the list among)))))
+
+(defun find-monitor (cpu-setup set-pgd run)
+  "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
+   different addresses and sizes there, before the kernel runs, and look for the words that follow them. Memory and
+   globals are as before after it. True if each was found, in one place only, and is all that an exclusive store goes by
+   (with several CPUs it also goes by the value that was loaded)."
+  (declare (type function cpu-setup set-pgd run))
+  (let* ((ram *ram-bytes*) (scratch-bytes (* 512 1024)) (scratch (- ram scratch-bytes)) (image (initial-memory-bytes))
+         (globals (copy-seq cl-linux.kernel::**globals**))
+         (marker #x5a5a5a5a5000) (va #x2345678aa000) (tables scratch) (code (+ scratch #x4000)) (data (+ scratch #x5000))
+         (regs (+ scratch #x6000)))
+    (when (> image scratch) (return-from find-monitor nil))
+    (let ((saved (make-array (ash image -3) :element-type 'u64))
+          (saved-scratch (make-array (ash scratch-bytes -3) :element-type 'u64)))
+      (flet ((save (into at) (sb-sys:with-pinned-objects (into)
+                               (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** at (sb-sys:vector-sap into) 0 (* 8 (length into)))))
+             (restore (from at) (sb-sys:with-pinned-objects (from)
+                                  (sb-kernel:system-area-ub8-copy (sb-sys:vector-sap from) 0 cl-linux.kernel::**mem** at (* 8 (length from))))))
+        (save saved 0)
+        (save saved-scratch scratch)
+        (unwind-protect
+             (progn
+               (setf (aref cl-linux.kernel::**globals** 0) (- ram 4096))
+               (funcall cpu-setup)
+               ;; kw_set_pgd says where the kernel's struct kw_cpu is
+               (funcall set-pgd marker)
+               (let ((at (words-equal 0 image 8 marker :any)))
+                 (when (and at (null (rest at)))
+                   (let* ((cpu (- (first at) +cpu-pgd+)) (end (min image (+ cpu +cpu-all+))) (addresses :any) (sizes :any))
+                     (loop for shift in '(39 30 21 12) for table from tables by 4096
+                           do (setf (r64 (+ table (* 8 (logand 511 (ash va (- shift))))))
+                                    (if (= shift 12) (logior #b11011011 (ash (ash code -12) 10)) (logior 1 (ash (ash (+ table 4096) -12) 10)))))
+                     (setf (r64 (+ tables (* 3 4096) (* 8 (logand 511 (1+ (ash va -12)))))) (logior #b11010111 (ash (ash data -12) 10))
+                           (r64 cpu) 0 (r64 (+ cpu +cpu-irq+)) 0)
+                     (funcall set-pgd tables)
+                     ;; LDXRB, LDXR W, LDXP X, LDXRH, LDXR X of x1, then CLREX
+                     (loop for (word size) in '((#x085f7c20 1) (#x885f7c20 4) (#xc87f0820 16) (#x485f7c20 2) (#xc85f7c20 8) (#xd5033f5f nil))
+                           for i from 0
+                           for address = (+ va 4096 (* 48 i))
+                           do (setf (r32 (+ code (* 4 i))) word
+                                    (r64 (+ regs 8)) address
+                                    (r64 (+ regs +regs-pc+)) (+ va (* 4 i))
+                                    (r64 (+ cpu +cpu-budget+)) 1)
+                              (unless (= (funcall run cpu regs) +ev-budget+) (return-from find-monitor nil))
+                              (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
+                              (when size (setf sizes (words-equal cpu end 4 size sizes))))
+                     (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
+                                ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
+                                (loop initially (setf (r64 (+ regs +regs-pc+)) (+ va 256) (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
+                                                      (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
+                                      repeat 2
+                                      do (setf (r64 (+ cpu +cpu-budget+)) 1)
+                                      always (= (funcall run cpu regs) +ev-budget+)
+                                      do (incf (r64 data)))
+                                (= 0 (r64 (+ regs 16))))
+                       (setf **resv-off** (first addresses) **resv-size-off** (first sizes))
+                       t)))))
+          (restore saved 0)
+          (restore saved-scratch scratch)
+          (replace cl-linux.kernel::**globals** globals))))))
+
 (defun stop-direct ()
   "Give the kernel its own functions back."
   ;; Only where ours still is: another kernel may have been loaded since, with functions of its own by these names
   (loop for (name fn ours) in *direct-saved* do (when (eq (fdefinition name) ours) (setf (fdefinition name) fn)))
   (setf *direct-saved* nil))
 
+(defun kernel-function-index (name)
+  (or (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i)
+      (error 'linux-error :message (format nil "linux: :jit :direct: the kernel has no ~a" name))))
+
 (defun start-direct ()
   "Once the boot's memory and functions are there."
   (stop-direct)
   (when *direct*
     #-(and arm64 darwin) (error 'linux-error :message "linux: :jit :direct needs macOS on arm64")
-    (let ((functions (loop for (name . wrap) in (direct-hooks)
-                           collect (list* (or (loop for i being the hash-keys of *names* using (hash-value v)
-                                                    when (string= v name) return i)
-                                              (error 'linux-error :message (format nil "linux: :jit :direct: the kernel has no ~a" name)))
-                                          wrap))))
+    (let ((functions (loop for (name . wrap) in (direct-hooks) collect (cons (kernel-function-index name) wrap))))
       (let ((map (lambda (bytes) (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write)
                                                 (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
             (state-bytes (+ +host-page+ +jump+ (ash 16 +jump-bits+))))
@@ -564,6 +640,10 @@
       (fill **stats** 0)
       (clear-jump)
       (flush-all)
+      ;; A kernel where it cannot be found runs too: its exclusives are kwemu's
+      (setf **monitor** (handler-case (apply #'find-monitor (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
+                                                                  collect (ensure-compiled (kernel-function-index name))))
+                          (error () nil)))
       ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
       (loop for (i . wrap) in functions
             do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))
@@ -583,4 +663,6 @@
 (pushnew 'forget-direct-areas sb-ext:*save-hooks*)
 
 (defun direct-stats ()
-  (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i))))
+  "Counts, and :monitor: whether exclusives are translated (find-monitor)."
+  (append (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i)))
+          (list :monitor **monitor**)))

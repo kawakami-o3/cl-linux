@@ -38,6 +38,8 @@
 (defconstant +misc-host-fpcr+ 72 "The host's FPCR and FPSR while the guest's are in their place")
 (defconstant +misc-host-fpsr+ 80)
 (defconstant +misc-fp+ 88 "1: they are (emit-fp-load)")
+(defconstant +misc-resv+ 96 "Host addresses of the exclusive monitor's two fields, in kwemu's part of struct kw_cpu")
+(defconstant +misc-resv-size+ 104)
 (defconstant +fpcr-bits+ #x07c00000 "What kwemu keeps of FPCR: AHP, DN, FZ, RMode; no trap enables, nothing newer")
 (defconstant +fpsr-bits+ #x0800009f "And of FPSR: QC, IDC and the other exceptions' flags")
 (defconstant +tlb+ 256 "Sets of two ways of {read tag, read page, write tag, write page}")
@@ -63,6 +65,7 @@
 (sb-ext:defglobal **stub-exit** 0)      ; words of the code area
 (sb-ext:defglobal **stub-dispatch** 0)
 (sb-ext:defglobal **stub-fp-load** 0)
+(sb-ext:defglobal **monitor** nil)      ; whether +misc-resv+ is known (find-monitor): else exclusives are kwemu's
 (sb-ext:defglobal **block-pc** 0)
 (sb-ext:defglobal **k** 0)              ; the instruction being translated
 (sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
@@ -331,6 +334,8 @@
     (cond
       ((is w #xfffff01f #xd503201f) :next) ; hints
       ((and (is w #xfffff01f #xd503301f) (<= 4 (bits w 7 5) 6)) :next) ; DSB, DMB, ISB: there is one CPU
+      ((and **monitor** (is w #xfffff0ff #xd503305f)) (close-monitor) :next) ; CLREX
+      ((is w #xffffffe0 #xd50b7420) (dc-zva rt) :next)
       ((member reg '(#xde82 #xda10))    ; TPIDR_EL0, NZCV
        (let ((tpidr (= reg #xde82)))
          (if read
@@ -388,6 +393,16 @@
 
 ;;; Loads and stores
 
+(defun close-monitor ()
+  (mov-const +t2+ +no-tag+)
+  (ldr-imm 3 +t1+ +st+ +misc-resv+)
+  (str-imm 3 +t2+ +t1+ 0))
+
+(defun dc-zva (rt)
+  (put (logior #x927ae400 (ash (load-reg-zr rt +t3+) 5) +t0+)) ; AND Xd, Xn, #~63
+  (tlb-check t 6)
+  (insert-page-offset +t1+ +t0+)
+  (loop for off from 0 below 64 by 16 do (stp-x +zr+ +zr+ +t1+ off)))
 (defun tlb-check (write size)
   "Check an access of 2^size bytes at t0, and leave the host address of its page in t1. An entry is found by the first
    byte's page and tagged with the last one's, so an access of two pages always misses. The second way is looked at out
@@ -440,8 +455,68 @@
         (:post (add-const +t0+ +t0+ imm) (set-reg rn +t0+)))
       :next)))
 
+(defun exclusive (w)
+  "LDXR, STXR, their pairs, LDAR, STLR and the like. There is one CPU: they are plain accesses, but for the monitor, which
+   is kwemu's own. So whatever is left to kwemu, every fault among it, finds the monitor as this code left it."
+  (let* ((size (bits w 31 30)) (ordered (logbitp 23 w)) (load (logbitp 22 w)) (pair (logbitp 21 w))
+         (rs (bits w 20 16)) (rn (bits w 9 5)) (rt (bits w 4 0)) (rt2 (bits w 14 10))
+         (scale (if pair (1+ size) size)))
+    (labels ((aligned ()
+               ;; What is not leaves as a miss does; filling the TLB does not help it, and then it is kwemu's
+               (add-imm +t0+ (load-reg rn +t3+) 0)
+               (when (plusp scale)
+                 (ubfx +t2+ +t0+ 0 scale)
+                 (cbnz-x +t2+)
+                 (let ((k **k**) (pc (insn-pc)))
+                   (later (lambda ()
+                            (str-imm 3 +t0+ +st+ +misc-va+)
+                            (exit-at pc (exit-word +exit-miss+ :refund (- **n** k) :size scale :write (not load))))))))
+             (plain ()
+               (access w :offset :load load :pair pair :size size
+                         :form (logior (if pair (ash (logand size 1) 31) (ash size 30)) (if load (ash 1 22) 0))))
+             (unless-zero (r) (cbnz-x r) (1- **pos**))
+             (status (v)
+               (unless (= rs 31)
+                 (let ((r (dest-reg rs +t2+))) (mov-const r v) (finish-reg rs r)))
+               (close-monitor)))
+      (cond
+        (ordered (when (and (not pair) (logbitp 15 w) (= rs 31) (= rt2 31))
+                   (aligned)
+                   (plain)))
+        ((not **monitor**) nil)
+        ((if pair (or (< size 2) (and load (= rt rt2))) (/= rt2 31)) nil)
+        (load (when (= rs 31)
+                (aligned)
+                (plain)
+                (ldr-imm 3 +t1+ +st+ +misc-resv+)
+                (str-imm 3 +t0+ +t1+ 0)
+                (mov-const +t2+ (ash 1 scale))
+                (ldr-imm 3 +t1+ +st+ +misc-resv-size+)
+                (str-imm 2 +t2+ +t1+ 0)
+                :next))
+        (t (aligned)
+           (ldr-imm 3 +t1+ +st+ +misc-resv+)
+           (ldr-imm 3 +t1+ +t1+ 0)
+           (eor-lsr +t1+ +t1+ +t0+ 0)
+           (let ((elsewhere (unless-zero +t1+)))
+             (ldr-imm 3 +t1+ +st+ +misc-resv-size+)
+             (ldr-imm 2 +t1+ +t1+ 0)
+             (mov-const +t2+ (ash 1 scale))
+             (eor-lsr +t1+ +t1+ +t2+ 0)
+             (let ((other-size (unless-zero +t1+)))
+               (plain)
+               (status 0)
+               (put #x14000000)
+               (let ((done (1- **pos**)))
+                 (patch elsewhere **pos**)
+                 (patch other-size **pos**)
+                 (status 1)
+                 (patch done **pos**))))
+           :next)))))
+
 (defun load-store (w)
-  (cond ((is w #x3b000000 #x18000000) (load-literal w))
+  (cond ((is w #x3f000000 #x08000000) (exclusive w))
+        ((is w #x3b000000 #x18000000) (load-literal w))
         ((is w #x38000000 #x28000000) (load-store-pair w))
         ((or (is w #x3b000000 #x38000000) (is w #x3b000000 #x39000000)) (load-store-one w))))
 
