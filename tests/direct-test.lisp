@@ -103,6 +103,14 @@
     (#x3b000000 #x39000000 load-store-unsigned) (#x3b200000 #x38000000 load-store-9) (#x3b200c00 #x38200800 load-store-register)
     (#x3a000000 #x28000000 load-store-pair) (#x3f000000 #x08000000 exclusive) (#xbf000000 #x0c000000 structures)
     (#x3b000000 #x18000000 load-literal) (#x9f20fc00 #x0e201c00 simd-logical) (#xbfe0fc00 #x0e000c00 dup)
+    (#x9f200400 #x0e200400 simd-three-same) (#xdf200400 #x5e200400 simd-scalar-three-same)
+    (#x9f3e0c00 #x0e200800 simd-two-misc) (#xdf3e0c00 #x5e200800 simd-scalar-two-misc)
+    (#x9f3e0c00 #x0e300800 simd-across) (#xdf3e0c00 #x5e300800 simd-pair) (#x9f200c00 #x0e200000 simd-three-different)
+    (#x9f800400 #x0f000400 simd-shift) (#xdf800400 #x5f000400 simd-scalar-shift)
+    (#x9f000400 #x0f000000 simd-by-element) (#xdf000400 #x5f000000 simd-scalar-by-element)
+    (#x9fe08400 #x0e000400 simd-copy) (#xffe0fc00 #x5e000400 simd-scalar-copy) (#xbfe0ec00 #x0e002c00 smov-umov)
+    (#xffe0fc00 #x4e001c00 ins-general) (#xbfe08c00 #x0e000000 table) (#xbf208c00 #x0e000800 permute)
+    (#xbfe08400 #x2e000000 extract-bytes) (#xff20fc00 #x7e202c00 uqsub)
     (#x9ff80400 #x0f000400 movi) (#x7f20fc00 #x1e200000 fp-general) (#xff207c00 #x1e204000 fp-one)
     (#xff200c00 #x1e200c00 fcsel) (#xff201fe0 #x1e201000 fmov-immediate)
     (#x3b204c00 #x38204800 load-store-extended) (#x3f204c00 #x38204800 load-store-extended-x)
@@ -318,6 +326,90 @@
     (check (format nil "~d of ~d runs of exclusives as kwemu" (- n wrong) n) (zerop wrong)))
   (format t "~&     ~d instructions translated, ~,1f s~%" (- (getf (direct-stats) :native) native)
           (/ (- (get-internal-real-time) t0) 1e6)))
+
+;;; ---- AdvSIMD, all of it: what is translated is what kwemu runs, and does the same ----
+
+(defvar *illegal* (progn (code 0 0) (set-pgd) (setf (pc) +code-va+) (run **kwemu** 1)) "The event of an illegal instruction")
+(defun not-translated-p (w)
+  "AdvSIMD that kwemu runs and is left to it: the cryptographic ones, 64-bit PMULL, SDOT and UDOT."
+  (or (is w #xff3e0c00 #x4e280800) (is w #xff208c00 #x5e000000) (is w #xff3e0c00 #x5e280800)
+      (is w #xbfe0fc00 #x0ee0e000) (is w #x9fe0fc00 #x0e809400) (is w #x9fc0f400 #x0f80e000)))
+(defparameter *edges* '(#x8080808080808080 #x8000800080008000 #x8000000080000000 #x8000000000000000 #xffffffffffffffff
+                        #x7c017c017c017c01 #x7f8000017f800001 #x7ff0000000000001)
+  "The least integer of each size, -1, a signaling NaN of each precision: random values may never saturate or raise a flag.")
+(deftype regs () '(simple-array (unsigned-byte 64) (100)))
+(defun copy-regs (to)
+  (declare (type regs to))
+  (dotimes (i 100 to) (setf (aref to i) (m64 (+ +regs+ (* 8 i))))))
+(defun set-regs (from)
+  (declare (type regs from))
+  (dotimes (i 100) (setf (m64 (+ +regs+ (* 8 i))) (aref from i))))
+(defvar *sets*
+  (coerce (loop for k below 80
+                do (random-regs)
+                   ;; First the same edge in every V register, then others in those next to each other
+                   (when (< k 16)
+                     (dotimes (i 64) (setf (m64 (+ +regs+ 288 (* 8 i))) (nth (mod (+ k (if (< k 8) 0 (floor i 2))) 8) *edges*)))
+                     (setf (m32 (+ +regs+ 272)) 0))
+                   (setf (pc) +code-va+)
+                collect (copy-regs (make-array 100 :element-type 'u64)))
+          'simple-vector)
+  "Registers to start from: 16 of edges, then random ones")
+
+(let ((t0 (get-internal-real-time)) (bits '()) (state '()) (extra '()) (missing '()) (changing '()) (optional '()))
+  (flet ((judge (chunk)                 ; at most four pages of words, each run on its own
+           (apply #'code 0 chunk)
+           (set-pgd)
+           (dotimes (round 18)
+             (let ((set (svref *sets* round)))
+               (set-regs set)
+               (loop for w in chunk for at from +code-va+ by 4 for i from 0 for v = (+ 36 (* 2 (logand w 31)))
+                     do (when (and (>= round 16) (zerop (logand i 15))) (set-regs (setf set (svref *sets* (+ 16 (rnd 64))))))
+                        (setf (m32 (+ +regs+ 268)) 0 (m32 (+ +regs+ 272)) 0 (pc) at)
+                        (let ((runs (/= (run **kwemu** 1) *illegal*)) (kind (simd-kind w)))
+                          (cond ((and kind (not runs)) (pushnew w extra))
+                                ((and kind (not-translated-p w)) (pushnew w optional))
+                                ((and runs (not kind) (not (not-translated-p w))) (pushnew w missing))
+                                ((and (eq kind :bits) (/= 0 (m32 (+ +regs+ 272)))) (pushnew w changing)))
+                          (when (= round 0) (case kind (:bits (push w bits)) (:state (push w state)))))
+                        ;; What it wrote, as it was
+                        (loop for k in (list v (1+ v)) do (setf (m64 (+ +regs+ (* 8 k))) (aref (the regs set) k)))))))
+         (word (i) (logior #x0e000000 (ash (ldb (byte 3 15) i) 28) (ash (ldb (byte 15 0) i) 10) (rnd 1024)))
+         (none (what words) (check (format nil "~a~@[: ~{~8,'0x~^ ~}~]" what (subseq words 0 (min 8 (length words)))) (null words))))
+    (reset-maps)
+    ;; Bits 30, 29, 28, 24 and 23-10; not those of scalar floating point
+    (loop for from below (ash 1 18) by 4096
+          do (judge (loop for i from from below (+ from 4096) for w = (word i)
+                          unless (and (logbitp 28 w) (not (logbitp 30 w))) collect w)))
+    (none "no AdvSIMD word is translated that kwemu refuses" extra)
+    (none "nor one that the kernel can turn off" optional)
+    (none "every other AdvSIMD word kwemu runs is translated" missing)
+    (none "no AdvSIMD word thought to leave FPSR alone changes it" changing)
+    (none "no word with bit 31 is taken for AdvSIMD"
+          (loop for i below (ash 1 18) for w = (logior (word i) (ash 1 31)) when (simd-kind w) collect w)))
+  ;; An instruction that needs FPCR or FPSR in a block that has another gets them even if it is not known to need them, and
+  ;; the other hides its flags: those that need them go one by one, the others among themselves
+  (let ((n (+ (length bits) (length state))) (wrong '()) (left '()) (runs 0)
+        (a (make-array 100 :element-type 'u64)) (b (make-array 100 :element-type 'u64)))
+    (flet ((try (words)
+             (apply #'code 0 (append words (list +svc+)))
+             (set-pgd)
+             (hot)
+             (loop for k in (append (loop for i below 16 collect i) (loop repeat 8 collect (+ 16 (rnd 64))))
+                   do (flet ((outcome (fn to)
+                               (set-regs (svref *sets* k))
+                               (setf (m32 (+ +regs+ 268)) (ash (logand runs 31) 22)) ; every FPCR in turn
+                               (prog1 (run fn 100) (copy-regs to))))
+                        (let* ((ev (outcome **kwemu** a)) (native (getf (direct-stats) :native)))
+                          (unless (and (= ev (outcome #'direct-run b)) (null (mismatch a b))) (pushnew (first words) wrong))
+                          (when (<= (- (getf (direct-stats) :native) native) (length words)) (pushnew (first words) left))
+                          (incf runs))))))
+      (dolist (w state) (try (list w)))
+      (loop while bits do (try (loop repeat 5 while bits collect (pop bits)))))
+    (check (format nil "all ~d AdvSIMD words translated as kwemu, in ~d runs~@[; not the blocks of ~{~8,'0x~^ ~}~]" n runs (subseq wrong 0 (min 8 (length wrong))))
+           (and (= n 39475) (null wrong)))
+    (check (format nil "and none of it by kwemu~@[; the blocks of ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left)))
+  (format t "~&     ~,1f s~%" (/ (- (get-internal-real-time) t0) 1e6)))
 
 ;;; ---- What changes under a translation ----
 
