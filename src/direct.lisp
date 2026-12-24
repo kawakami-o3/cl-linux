@@ -10,6 +10,8 @@
 (defvar *direct-saved* nil "The kernel's functions replaced for the current boot: (symbol function ours)")
 (defparameter *direct-code-bytes* (* 64 1024 1024) "The code area. Full, it is emptied and filled anew")
 
+(defparameter *direct-links* +max-links+ "Slots for links. Taken, all starts over too")
+
 (defconstant +page+ 4096)
 (defconstant +threshold+ 4 "A block is translated the fourth time it is needed")
 (defconstant +max-pages+ 8192 "Pages with translations, at most (12 KB of Lisp's heap each): then all start over")
@@ -55,7 +57,7 @@
   (checked 0 :type fixnum))             ; the count of flushes the page was last compared at
 
 (declaim (type sb-sys:system-area-pointer **st** **code**)
-         (type fixnum **flushes** **code-pos** **stubs-end** **entry**)
+         (type u64 **link-near** **link-far**) (type fixnum **flushes** **code-pos** **stubs-end** **entry**)
          (type simple-vector **pages**) (type (simple-array (unsigned-byte 8) (*)) **entries**)
          (type (simple-array bit (65536)) **cached**) (type (simple-array u64 (*)) **stats**)
          (type (simple-array fixnum (1024)) **fetch-vpn** **fetch-lin** **fetch-flushes**)
@@ -66,6 +68,8 @@
 (sb-ext:defglobal **code-pos** 0)       ; the first free word
 (sb-ext:defglobal **stubs-end** 0)
 (sb-ext:defglobal **entry** 0)          ; the host address of emit-entry's code
+(sb-ext:defglobal **link-near** 0)      ; host addresses of what a link's slot holds at first, to its own page or another
+(sb-ext:defglobal **link-far** 0)
 (sb-ext:defglobal **ram** 0)
 (sb-ext:defglobal **flushes** 0)        ; counts the kernel's TLB flushes
 (sb-ext:defglobal **pages** (vector))   ; guest page -> its code-page or nil
@@ -128,6 +132,8 @@
           **stub-exit** (stub #'emit-exit)
           **stub-dispatch** (stub #'emit-dispatch)
           **stub-fp-load** (stub #'emit-fp-load)
+          **link-near** (+ (sb-sys:sap-int **code**) (* 4 (stub (lambda () (emit-dispatch :near)))))
+          **link-far** (+ (sb-sys:sap-int **code**) (* 4 (stub (lambda () (emit-dispatch :far)))))
           **stubs-end** **code-pos**)))
 
 ;;; ---- The caches of translated code: the TLB and the jump cache ----
@@ -140,7 +146,11 @@
           do (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0))))
 
 (defun new-epoch ()
-  "Empty the jump cache: no entry of an older epoch matches. After 2^16 the tags would come round."
+  "Empty the jump cache: no entry of an older epoch matches. After 2^16 the tags would come round. The links made
+   through it to other pages go too."
+  (dotimes (i (the (integer 0 #.(ash 1 +linked-bits+)) (st64 +misc-linked+)))
+    (setf (sb-sys:sap-ref-64 (sb-sys:int-sap (st64 (+ +linked+ (* 8 i)))) 0) **link-far**))
+  (setf (st64 +misc-linked+) 0)
   (let ((e (u64 (+ (st64 +misc-epoch+) (ash 1 48)))))
     (setf (st64 +misc-epoch+) e)
     (when (= e 0) (clear-jump)))
@@ -300,7 +310,9 @@
 (defun make-block (lin pc)
   (declare (type index lin) (type u64 pc))
   ;; A block of 64 instructions takes less than the 8192 words of **w**
-  (when (or (> (* 4 (+ **code-pos** 8192)) *direct-code-bytes*) (>= **npages** +max-pages+)) (reset-code))
+  (when (or (> (* 4 (+ **code-pos** 8192)) *direct-code-bytes*) (>= **npages** +max-pages+)
+            (> (+ **nlinks** +max-block+ 1) *direct-links*))
+    (reset-code))
   ;; The kernel may have written into the page since the copy was taken (more code read into it), with no flush. All of
   ;; a page's blocks must come from the one copy they are compared by
   (let ((p (page-at lin)))
@@ -318,12 +330,23 @@
              (code (if (plusp n) (install-code **pos**) 0))
              (skip (if (plusp n) 0 (kwemu-stretch pc (- 1024 i) #'word)))
              (b (make-code-block pc n skip code (svref (cp-blocks p) i))))
+        (when (plusp n) (take-links pc))
         (count-direct :blocks)
         (setf (svref (cp-blocks p) i) b)
         (push b (cp-list p))
         (incf (cp-count p))
         (when (plusp n) (cache-block b))
         b))))
+
+(defun take-links (pc)
+  "Give the links of the block just translated their slots, not linked yet."
+  (declare (type u64 pc))
+  (dolist (to (reverse (the list **links**)))
+    (declare (type u64 to))
+    (let ((slot (+ +links+ (* 16 **nlinks**))))
+      (setf (st64 (+ slot 8)) to
+            (st64 slot) (if (same-page-p to pc) **link-near** **link-far**))
+      (incf **nlinks**))))
 
 (defun kwemu-stretch (pc count word)
   "How many instructions from pc on kwemu runs at once: those without a translation, up to one that may store. One that
@@ -337,13 +360,13 @@
         finally (return k)))
 
 (defun reset-code ()
-  "The code area is full: start over."
+  "The code area is full: start over. It is taken for free last, when nothing leads to what is there."
   (count-direct :resets)
-  (setf **code-pos** **stubs-end**)
   (fill **pages** nil)
   (setf **npages** 0)
   (clear-jump)
-  (new-epoch))
+  (new-epoch)
+  (setf **code-pos** **stubs-end** **nlinks** 0))
 
 ;;; ---- What kwemu runs ----
 
@@ -626,7 +649,7 @@
     (let ((functions (loop for (name . wrap) in (direct-hooks) collect (cons (kernel-function-index name) wrap))))
       (let ((map (lambda (bytes) (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write)
                                                 (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
-            (state-bytes (+ +host-page+ +jump+ (ash 16 +jump-bits+))))
+            (state-bytes (+ +host-page+ +state-end+)))
         ;; The areas are the process's: a saved core has none (forget-direct-areas)
         (when (= 0 (sb-sys:sap-int **code**))
           (let ((state (funcall map state-bytes)))
@@ -634,7 +657,7 @@
                   **st** (sb-sys:sap+ state +host-page+)))))
       (install-stubs-code)
       (setf **ram** *ram-bytes* **pages** (make-array (ceiling *ram-bytes* +page+) :initial-element nil)
-            **npages** 0
+            **npages** 0 **nlinks** 0 (st64 +misc-linked+) 0
             **nfilled** 129 (st64 +misc-epoch+) 0 (st64 +misc-fp+) 0 (st64 +misc-zero+) 0)
       (fill **entries** 0)
       (fill **stats** 0)

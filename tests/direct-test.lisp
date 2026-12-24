@@ -262,6 +262,25 @@
                  (incf wrong))))
     (incf bad wrong)
     (check (format nil "~d of ~d blocks of random instructions as kwemu" (- n wrong) n) (zerop wrong)))
+  ;; Short blocks over three pages, that go to each other
+  (let ((n (ceiling cases 4)) (wrong 0) (places '(0 6 12 1018 1024 1030 2040 2048 2054)))
+    (loop repeat n
+          do (let ((blocks (loop for at in places
+                                 collect (append (loop repeat (rnd 4) collect (random-word (find (pick '(add-register logical-immediate load-store-9 conditional-select)) *forms* :key #'third)))
+                                                 (list +svc+)))))
+               (loop for block in blocks for at in places
+                     for k = (+ at (1- (length block)))
+                     do (flet ((branch (kinds) (let ((off (- (pick places) k)))
+                                                 (ecase (pick kinds)
+                                                   (b (logior #x14000000 (ldb (byte 26 0) off))) (bl (logior #x94000000 (ldb (byte 26 0) off)))
+                                                   (b.cond (logior #x54000000 (ash (ldb (byte 19 0) off) 5) (rnd 16)))
+                                                   (cbz (logior #x34000000 (ash (rnd 2) 31) (ash (rnd 2) 24) (ash (ldb (byte 19 0) off) 5) (rnd 32)))
+                                                   (svc +svc+)))))
+                          (setf (first (last block)) (branch '(b b.cond cbz bl)))
+                          (apply #'code (* 4 at) (append block (list (if (zerop (rnd 20)) +svc+ (let ((k (1+ k))) (logior #x14000000 (ldb (byte 26 0) (- (pick places) k))))))))))
+               (unless (compare (first blocks) (1+ (rnd 400))) (incf wrong))))
+    (incf bad wrong)
+    (check (format nil "~d of ~d webs of linked blocks as kwemu" (- n wrong) n) (zerop wrong)))
   ;; Exclusives in pairs that mostly fit, with others between, at addresses that are mostly right; also changing between
   ;; kwemu and translated code at any place
   (let ((n (ceiling cases 2)) (wrong 0) (*aligned* t) (stored 0) (failed 0))
@@ -446,7 +465,8 @@
   (check "a page's write entry in the second way goes when it is first translated" (= (reg 7) 2)))
 
 (clean)
-(code 0 #x91000421 #x14000002 0 #x91000421 +svc+) ; two blocks: the second is found by dispatch
+(code 0 #x91000421 #xd61f0040 0 #x91000421 +svc+) ; ADD x1, x1, #1; BR x2: the second block is found by dispatch
+(setf (reg 2) (+ +code-va+ 12))
 (check "the jump cache over 2^16 epochs"
        (loop for i below 70000 do (new-epoch)
              always (or (/= 0 (mod i 16)) (progn (setf (reg 1) 0) (go-at +code-va+) (= (reg 1) 2)))))
@@ -474,6 +494,162 @@
              always (let ((a (progn (setf (pc) pc) (list (run **kwemu** 5) (pc) (m64 (+ *cpu* 48))))))
                       (setf (pc) pc)
                       (equal a (list (direct 5) (pc) (m64 (+ *cpu* 48)))))))
+
+;;; ---- Links between blocks ----
+
+(defun b (from to) (logior #x14000000 (ldb (byte 26 0) (ash (- to from) -2))))
+(defun slots () "The links' slots that go to a block" (loop for i below **nlinks** for a = (+ +links+ (* 16 i))
+                                                            unless (member (st64 a) (list **link-near** **link-far**)) collect a))
+(defun noted () (loop for i below (st64 +misc-linked+) collect (- (st64 (+ +linked+ (* 8 i))) (sb-sys:sap-int **st**))))
+(loop for (name other) in '(("of one page" #x40) ("of two pages" #x1000))
+      do (clean)
+         (reset-code)
+         (code 0 #x91000421 (b 4 other))        ; ADD x1, x1, #1; B
+         (code other #x91000421 (b (+ other 4) 0))
+         (let ((lookups (stat :lookups)))
+           (go-at +code-va+ 60000)
+           (check (format nil "two blocks ~a that go to each other are linked" name)
+                  (and (= (reg 1) 30000) (= 2 (length (slots))) (<= (- (stat :lookups) lookups) 2)
+                       (= (length (noted)) (if (= other #x40) 0 2)))))
+         (check "the budget ends exactly" (loop for n from 1 to 50 always (progn (setf (reg 1) 0) (go-at +code-va+ n) (= (reg 1) (ceiling n 2)))))
+         (setf (m64 (+ *cpu* 16)) +irq+ (m32 +irq+) 0 (reg 1) 0)
+         (let ((th (sb-thread:make-thread (lambda () (sleep 0.05) (setf (m32 +irq+) 1)))) (budget (ash 1 33)))
+           (check "and they see the interrupt word" (= (go-at +code-va+ budget) +ev-interrupt+))
+           (sb-thread:join-thread th)
+           (check "between two instructions, all counted" (= (- budget (m64 (+ *cpu* 24))) (- (* 2 (reg 1)) (if (= (logand (pc) 4) 0) 0 1))))))
+
+(clean)
+(code 0 (b 0 #x1000))
+(code #x1000 (mov 3 1) +svc+)
+(code #x2000 (mov 3 2) +svc+)
+(flet ((go-twice () (setf (reg 3) 0) (go-at +code-va+) (go-at +code-va+) (reg 3))
+       (target (page) (map-page (+ +code-va+ #x1000) (+ +code-lin+ page) +rx+)))
+  (check "a link to another page" (and (= (go-twice) 1) (= (length (noted)) 1)))
+  (target #x2000)
+  (flush-page (+ +code-va+ #x1000))
+  (check "goes when that page is mapped anew" (= (go-twice) 2))
+  (target #x1000)
+  (set-pgd)
+  (check "with the page tables" (= (go-twice) 1))
+  (code #x1000 (mov 3 3))
+  (flush-page (+ +code-va+ #x1000))
+  (check "when the kernel changes the page" (= (go-twice) 3))
+  (target 0) (map-page (+ +code-va+ #x1000) 0 0)
+  (flush-page (+ +code-va+ #x1000))
+  (check "and when there is none" (and (/= (go-at +code-va+) +ev-syscall+) (= (pc) (+ +code-va+ #x1000)))))
+
+(loop for (name target) in '(("another page" #x1000) ("its page" #x40))
+      do (clean)
+         (map-page +data-va+ (+ +code-lin+ (logandc2 target 4095)) +rw+)
+         (code 0 #xb9000041 (b 4 target))       ; STR w1, [x2]
+         (code target (mov 3 1) +svc+)
+         (setf (reg 1) (mov 3 1) (reg 2) (+ +data-va+ (logand target 4095)))
+         (go-at +code-va+) (go-at +code-va+)
+         (setf (reg 1) (mov 3 2))
+         (go-at +code-va+)
+         (check (format nil "a store just before a link, into the code it goes to, in ~a" name) (= (reg 3) 2)))
+
+(clean)
+(code 0 (b 0 #x40))
+(code #x40 (mov 3 1) +svc+)
+(code #x1000 (b 0 #x40))
+(code #x1040 (mov 3 2) +svc+)
+(flet ((through (page) (map-page +code-va+ (+ +code-lin+ page) +rx+) (flush-page +code-va+) (go-at +code-va+) (go-at +code-va+) (reg 3)))
+  (check "links within a page, of two pages mapped at one address in turn" (equal (list 1 2 1 2) (mapcar #'through '(0 #x1000 0 #x1000))))
+  (let ((linked (slots)))
+    (through 0)
+    (check "stay over a flush" (and (= (length linked) 2) (equal linked (slots)))))
+  (code #x40 (mov 3 5))
+  (check "but not over a change" (= (through 0) 5)))
+
+(clean)                                 ; four pages, each instruction a block that goes to the next page: 4095 links
+(reset-code)
+(dotimes (page 4)
+  (dotimes (i 1024)
+    (let ((at (+ (* 4096 page) (* 4 i)))) (code at (if (= at #x3ffc) +svc+ (b at (if (= page 3) (+ (* 4 i) 4) (+ at 4096))))))))
+(let ((other (+ +code-va+ (* 16 4096))))        ; and once more at another address
+  (dotimes (i 4) (map-page (+ other (* i 4096)) (+ +code-lin+ (* i 4096)) +rx+))
+  (loop for pc in (list +code-va+ other) do (loop repeat 6 do (go-at pc 5000)))
+  (check "more links to other pages than can be noted"
+         (and (= (pc) (+ other #x4000)) (= (st64 +misc-linked+) (ash 1 +linked-bits+) (length (slots))) (null (set-exclusive-or (slots) (noted)))))
+  (map-page (+ other #x1000) (+ +data-lin+ 0) +rx+)
+  (dotimes (i 1024) (setf (m32 (+ +data-lin+ (* 4 i))) +svc+))
+  (flush-page (+ other #x1000))
+  (check "are all undone" (null (slots)))
+  (go-at other 5000)
+  (check "and the guest goes on right" (= (pc) (+ other #x1004))))
+
+(clean)                                 ; the page linked to is at two addresses, and its own links too
+(code 0 (b 0 #x1000))
+(code #x1000 (b #x1000 #x1040))
+(code #x1040 (mov 3 1) +svc+)
+(let ((other (+ +code-va+ (* 16 4096))))
+  (dotimes (i 2) (map-page (+ other (* i 4096)) (+ +code-lin+ (* i 4096)) +rx+))
+  (flet ((both () (loop for pc in (list +code-va+ other) do (setf (reg 3) 0) (go-at pc) (go-at pc) collect (reg 3))))
+    (let ((first (both)))
+      (code #x1040 (mov 3 2))
+      (flush-page (+ other #x1000))     ; the kernel flushes each address at which it is mapped
+      (flush-page (+ +code-va+ #x1000))
+      (check "links to a page mapped at two addresses, before and after a change" (equal (list first (both)) '((1 1) (2 2)))))
+    (code #x1040 (mov 3 3))
+    (map-page (+ other #x1000) 0 0)
+    (flush-page (+ other #x1000))
+    (map-page (+ +code-va+ #x1000) 0 0)
+    (flush-page (+ +code-va+ #x1000))
+    (map-page (+ +code-va+ #x1000) (+ +code-lin+ #x1000) +rx+)
+    (go-at +code-va+)
+    (check "and when one of them is gone" (and (= (reg 3) 3) (/= (go-at other) +ev-syscall+)))))
+
+;; A branch over 2^48: with the epoch in its bits, the tag of such a pc is that of a block of an older epoch
+(clean)
+(let ((high (- (ash 1 48) 4096)) (seen '()))
+  (map-page high (+ +code-lin+ #x1000) +rx+)
+  (code 0 (mov 3 1) +svc+)
+  (code #x1000 (b 0 (+ 4096 +code-va+)))
+  (loop repeat 4
+        do (go-at +code-va+)            ; in the jump cache
+           (set-pgd)
+           (setf (reg 3) 0)
+           (loop repeat 2 do (push (list (/= (go-at high) +ev-syscall+) (reg 3) (= (pc) (+ (ash 1 48) +code-va+))) seen)))
+  (check "a branch to 2^48 or more goes nowhere" (and (= (length seen) 8) (every (lambda (s) (equal s '(t 0 t))) seen))))
+
+(clean)
+(reset-code)
+(let ((*direct-links* 300) (resets (stat :resets)) (wrong 0))
+  (loop for i below 300
+        do (code 0 (mov 1 i) #xb4000062 (b 8 #x1000) 0 (mov 5 i) (b 20 #x1000)) ; CBZ x2 over the B
+           (code #x1000 +svc+)
+           (flush-page +code-va+)
+           (loop for x2 in '(0 1 0 1) do (setf (reg 5) 70000 (reg 2) x2) (go-at +code-va+)
+                 (unless (and (= (reg 1) i) (= (pc) (+ +code-va+ #x1004))) (incf wrong))))
+  (check "links are bounded" (and (> (stat :resets) (1+ resets)) (= wrong 0) (<= **nlinks** 300))))
+
+;; Thrown out of at any moment of linking: no link that a new epoch would leave
+(clean)
+(reset-code)
+(dotimes (i 200) (code (* 4 i) (b (* 4 i) (+ (* 4 i) 4096))) (code (+ 4096 (* 4 i)) (b (+ 4096 (* 4 i)) (if (= i 199) 0 (* 4 (1+ i))))))
+(loop repeat 6 do (go-at +code-va+ 400))
+(let ((me sb-thread:*current-thread*) (thrown 0) (wrong 0) (n 500))
+  (loop repeat n
+        do (let* ((ready nil)
+                  (th (sb-thread:make-thread
+                       (lambda ()
+                         (loop until ready)
+                         (let ((until (+ (get-internal-real-time) (rnd 200)))) (loop while (< (get-internal-real-time) until)))
+                         (sb-thread:interrupt-thread me (lambda () (throw 'out :thrown)))))))
+             (setf (pc) +code-va+)
+             (when (eq :thrown (catch 'out
+                                 (setf ready t)
+                                 (loop (dolist (p (list (page-at +code-lin+) (page-at (+ +code-lin+ 4096))))
+                                         (new-epoch)
+                                         (dolist (b (cp-list p)) (cache-block b)))
+                                       (setf (pc) +code-va+)
+                                       (run #'direct-run 400))))
+               (incf thrown))
+             (sb-thread:join-thread th)
+             (when (set-difference (slots) (noted)) (incf wrong))))
+  (new-epoch)
+  (check (format nil "a throw leaves no link that is not noted (~d of ~d thrown)" thrown n) (and (= thrown n) (= wrong 0) (null (slots)))))
 
 ;;; ---- Exclusives ----
 
@@ -627,10 +803,13 @@
 (let ((*direct-code-bytes* (* 4 (+ **code-pos** 8192 2000))) (resets (stat :resets)) (wrong 0))
   (loop repeat 1000
         do (let ((n (rnd 65536)))
-             (code 0 (mov 1 n) #x91000421 +svc+)
+             (code 0 (mov 1 n) #x91000421 (b 8 #x40))
+             (code #x40 (b #x40 #x1000))
+             (code #x1000 +svc+)
              (flush-page +code-va+)
              (setf (reg 1) 0)
              (go-at +code-va+)
+             (go-at +code-va+)          ; linked
              (unless (= (reg 1) (1+ n)) (incf wrong))))
   (check "the code area is emptied when it is full, and the guest goes on" (and (> (stat :resets) (1+ resets)) (zerop wrong))))
 
@@ -658,6 +837,7 @@
 
 (setf *direct* t)
 (start-direct)
+(check "one started after another has none of its links" (and (= 0 **nlinks** (st64 +misc-linked+)) (> **code-pos** 0)))
 (let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
   (setf (fdefinition name) other)       ; as another kernel loaded since
   (stop-direct)
