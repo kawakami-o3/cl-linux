@@ -32,10 +32,10 @@ after four others, for `:jit t` once it had nothing left to compile.
 
 | Command | none | `:jit t`, first | `:jit t`, later | `:direct`, first | `:direct`, later |
 |---|---|---|---|---|---|
-| A shell loop, 5,000 times round | 0.59 | 1.12 | 0.33 | 0.03 | 0.03 |
-| `seq 1 20000 \| sort -r` | 0.95 | 1.50 | 0.48 | 0.21 | 0.06 |
-| `sha256sum` of 1 MB | 0.27 | 0.49 | 0.04 | 0.02 | 0.02 |
-| `seq 1 20000 \| gzip \| gzip -d \| md5sum` | 0.34 | 0.62 | 0.28 | 0.03 | 0.02 |
+| A shell loop, 5,000 times round | 0.59 | 0.94 | 0.32 | 0.03 | 0.03 |
+| `seq 1 20000 \| sort -r` | 0.95 | 1.78 | 0.51 | 0.21 | 0.06 |
+| `sha256sum` of 1 MB | 0.27 | 0.27 | 0.04 | 0.02 | 0.02 |
+| `seq 1 20000 \| gzip \| gzip -d \| md5sum` | 0.34 | 0.58 | 0.25 | 0.03 | 0.02 |
 
 Booting took 0.05 s without a JIT, 0.19 s with `:jit t` and 0.14 s with `:jit :direct`. A command that does next to
 nothing (`true`) takes 1 to 2 ms with any.
