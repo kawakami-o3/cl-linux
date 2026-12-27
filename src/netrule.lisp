@@ -1,5 +1,5 @@
 ;;;; Where a machine's guest may connect to (go-linux's internal/netrule, and the part of internal/egress that remembers
-;;;; names). Nothing asks these functions yet: the network that will is still being built.
+;;;; names). Only lookups are asked about yet (dns.lisp): nothing connects.
 ;;;;
 ;;;; A network says it with two rules, each a list of patterns or a predicate in Lisp: allow, and private, which an address of
 ;;;; an internal network needs besides. They are asked twice: when the guest looks a name up, and when it connects to an
@@ -175,15 +175,15 @@
   "What a guest may reach. allow is a list of patterns (destination-matches-p), a predicate of a destination, t for anything, or
    nil for nothing. Addresses of internal networks are refused whatever allow says, unless private, of the same forms, permits
    them too: for all that allow permits, so private t lets whoever answers for a name that is allowed lead the guest to any of
-   them. Some are refused whatever both say: *never-remote*."
+   them. Some are refused whatever both say: the guest's own network, loopback, multicast (remote-ip-p)."
   (%make-network (read-rule :allow allow) (read-rule :private private)))
+
+(defun as-network (x)
+  "The network that x stands for: one of make-network, nil for none, or what its allow takes."
+  (if (or (null x) (network-p x)) x (make-network :allow x)))
 
 (defun ip-range (pattern) (rest (read-pattern pattern)))
 (defun in-ranges-p (ip ranges) (loop for (first last) in ranges thereis (<= first ip last)))
-
-(defparameter *never-remote*
-  (mapcar #'ip-range '("0.0.0.0/8" "10.0.2.0/24" "127.0.0.0/8" "224.0.0.0/3"))
-  "No rule opens these: \"this host\", the guest's own network, the guest's loopback, multicast, reserved, broadcast.")
 
 (defparameter *private-ranges*
   (mapcar #'ip-range '("10.0.0.0/8" "100.64.0.0/10" ; internal in many clouds
@@ -203,7 +203,7 @@
   "The rules that must all permit d, or :never."
   (let ((ip (destination-ip d)))
     (cond ((null ip) (list (network-allow network)))
-          ((in-ranges-p ip *never-remote*) :never)
+          ((not (remote-ip-p ip)) :never)
           ((or (in-ranges-p ip *private-ranges*) (member ip own)) (list (network-allow network) (network-private network)))
           (t (list (network-allow network))))))
 

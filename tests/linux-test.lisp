@@ -2154,7 +2154,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (defparameter *address* "ip -4 -o addr show dev eth0 | sed 's/.*inet \\([^ ]*\\).*/\\1/'")
 
 (deftest test-network-is-configured-and-pings "net"
-  (let ((*network* t))
+  (let ((*network* (make-network)))
     (with-test-machine (m)
       (check "the address" (string= (output m *address*) (nl "10.0.2.15/24")))
       (check "the route" (search "default via 10.0.2.2 dev eth0" (output m "ip route")))
@@ -2168,12 +2168,81 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                  /^Icmp:/ { for (i in n) if (n[i] == \"InDestUnreachs\") print \"unreachable\", $i }' /proc/net/snmp")))
                (and (search "0 packets received" r) (search (nl "unreachable 1") r)))))))
 
+(defvar *asked* nil "The names a test's resolver was asked for, on threads of the pool")
+(defvar *asked-lock* (sb-thread:make-mutex))
+(defun network-threads () (count "network" (sb-thread:list-all-threads) :key #'sb-thread:thread-name :test #'equal))
+(defun wait-for (seconds test)
+  (loop repeat (* 100 seconds) do (let ((v (funcall test))) (when v (return v))) (sleep 0.01)))
+
+(deftest test-guest-looks-names-up "net"
+  (let* ((asked nil)
+         (*resolve-host* (lambda (name) (sb-thread:with-mutex (*asked-lock*) (push name *asked*))
+                           (cond ((string= name "two.example.com") (list #x5db8d822 #xcb007107))
+                                 ((string= name "broken.example.com") (error "no server")))))
+         (*network* '("*.example.com" "*.internal.test")))
+    (setf *asked* nil)
+    (with-test-machine (m)
+      (flet ((nslookup (name) (output m (format nil "nslookup ~a 2>&1; echo status $?" name))))
+        (let ((r (nslookup "TWO.example.com")))
+          (check "a name that is allowed" (and (search "93.184.216.34" r) (search "203.0.113.7" r) (search (nl "status 0") r))))
+        (check "one that does not exist" (search "NXDOMAIN" (nslookup "none.example.com")))
+        (check "one that is not allowed looks the same" (search "NXDOMAIN" (nslookup "secret.test")))
+        (check "the host's resolver failed" (search "SERVFAIL" (nslookup "broken.example.com")))
+        (check "through the C library"
+               (let ((r (output m "ping -c 1 -W 1 two.example.com 2>&1; ping -c 1 -W 1 secret.test 2>&1; true")))
+                 (and (or (search "(93.184.216.34)" r) (search "(203.0.113.7)" r)) (search "bad address 'secret.test'" r)))))
+      (setf asked (remove-duplicates *asked* :test #'string=))
+      (check "the host was asked for the allowed names alone"
+             (equal (sort asked #'string<) '("broken.example.com" "none.example.com" "two.example.com")))
+      (check "their addresses are known by them" (equal (address-names (net-resolved *net*) #xcb007107) '("two.example.com")))
+      (check "one thread carries it" (= (network-threads) 1)))
+    (check "which ends with the machine" (and (zerop (network-threads)) (null *net*)))))
+
+(deftest test-network-ends-while-a-lookup-waits "net"
+  (let* ((gate (sb-thread:make-semaphore)) (reached (sb-thread:make-semaphore)) (done (sb-thread:make-semaphore))
+         (*network* t)
+         (m (let ((*resolve-host* (lambda (name) (declare (ignore name)) (sb-thread:signal-semaphore reached) (sb-thread:wait-on-semaphore gate)
+                                    (sb-thread:signal-semaphore done) (list 1))))
+              (boot-machine)))
+         (net *net*))
+    (cmd-start (machine-command m "nslookup" "slow.test"))
+    (check "the lookup is under way" (sb-thread:wait-on-semaphore reached :timeout 30))
+    (let ((start (now-seconds)))
+      (machine-close m)
+      (check "the machine closes without waiting for it" (< (- (now-seconds) start) 4)))
+    (let ((*resolve-host* (lambda (name) (declare (ignore name)) (list #x5db8d822))))
+      (with-test-machine (m)
+        (sb-thread:signal-semaphore gate 10)
+        (check "the lookup ends once the next machine runs" (sb-thread:wait-on-semaphore done :timeout 30))
+        (check "which it does not reach" (search "93.184.216.34" (output m "nslookup slow.test")))
+        (check "nor the ended one" (and (null (net-in net)) (not (eq net *net*))))))))
+
+(deftest test-network-ends-with-a-machine-that-ends-itself "net"
+  (let* ((*network* (make-network)) (m (boot-machine)) (net *net*))
+    (failure (machine-exec m '("sh" "-c" "poweroff -f") :timeout 60))
+    (check "the machine stops" (wait-for 30 (lambda () (machine-stopped-p m))))
+    (check "and its network, without machine-close" (wait-for 10 (lambda () (zerop (network-threads)))))
+    (check "which leaves no pipe" (null (net-wake-in net)))
+    (machine-close m)
+    (check "machine-close clears it" (null *net*))))
+
+(deftest test-bad-network-boots-nothing "net"
+  (let ((before *current-machine*))
+    (check "a bad pattern" (let ((*network* '("*."))) (typep (failure (new-machine)) 'linux-error)))
+    (check "no thread to be had"
+           (let ((*network* (make-network)))
+             (sb-int:encapsulate 'net-start 'test (lambda (f net) (declare (ignore f net)) (error "no thread")))
+             (unwind-protect (let ((e (failure (new-machine)))) (and (typep e 'linux-error) (search "linux: network: no thread" (princ-to-string e))))
+               (sb-int:unencapsulate 'net-start 'test))))
+    (check "no machine is left that seems to run" (and (eq before *current-machine*) (null *net*))))
+  (with-test-machine (m) (check "the next one starts" (string= (output m "echo ok") (nl "ok")))))
+
 (deftest test-no-network-unless-asked-for "net"
   (with-test-machine (m)
     (check "lo alone" (string= (output m "ls /sys/class/net") (nl "lo")))))
 
 (deftest test-network-gets-a-second-round-of-dhcp "net"
-  (let ((*network* t) (image (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
+  (let ((*network* (make-network)) (image (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (loop for (what args) in `(("the base system" ())
                                ;; Its boot configures the network another way, and tells no one of a failure
                                ,@(when (and image (plusp (length image))) `(("a distribution" (:image ,image)))))

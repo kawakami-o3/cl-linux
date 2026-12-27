@@ -6,11 +6,12 @@
 ;;;;   10.0.2.3      DNS server
 ;;;;   10.0.2.15     the guest (handed out by DHCP)
 ;;;;
-;;;; It answers ARP, DHCP, and pings of the gateway and the DNS server. Nothing leaves the host yet, and there is no way to
-;;;; ask for a network in the public API: *network* (linux.lisp) turns it on for the tests.
+;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp). No packet of the guest leaves the host yet,
+;;;; and there is no way to ask for a network in the public API: *network* (linux.lisp) turns it on for the tests.
 ;;;;
-;;;; Two layers. net-handle takes a frame of the guest and returns the frames that answer it: it touches neither the guest's
-;;;; memory nor the interrupts. The device (net-dev-*, the kernel's imports) moves frames between it and the guest.
+;;;; Two layers. net-handle, on the network's thread (netloop.lisp), takes a frame of the guest and returns the frames
+;;;; that answer it at once; later answers go to net-deliver. It does not touch the guest's memory. The device (net-dev-*,
+;;;; the kernel's imports) moves frames between it and the guest.
 ;;;; Nothing in a frame is to be trusted: every length is checked before what it covers is read.
 (in-package :cl-linux)
 
@@ -38,11 +39,27 @@
 (defparameter *gateway-mac* (mac-octets #x52 #x55 #x0a #x00 #x02 #x02))
 (defparameter *broadcast-mac* (mac-octets 255 255 255 255 255 255))
 
+(defvar *resolve-host* 'resolve-host
+  "What a new network asks for the addresses of a name: it returns a list of them (integers), nil if there is no such name, or
+   fails. The tests put their own here.")
+
 (defstruct net
-  ;; Only the thread that handles the guest's frames touches these
+  (rules (make-network) :read-only t)   ; where the guest may go (netrule.lisp)
+  (resolve *resolve-host* :read-only t)
+  ;; Only the network's thread touches these
   (mac *guest-mac*)                     ; where frames for the guest go, as it last showed it
   (ip-id 0)
-  (faults 0)                            ; frames whose handling failed
+  (faults 0)                            ; frames, and answers of other threads, whose handling failed
+  (lookups (make-hash-table :test 'equal)) ; the lookups under way by name (dns.lisp)
+  (asking 0) (resolving 0)              ; how many wait for the user's predicate, and for the host's resolver
+  (resolved (make-resolved))            ; the names of the addresses the guest was given
+  ;; What waits for that thread, latest first; any thread, under the lock (netloop.lisp)
+  (in-lock (sb-thread:make-mutex :name "net from guest"))
+  (in nil) (in-bytes 0)
+  (wake-in nil) (wake-out nil)          ; a pipe, once the thread is started
+  (woken nil)                           ; whether it holds a byte
+  (halted nil)
+  (thread nil)
   ;; Frames the kernel has not taken yet, oldest first; any thread, under the lock
   (lock (sb-thread:make-mutex :name "net to guest"))
   (to-guest nil) (tail nil) (count 0))
@@ -176,8 +193,11 @@
 (defun handle-udp (net f l4 end)
   (when (>= (- end l4) 8)
     (let ((data (+ l4 8)) (data-end (min end (+ l4 (max 8 (be16 f (+ l4 4)))))))
-      (when (= (be16 f (+ l4 2)) 67)
-        (handle-dhcp net f data data-end)))))
+      (case (be16 f (+ l4 2))
+        (67 (handle-dhcp net f data data-end))
+        (53 (let ((to (be32 f 30)))
+              (when (or (= to +dns-ip+) (= to +gateway-ip+))
+                (handle-dns net f data data-end (be32 f 26) (be16 f l4) to))))))))
 
 (defconstant +dhcp-magic+ #x63825363)
 
@@ -247,16 +267,8 @@
 (defun net-dev-send (buf len)
   "Take one frame from the guest. The driver does not look at the result."
   (let ((net *net*))
-    (when (and net (<= 14 len +max-guest-frame+) (guest-range-p buf len))
-      (let ((f (copy-out buf len)))
-        (net-deliver net
-                     ;; A mistake here costs the frame, not the machine. The guest could repeat it: say so only at first.
-                     (handler-case (net-handle net f)
-                       (error (e)
-                         (when (<= (incf (net-faults net)) 3)
-                           (ignore-errors ; the stream may be closed
-                            (format *error-output* "~&cl-linux: network: a frame of the guest was dropped: ~a~%" e)))
-                         nil))))))
+    (when (and net (<= 14 len +max-guest-frame+) (guest-range-p buf len) (net-room-p net len))
+      (net-post net (copy-out buf len))))
   len)
 
 (defun net-dev-rx-len ()
