@@ -22,6 +22,7 @@
                (:file "session")
                (:file "tar")
                (:file "linux")
+               (:file "netrule")
                (:file "stream")
                (:file "p9")
                (:file "hostfs") (:file "hostprog")

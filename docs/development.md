@@ -15,6 +15,7 @@
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
 | `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
 | `src/connect.lisp` | Connections to the guest's servers and published ports (go-linux's `forward.go`, `ready.go`) |
+| `src/netrule.lisp` | Rules for where a guest may connect to (go-linux's `internal/netrule`; not in use yet) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `docs/` | The guide, the JITs, and this file |
@@ -53,6 +54,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `tar-test.lisp` | tar (needs go) |
 | `p9-test.lisp` `hostfs-test.lisp` | The file server and host directories |
 | `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
+| `netrule-test.lisp` | Rules for where a guest may connect to |
 | `direct-test.lisp` | `:jit :direct` against kwemu, on random instructions, and its verifier. `DIRECT_TEST_SEED` gives other ones (macOS on arm64) |
 
 Running programs in the guest:
