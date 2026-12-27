@@ -1,0 +1,83 @@
+# Development
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `cl-linux.asd` | The system definition |
+| `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
+| `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
+| `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
+| `src/a64.lisp` `verify.lisp` `direct.lisp` | `:jit :direct`: the translator to arm64 machine code, the check of what it wrote, and what runs it (go-linux's `internal/translate`) |
+| `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
+| `src/linux.lisp` `tar.lisp` | The public API, and tar |
+| `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
+| `src/hostprog.lisp` | Host programs and `machine-fs` (go-linux's `internal/hostprog`, `program.go`, `fs.go`) |
+| `src/connect.lisp` | Connections to the guest's servers and published ports (go-linux's `forward.go`, `ready.go`) |
+| `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
+| `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
+| `docs/` | The guide, the JITs, and this file |
+| `tests/` | Tests (the same checks as go-linux's tests of the same names) |
+| `bench/` | Benchmarks |
+| `scripts/` | For development: load from the repository, build a core, boot on the console |
+| `tools/` | Helpers for the tests (Go) |
+| `roswell/` | The Roswell script (the `cl-linux` command) |
+
+## How it fits together
+
+- **The kernel** is a wasm module. Its functions are translated to Common Lisp and compiled when first used, and kept in
+  the cache: one directory per kernel and translator version.
+- **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
+  and reused, also by later machines.
+- **The host's side** talks to a program in the guest over vsock: programs, mounts (9P), host programs and connections all
+  go through it, with go-linux's protocols.
+- **The guest's programs** are aarch64 code, which the kernel interprets, or a [JIT](jit.md) runs.
+
+## Tests
+
+```sh
+export UNKERNEL_WASM=/path/to/unkernel-up.wasm
+export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64
+sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
+```
+
+Each file of `tests/` is run in the same way. Without booting the kernel:
+
+| Test | Of |
+|---|---|
+| `smoke.lisp` | A few of the kernel's functions, called directly |
+| `translate-test.lisp` | The translator; with `UNKERNEL_WASM`, on all of the kernel too |
+| `vsock-test.lisp` `session-test.lisp` `block-test.lisp` | vsock, sessions, block devices |
+| `tar-test.lisp` | tar (needs go) |
+| `p9-test.lisp` `hostfs-test.lisp` | The file server and host directories |
+| `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
+| `direct-test.lisp` | `:jit :direct` against kwemu, on random instructions, and its verifier. `DIRECT_TEST_SEED` gives other ones (macOS on arm64) |
+
+Running programs in the guest:
+
+| Test | Of |
+|---|---|
+| `exec-test.lisp` | Sessions with the guest: on the base system, or on a distribution with `EXEC_TEST=image BOOT_DISKS=alpine.erofs` |
+| `linux-test.lisp` | The public API. Copying, host programs and `machine-fs` need `GO_LINUX_GUEST_END` |
+
+`linux-test.lisp` reads:
+
+- `LINUX_TEST=exec,copy,...`: only these groups. They are the last string in each `deftest`'s first line.
+- `LINUX_TEST_JIT=direct`: all machines with `:jit :direct` (leave out the group `jit`, which is about `:jit t`).
+- `LINUX_TEST_IMAGE=alpine.erofs`: the distribution image test too.
+
+The terminal tests of the group `console` need a pseudo-terminal, and are skipped where none can be opened.
+
+## A core that boots faster
+
+A core with the cached functions loaded saves loading them at each start:
+
+```sh
+CORE_OUT=kernel.core sbcl --non-interactive --load scripts/load.lisp --load scripts/build-core.lisp
+sbcl --core kernel.core --non-interactive --load tests/exec-test.lisp
+```
+
+## Benchmarks
+
+The files of `bench/` say at their top what they measure and how to run them. Several are the same measurement as a
+go-linux benchmark; those of the guest took 1.1 to 1.4 times as long as on go-linux, both without a JIT.

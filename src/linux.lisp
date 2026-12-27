@@ -298,7 +298,8 @@
    go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
    translated kernel is kept: by default a directory named after wasm's contents (default-cache). jit true offers
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
-   their own while it goes on interpreting (machine-jit-stats)."
+   their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
+   the guest's code translated to the host's machine code instead."
   (let* ((mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
@@ -373,7 +374,8 @@
    from the cache), :installed, :stale (compiled after
    kwemu let the slot go), :refused (not of kwemu's form, or not compiled), :queue-full (refused: too many
    waiting), :frees, :compile-seconds and :pending. All
-   zeros without :jit."
+   zeros without :jit. With :jit :direct, others: :native and :kwemu (instructions run as machine code, and by kwemu),
+   :blocks (translated), :refused (by the verifier), and more."
   (unless (eq m *current-machine*) (lerror "linux: the machine is not the current one"))
   (if *direct* (direct-stats) (jit-stats)))
 
