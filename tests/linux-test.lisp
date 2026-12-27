@@ -1,7 +1,7 @@
 ;;;; Tests of the public API: the same checks as go-linux's linux_test.go, cmd_errors_test.go, signal_test.go,
 ;;;; the parts of machine_errors_test.go and image_test.go on the base system, mount_test.go, program_test.go,
-;;;; process_test.go, process_errors_test.go, fs_test.go and fs_links_test.go (no network, snapshots or OCI images
-;;;; yet). Each test boots its own machine and closes it: one runs at a time.
+;;;; process_test.go, process_errors_test.go, fs_test.go and fs_links_test.go (no snapshots or OCI images
+;;;; yet; of the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
 ;;;;
 ;;;;   UNKERNEL_WASM=... GO_LINUX_GUEST_END=.../guest.linux-arm64 \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
@@ -2141,6 +2141,53 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (check "Ctrl-] leaves" (pty-expect p "console-ended escape" 60))
                (check "and the Lisp goes on" (eql 0 (pty-finish p))))
           (pty-done p)))))
+
+;;; ---- The network (not public yet: *network*) ----
+
+(defmacro losing-dhcp (n &body body)
+  "Run body with the first n DHCP messages of the guest lost; how many there were."
+  `(let ((seen 0))
+     (sb-int:encapsulate 'handle-dhcp 'losing (lambda (f &rest args) (if (<= (incf seen) ,n) nil (apply f args))))
+     (unwind-protect (progn ,@body) (sb-int:unencapsulate 'handle-dhcp 'losing))
+     seen))
+
+(defparameter *address* "ip -4 -o addr show dev eth0 | sed 's/.*inet \\([^ ]*\\).*/\\1/'")
+
+(deftest test-network-is-configured-and-pings "net"
+  (let ((*network* t))
+    (with-test-machine (m)
+      (check "the address" (string= (output m *address*) (nl "10.0.2.15/24")))
+      (check "the route" (search "default via 10.0.2.2 dev eth0" (output m "ip route")))
+      (check "the name server" (search "nameserver 10.0.2.3" (output m "cat /etc/resolv.conf")))
+      (loop for ip in '("10.0.2.2" "10.0.2.3")
+            do (check (format nil "ping ~a" ip) (search "1 packets received" (output m (format nil "ping -c 1 -W 10 ~a" ip)))))
+      (check "a ping with a payload" (search "3 packets received" (output m "ping -c 3 -i 0.1 -s 1400 -W 10 10.0.2.2")))
+      (check "a ping elsewhere is prohibited"
+             ;; and says so: the guest counts the ICMP messages of a destination unreachable
+             (let ((r (output m "ping -c 1 -W 2 93.184.216.34; awk '/^Icmp:/ && !h { split($0, n); h = 1; next }
+                                 /^Icmp:/ { for (i in n) if (n[i] == \"InDestUnreachs\") print \"unreachable\", $i }' /proc/net/snmp")))
+               (and (search "0 packets received" r) (search (nl "unreachable 1") r)))))))
+
+(deftest test-no-network-unless-asked-for "net"
+  (with-test-machine (m)
+    (check "lo alone" (string= (output m "ls /sys/class/net") (nl "lo")))))
+
+(deftest test-network-gets-a-second-round-of-dhcp "net"
+  (let ((*network* t) (image (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
+    (loop for (what args) in `(("the base system" ())
+                               ;; Its boot configures the network another way, and tells no one of a failure
+                               ,@(when (and image (plusp (length image))) `(("a distribution" (:image ,image)))))
+          do (check (format nil "~a: three messages lost, the fourth is answered" what)
+                    (< 3 (losing-dhcp 3
+                           (let ((m (apply #'boot-machine args)))
+                             (unwind-protect (unless (string= (output m *address*) (nl "10.0.2.15/24")) (error "no address"))
+                               (machine-close m)))))))
+    (losing-dhcp 1000000
+      (let ((e (failure (machine-close (boot-machine)))))
+        (check "without an answer New fails, and says why"
+               (and (typep e 'linux-error) (string= (princ-to-string e) "linux: network: no DHCP lease on eth0")))))
+    (with-test-machine (m)
+      (check "the next machine has a network" (string= (output m *address*) (nl "10.0.2.15/24"))))))
 
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))

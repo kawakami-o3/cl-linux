@@ -7,6 +7,7 @@
 | `cl-linux.asd` | The system definition |
 | `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
+| `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`; not public yet) |
 | `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
 | `src/a64.lisp` `verify.lisp` `direct.lisp` | `:jit :direct`: the translator to arm64 machine code, the check of what it wrote, and what runs it (go-linux's `internal/translate`) |
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
@@ -48,6 +49,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `smoke.lisp` | A few of the kernel's functions, called directly |
 | `translate-test.lisp` | The translator; with `UNKERNEL_WASM`, on all of the kernel too |
 | `vsock-test.lisp` `session-test.lisp` `block-test.lisp` | vsock, sessions, block devices |
+| `net-test.lisp` | The network device: ARP, DHCP, ping |
 | `tar-test.lisp` | tar (needs go) |
 | `p9-test.lisp` `hostfs-test.lisp` | The file server and host directories |
 | `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
