@@ -23,6 +23,8 @@
                (:file "tar")
                (:file "linux")
                (:file "netrule")
+               (:file "netloop")
+               (:file "dns")
                (:file "stream")
                (:file "p9")
                (:file "hostfs") (:file "hostprog")

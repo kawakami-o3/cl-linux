@@ -267,7 +267,9 @@
   (sb-thread:with-mutex ((machine-closers-lock m))
     (setf (machine-closers m) (remove fn (machine-closers m)))))
 
-(defvar *network* nil "Whether new-machine gives the machine a network (net.lisp). Not public: nothing leaves the host yet")
+(defvar *network* nil
+  "The network new-machine gives the machine (as-network), nil for none. Not public yet: the guest can look names up, but not
+   connect.")
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
 
@@ -301,10 +303,11 @@
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
    their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
    the guest's code translated to the host's machine code instead."
-  (let* ((mounts (resolve-mounts mounts))
+  (let* ((network (as-network *network*))
+         (mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                               randomize-addresses console wasm cache jit)))
+                               randomize-addresses console wasm cache jit network)))
     ;; Outside *machine-lock*: a failure closes the machine, which takes it. It is closed once the failure has
     ;; unwound, so that no lock taken where it was signaled is held while the machine stops.
     (let ((ok nil))
@@ -320,7 +323,7 @@
     m))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                          randomize-addresses console wasm cache jit)
+                          randomize-addresses console wasm cache jit network)
   (sb-thread:with-mutex (*machine-lock*)
     (let ((cur *current-machine*))
       (when (and cur (null (machine-result cur)))
@@ -344,14 +347,23 @@
     (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
           *direct* (eq jit :direct)
           *jit* (and jit (not *direct*)))
-    (setf *net* (and *network* (make-net)))
+    (setf *net* (and network (make-net :rules network)))
     (instantiate wasm (or cache (default-cache wasm)))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
                             :max-output max-exec-output-bytes :net *net*)))
+      ;; First: if it cannot be started, there is no machine that would seem to run
+      (when *net* (start-network m *net*))
       (setf *current-machine* m)
-      (start-machine)
+      (let ((started nil))
+        (unwind-protect (progn (start-machine) (setf started t))
+          (unless (or started (null *net*)) (net-stop *net*))))
       m)))
+
+(defun start-network (m net)
+  (handler-case (net-start net)
+    (error (e) (setf *net* nil) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e)))
+  (add-machine-closer m (lambda () (net-close net))))
 
 (defun machine-close (m)
   "Stop and release the machine. Running programs end too. Safe to call any number of times."

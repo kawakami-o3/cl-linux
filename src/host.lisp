@@ -222,6 +222,7 @@
     (setf cl-linux.kernel::**stop** t)
     ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
     (when *vsock* (vsock-host-close *vsock*))
+    (when *net* (ignore-errors (net-stop *net*))) ; whatever fails there, the rest has to be done
     (dolist (f *stop-hooks*) (funcall f))
     (retire-tasks)
     (sb-thread:signal-semaphore *wake*)
