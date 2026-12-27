@@ -515,8 +515,7 @@
                                    :external-format '(:utf-8 :replacement #\?)))
   (finish-output *error-output*))
 
-;;; Task threads are reused. Creating a new thread on every fork took 1.3-1.6ms per thread to allocate the
-;;; control stack (256MB), more than half of the spawn time (bench.md).
+;;; Task threads are reused: a new one on every fork takes time, for its stack above all.
 ;;; A finished task's thread unwinds, returns to the idle queue, and takes on the next task.
 
 (defstruct worker thread (sem (sb-thread:make-semaphore)) job)
@@ -929,17 +928,22 @@
          (uiop:xdg-cache-home "cl-linux" "kernel"
                               (format nil "~a-v~a/" (kernel-digest wasm) *translator-version*))))))
 
-;;; Kernel tasks recurse deeply (translated functions keep the wasm stack on the Lisp stack).
+;;; Translated functions keep the wasm stack on the Lisp stack, and a function that is not in the cache is compiled on the
+;;; task's thread. The tasks were seen to use up to 48 KB, the compiler of the kernel's largest functions less than 2 MB.
+;;; No more than needed: on arm64 SBCL writes zeros over all that is free of every thread's stack at each garbage
+;;; collection. With 256 MB each, the 30 threads of a machine took 8 GB of memory, and a collection took seconds on a
+;;; busy host, in which the guest's connections to the host timed out.
 ;;; SBCL sizes a new thread's stack from the runtime variable thread_control_stack_size, which is what
-;;; --control-stack-size sets. Enlarge it before creating task threads so it need not be given on the command line.
+;;; --control-stack-size sets; a larger one given there is left alone. Set it before creating task threads so it need
+;;; not be given on the command line.
 ;;; It is read and written as 32 bits: in SBCL 2.6 on arm64 the 64 bits at its address are 0x10000000200000 by
 ;;; default, whose upper half is a neighbouring variable. The setting is process-wide: every thread created
-;;; afterwards (the user's too) reserves this much address space for its stack, which costs memory only as it is used.
-(defconstant +task-stack-bytes+ (* 256 1024 1024))
+;;; afterwards (the user's too) gets a stack of this size.
+(defparameter *task-stack-bytes* (* 4 1024 1024))
 (defun ensure-task-stack-size ()
   (let ((v (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32))))
-    (when (< v +task-stack-bytes+)
-      (setf (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32)) +task-stack-bytes+))))
+    (when (< v *task-stack-bytes*)
+      (setf (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32)) *task-stack-bytes*))))
 
 (defun instantiate (wasm-path cache-dir)
   ;; If the core already has the module loaded, use it (its functions are loaded too)
