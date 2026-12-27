@@ -2,8 +2,7 @@
 ;;;; the guest's aarch64 code), blocks of guest code run translated to the host's instructions (a64.lisp); what has no
 ;;;; translation, and every fault, is still kwemu's. A port of go-linux's internal/translate (cpu.go, state.go).
 ;;;;
-;;;; Only on macOS on arm64. Nothing checks the machine code but its translator: until something does, this is for
-;;;; guests one trusts, and is not in the README.
+;;;; Only on macOS on arm64. No block's machine code runs before verify-block (verify.lisp) has checked it.
 (in-package :cl-linux)
 
 (defvar *direct* nil "Whether the machine being started runs the guest's code this way (new-machine's :jit :direct)")
@@ -40,7 +39,6 @@
 (defconstant +need-write+ #b11010100)
 (defconstant +need-exec+ #b01011000)
 
-(deftype u64 () '(unsigned-byte 64))
 (deftype index () '(unsigned-byte 40))
 
 (defstruct (code-block (:conc-name cb-) (:constructor make-code-block (pc n skip code next)))
@@ -88,8 +86,9 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *direct-stat-names*
-    '(:native :kwemu :kwemu-calls :blocks :lookups :misses :flushes :dropped :resets)))
-(sb-ext:defglobal **stats** (make-array 9 :element-type 'u64))
+    '(:native :kwemu :kwemu-calls :blocks :refused :lookups :misses :flushes :dropped :resets)))
+(sb-ext:defglobal **stats** (make-array 10 :element-type 'u64))
+(sb-ext:defglobal **refused** nil)      ; the last block verify-block refused: (pc word reason)
 (defmacro count-direct (name &optional (n 1))
   `(let ((i ,(position name *direct-stat-names*)))
      (setf (aref **stats** i) (u64 (+ (aref **stats** i) ,n)))))
@@ -327,9 +326,10 @@
          (i (ash (logand pc 4095) -2)) (copy (cp-copy p)))
     (flet ((word (k) (let ((j (+ i k))) (ldb (byte 32 (if (oddp j) 32 0)) (aref copy (ash j -1))))))
       (setf **at** **code-pos**)
-      (let* ((n (translate-block pc (- 1024 i) #'word))
+      (let* ((made (translate-block pc (- 1024 i) #'word)) (n (checked-block pc made)) (refused (< n made))
              (code (if (plusp n) (install-code **pos**) 0))
-             (skip (if (plusp n) 0 (kwemu-stretch pc (- 1024 i) #'word)))
+             ;; One that was refused may start with a branch, or go on with what has a translation: one at a time then
+             (skip (cond ((plusp n) 0) (refused 1) (t (kwemu-stretch pc (- 1024 i) #'word))))
              (b (make-code-block pc n skip code (svref (cp-blocks p) i))))
         (when (plusp n) (take-links pc))
         (count-direct :blocks)
@@ -338,6 +338,14 @@
         (incf (cp-count p))
         (when (plusp n) (cache-block b))
         b))))
+
+(defun checked-block (pc n)
+  "n, the instructions of the block just translated, or 0 if its machine code may not run: kwemu gets the block then.
+   Never seen but in tests: it is a fault of the translator."
+  (declare (type u64 pc) (type fixnum n))
+  (let ((why (and (plusp n) (verify-block n))))
+    (cond (why (count-direct :refused) (setf **refused** (cons pc why)) 0)
+          (t n))))
 
 (defun take-links (pc)
   "Give the links of the block just translated their slots, not linked yet."

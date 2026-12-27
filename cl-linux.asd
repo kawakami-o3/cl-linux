@@ -16,6 +16,7 @@
                (:file "host")
                (:file "jit")
                (:file "a64")
+               (:file "verify")
                (:file "direct")
                (:file "session")
                (:file "tar")

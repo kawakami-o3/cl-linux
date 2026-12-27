@@ -16,6 +16,7 @@
 (in-package :cl-linux)
 
 (deftype word () '(unsigned-byte 32))
+(deftype u64 () '(unsigned-byte 64))
 (defconstant +st+ 25)
 (defconstant +left+ 26)
 (defconstant +t0+ 16)
