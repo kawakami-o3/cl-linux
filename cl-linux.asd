@@ -14,6 +14,7 @@
                (:file "translate")
                (:file "vsock")
                (:file "host")
+               (:file "net")
                (:file "jit")
                (:file "a64")
                (:file "verify")

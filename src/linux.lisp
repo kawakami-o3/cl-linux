@@ -241,7 +241,7 @@
     (%make-image-file :path (namestring path) :size (sb-posix:stat-size st))))
 
 (defstruct (machine (:constructor %make-machine))
-  env work-dir user exec-timeout max-output
+  env work-dir user exec-timeout max-output net
   (ended nil)            ; how it ended after stopping (a copy of *result*)
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
@@ -267,6 +267,7 @@
   (sb-thread:with-mutex ((machine-closers-lock m))
     (setf (machine-closers m) (remove fn (machine-closers m)))))
 
+(defvar *network* nil "Whether new-machine gives the machine a network (net.lisp). Not public: nothing leaves the host yet")
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
 
@@ -311,6 +312,7 @@
            (handler-bind ((error (lambda (e)
                                    (unless (typep e 'linux-error)
                                      (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
+             (when (machine-net m) (wait-for-network m))
              (mount-all m mounts)
              (install-programs m programs max-host-programs)
              (setf ok t))
@@ -342,10 +344,11 @@
     (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
           *direct* (eq jit :direct)
           *jit* (and jit (not *direct*)))
+    (setf *net* (and *network* (make-net)))
     (instantiate wasm (or cache (default-cache wasm)))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
-                            :max-output max-exec-output-bytes)))
+                            :max-output max-exec-output-bytes :net *net*)))
       (setf *current-machine* m)
       (start-machine)
       m)))
@@ -670,6 +673,27 @@
           (if (plusp (length text))
               (error 'linux-error :message text :cause e)
               (error e)))))))
+
+;;; ---- The network ----
+
+(defconstant +network-timeout+ 600
+  "Seconds the guest gets to boot and configure its network. The first boot of a kernel compiles much of it on the way: about
+   65 seconds on an idle host.")
+
+(defparameter *network-wait*
+  "PATH=/run/kw-lower/bin
+up() { /usr/lib/kw/net wait 2>/dev/null; ip -4 addr show dev eth0 2>/dev/null | grep -q 'inet '; }
+up || { rm -f /run/kw-net.msg; /usr/lib/kw/net background; up; } || { echo 'no DHCP lease on eth0' >&2; exit 1; }"
+  "Wait until the guest's boot has configured eth0. Its DHCP client gives up after three tries a second apart, in which a
+   kernel used for the first time may still be compiling the functions it needs: so it gets a second round. Whether there is
+   an address decides, as 'net wait' reports a failure only where the boot left DHCP to a job (a distribution's does not).")
+
+(defun wait-for-network (m)
+  (handler-case (run-system m (list "sh" "-c" *network-wait*) :deadline (deadline-from +network-timeout+))
+    (machine-stopped (e) (error e))
+    (deadline-exceeded (e)
+      (error 'deadline-exceeded :message "linux: network: the guest did not configure it in time" :cause e))
+    (linux-error (e) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e))))
 
 ;;; ---- Guest end (go-linux's internal/hostprog/guest; an aarch64 Go executable for the guest) ----
 

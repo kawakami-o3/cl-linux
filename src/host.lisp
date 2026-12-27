@@ -210,6 +210,7 @@
 
 (defvar *wake*) ; Semaphore that wakes the idle wait (created in the WASI section)
 (defvar *vsock* nil "Host side of vsock (vsock.lisp). Created by instantiate")
+(defvar *net* nil "The network of the machine being started or running (net.lisp), nil if it has none. Set before instantiate")
 
 (defvar *stop-hooks* nil "Functions called when the kernel stops (closing session output, etc.)")
 (defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; Created in the task switching section
@@ -230,6 +231,7 @@
 ;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs. Only the thread running the
 ;;; kernel writes guest memory, so other threads just OR into a pending word, and the word is written inside the
 ;;; imports the kernel calls right before it looks at the word (clock, idle wait, yield).
+(defconstant +irq-net+ 2)
 (defconstant +irq-vsock+ 6)
 (defvar *pending-irqs* 0)
 (defvar *irq-lock* (sb-thread:make-mutex :name "irqs"))
@@ -849,7 +851,11 @@
       (def "wasm_driver_camera_init" () +enodev+)
       (def "wasm_driver_bt_init" () +enodev+)
       (def "wasm_driver_sound_init" () +enodev+)
-      (def "wasm_driver_net_init" (mac) (declare (ignore mac)) -1)
+      ;; The network device (net.lisp), if the machine has one
+      (def "wasm_driver_net_init" (mac) (net-dev-init mac))
+      (def "wasm_driver_net_send" (buf len) (net-dev-send buf len))
+      (def "wasm_driver_net_rx_len" () (net-dev-rx-len))
+      (def "wasm_driver_net_recv" (buf max) (net-dev-recv buf max))
       (def "wasm_driver_block_info" (dev info) (block-info dev info))
       (def "wasm_driver_block_submit" (req) (block-submit req))
       (def "wasm_driver_block_reap" () 0)
