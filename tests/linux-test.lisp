@@ -1811,6 +1811,17 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                     (with-test-machine (m2) (string= (machine-run m2 '("echo" "next") :output :string)
                                                      (format nil "next~%")))))))))
 
+(deftest test-garbage-collection-stays-short "robust"
+  ;; On arm64 each collection clears what is free of every thread's stack: tasks with large ones made it take seconds
+  (with-test-machine (m)
+    (machine-run m '("true"))
+    (sb-ext:gc)
+    (let ((times (loop repeat 5 collect (let ((t0 (get-internal-run-time)))
+                                          (sb-ext:gc)
+                                          (/ (- (get-internal-run-time) t0) (float internal-time-units-per-second))))))
+      (check (format nil "a collection with a machine running takes little CPU time~{ ~,3f~}" times)
+             (< (reduce #'min times) 0.1)))))
+
 (deftest test-kernel-faults-stop-the-machine-not-the-process "robust"
   (with-test-machine (m)
     (machine-run m '("true"))
