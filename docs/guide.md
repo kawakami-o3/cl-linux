@@ -311,6 +311,41 @@ Both options may be repeated. `--allow-private` is `--allow` for internal addres
 - `run-console` boots the kernel on this terminal; `Ctrl-]` leaves.
 - `machine-console-input` types on a machine's console.
 
+## Snapshots
+
+`machine-snapshot` saves a running machine with all its programs, and `restore-machine` starts a machine that goes on from
+there: much sooner than one that boots, and with whatever was set up already.
+
+```lisp
+(let ((ready (cl-linux:with-machine (m)
+               (cl-linux:machine-run m '("sh" "-c" "echo prepared > /tmp/state"))
+               (cl-linux:machine-snapshot m :timeout 60))))
+  (unwind-protect
+       (cl-linux:with-restored-machine (m ready)
+         (cl-linux:machine-run m '("cat" "/tmp/state") :output :string))
+    (cl-linux:snapshot-close ready)))
+;; => "prepared
+;; ", NIL, 0
+```
+
+- The saved machine runs on after a few milliseconds. One machine runs at a time in a process, so it has to be closed before one is
+  restored. A snapshot can be restored any number of times.
+- `snapshot-close` gives back the memory a snapshot takes: what the guest had in use, 17 MB for the machine above.
+  `with-snapshot` does it when its body is left. Left to the garbage collector, it can stay for long.
+- `restore-machine` takes `new-machine`'s options, and nothing is taken over from the saved machine: neither `:env` nor
+  `:exec-timeout`. `:image` has to be the same (its size and first 64 KiB are compared), `:memory-bytes` too if it is given.
+  `:jit` may differ.
+- `:network` can be given only if the saved machine had one; without it the restored one reaches nothing. Of addresses
+  looked up before the snapshot the host does not know the names: they are refused until they are looked up again.
+- Programs run by `machine-run` or a `cmd` end in the restored machine, as nobody there holds their other end. Background
+  programs go on, but their connections to the outside are gone. One that only waits for data from such a connection may
+  not notice.
+- `snapshot-blocked` is signaled if a program does not come to rest: one stopped by a signal (`snapshot-blocked-task` names it),
+  or now and then one of a busy machine, where trying again helps.
+- In the saved machine, a program that waits with a time limit (`epoll_wait`, `sigtimedwait`) may see `EINTR` once.
+- A snapshot holds all of the guest's memory, secrets included.
+- It is not kept in a core saved with `save-lisp-and-die`. Machines with mounts, host programs or a writable disk cannot be saved.
+
 ## What is not there yet
 
-Host directories on Linux hosts, OCI images and snapshots.
+Host directories on Linux hosts, OCI images, and snapshots as files or of machines with mounts or host programs.

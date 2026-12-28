@@ -246,6 +246,7 @@
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
   (guest-done nil)
+  (mounts nil)           ; true if it has mounts
   ;; Host programs (hostprog.lisp): the programs by the content of their files, how many run and may run, the
   ;; guest-fs processes waited for by the content of their files, and whether the host program port is served.
   (hp-lock (sb-thread:make-mutex :name "host programs"))
@@ -319,6 +320,7 @@
                                    (unless (typep e 'linux-error)
                                      (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
              (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
+             (setf (machine-mounts m) (and mounts t))
              (mount-all m mounts)
              (install-programs m programs max-host-programs)
              (setf ok t))
@@ -326,7 +328,8 @@
     m))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                          randomize-addresses console wasm cache jit network)
+                          randomize-addresses console wasm cache jit network &optional snapshot)
+  "snapshot: what the machine goes on from (restore-machine) instead of booting."
   (sb-thread:with-mutex (*machine-lock*)
     (let ((cur *current-machine*))
       (when (and cur (null (machine-result cur)))
@@ -347,11 +350,13 @@
           (handler-case (attach-disks path)
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))
+    (when snapshot (check-snapshot-fits snapshot))
     (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
           *direct* (eq jit :direct)
           *jit* (and jit (not *direct*)))
     (setf *net* (and network (make-net :rules network)))
     (instantiate wasm (or cache (default-cache wasm)))
+    (when snapshot (place-snapshot snapshot))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
                             :max-output max-exec-output-bytes :net *net*)))
@@ -359,8 +364,12 @@
       (when *net* (start-network m *net*))
       (setf *current-machine* m)
       (let ((started nil))
-        (unwind-protect (progn (start-machine) (setf started t))
-          (unless (or started (null *net*)) (net-stop *net*))))
+        (unwind-protect (progn (start-machine snapshot) (setf started t))
+          ;; Or it would seem to run, and no other could be started
+          (unless started
+            (finish-kernel (list :stopped))
+            (setf (machine-ended m) *result*)
+            (when *net* (ignore-errors (net-close *net*))))))
       m)))
 
 (defun start-network (m net)
@@ -486,16 +495,21 @@
           (list (terminal-rows tm) (terminal-cols tm) (terminal-term tm))
           (list 24 80 (terminal-term tm))))))
 
+(defun dial-machine (m deadline)
+  "Connect to machine m's session service, once the guest has booted."
+  (handler-case (dial-session :timeout (or (remaining deadline) (* 30 86400)))
+    (error (e)
+      (cond ((machine-result m) (error (stopped-condition m)))
+            ((past-p deadline) (error 'deadline-exceeded))
+            ((typep e 'linux-error) (error e))
+            (t (error 'linux-error :message (format nil "linux: connecting to the guest: ~a" e) :cause e))))))
+
 (defun cmd-start-session (c args env dir user terminal deadline)
   "Start running args in the guest as this Cmd's program (go-linux's Cmd.start)."
   (setf (cmd-started c) t)
   (let ((m (cmd-machine c)))
     (check-live m)
-    (let ((conn (handler-case (dial-session :timeout (or (remaining deadline) (* 30 86400)))
-                  (error (e)
-                    (cond ((machine-result m) (error (stopped-condition m)))
-                          ((past-p deadline) (error 'deadline-exceeded))
-                          (t (error e)))))))
+    (let ((conn (dial-machine m deadline)))
       (let ((p (with-deadline-action (deadline fired) (ignore-errors (vsock-close conn))
                  (handler-case (session-start (vsock-conn-ops conn) args :env env :dir dir :user (or user "")
                                               :terminal terminal)

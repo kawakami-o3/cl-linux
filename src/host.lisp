@@ -234,16 +234,19 @@
 ;;; imports the kernel calls right before it looks at the word (clock, idle wait, yield).
 (defconstant +irq-net+ 2)
 (defconstant +irq-vsock+ 6)
+(defconstant +irq-snapshot+ 8)
+(defconstant +irq-drop-caches+ 11)
 (defvar *pending-irqs* 0)
 (defvar *irq-lock* (sb-thread:make-mutex :name "irqs"))
 (defvar *irq-word* 0 "Address of the wasm_host_irqs word")
 
-(defun raise-irq (line)
-  "Raise an interrupt and end the idle wait. May be called from any thread."
+(defun raise-irqs (bits)
+  "Raise the interrupts whose bits are set, together, and end the idle wait. May be called from any thread."
   (let ((was (sb-thread:with-mutex (*irq-lock*)
-               (prog1 *pending-irqs* (setf *pending-irqs* (logior *pending-irqs* (ash 1 line)))))))
+               (prog1 *pending-irqs* (setf *pending-irqs* (logior *pending-irqs* bits))))))
     ;; Wake only when nothing was pending (go-linux's wake holds at most one)
     (when (zerop was) (sb-thread:signal-semaphore *wake*))))
+(defun raise-irq (line) (raise-irqs (ash 1 line)))
 
 (declaim (inline deliver-irqs))
 (defun deliver-irqs ()
@@ -822,7 +825,7 @@
                             (incf (car cell))
                             ,@(remove-if (lambda (f) (and (consp f) (eq (car f) 'declare))) body))))))
       (def "wasm_switch_to" (prev next is-new prev-dead) (host-switch-to prev next is-new prev-dead))
-      (def "wasm_snapshot_point" (r b fm fb) (declare (ignore r b fm fb)) -16)
+      (def "wasm_snapshot_point" (result blocker free-map free-bits) (snapshot-point result blocker free-map free-bits))
       (def "wasm_dump_stacktrace" (buf max) (when (> max 0) (setf (m8 buf) 0)) (values))
       (def "random_get" (buf n) (wasi-random-get buf n))
       (def "clock_time_get" (id p out) (wasi-clock-time-get id p out))
@@ -916,13 +919,22 @@
   "Kernel MD5s by (path size modification-time): hashing the kernel takes about 30ms, and every new-machine
    asks")
 
+(defun hex-digest (octets) (format nil "~(~{~2,'0x~}~)" (coerce octets 'list)))
+
 (defun kernel-digest (wasm)
   "The kernel file's MD5 as hex, remembered while the file's path, size and modification time stay the same."
   (let* ((st (sb-posix:stat wasm))
          (key (list (namestring (truename wasm)) (sb-posix:stat-size st) (sb-posix:stat-mtime st))))
     (or (gethash key *kernel-digests*)
         (setf (gethash key *kernel-digests*)
-              (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-file wasm) 'list))))))
+              (hex-digest (sb-md5:md5sum-file wasm))))))
+
+(defvar *module-digest* nil "(module . digest) of the module asked for last")
+(defun module-digest ()
+  "The MD5, as hex, of the kernel loaded now (its file may have changed since)."
+  (cdr (if (and *module-digest* (eq *m* (car *module-digest*)))
+           *module-digest*
+           (setf *module-digest* (cons *m* (hex-digest (sb-md5:md5sum-sequence (module-bytes *m*))))))))
 
 (defun default-cache (&optional (wasm (default-wasm)))
   "Where translated and compiled functions are stored: the CL_LINUX_CACHE environment variable, or else under the
@@ -996,9 +1008,11 @@
                (let ((i (find :memory (module-imports *m*) :key #'import-kind))) (and i (import-desc i))))))
     (* 65536 (limits-min l))))
 
-(defun start-machine ()
-  "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*."
-  (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned"))))
+(defun start-machine (&optional resume)
+  "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*.
+   resume: the memory is a saved kernel's (place-snapshot), which goes on at kw_resume."
+  (let ((name (func-name (if resume (export-index "kw_resume" :func) 148))))
+    (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition name)) (error "the kernel's first task returned")))))
 
 (defun stop-machine ()
   "Stop the kernel. vsock connections are closed, and waiting host-side threads return :closed."

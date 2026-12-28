@@ -1,7 +1,7 @@
 ;;;; Tests of the public API: the same checks as go-linux's linux_test.go, cmd_errors_test.go, signal_test.go,
 ;;;; the parts of machine_errors_test.go and image_test.go on the base system, mount_test.go, program_test.go,
-;;;; process_test.go, process_errors_test.go, fs_test.go and fs_links_test.go (no snapshots or OCI images
-;;;; yet; of the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
+;;;; process_test.go, process_errors_test.go, fs_test.go and fs_links_test.go (no OCI images yet; of snapshots and
+;;;; the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
 ;;;;
 ;;;;   UNKERNEL_WASM=... GO_LINUX_GUEST_END=.../guest.linux-arm64 \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
@@ -2449,6 +2449,250 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (and (typep e 'linux-error) (string= (princ-to-string e) "linux: network: no DHCP lease on eth0")))))
     (with-test-machine (m)
       (check "the next machine has a network" (string= (output m *address*) (nl "10.0.2.15/24"))))))
+
+;;; ---- Snapshots: snapshot_test.go, without its mounts and file form. One machine runs at a time here: where go-linux's tests
+;;; run the saved machine and the restored ones side by side, these run them one after another ----
+
+(defun restore-test-machine (s &rest args)
+  (apply #'restore-machine s (append args (list :console *console-log*)
+                                     (when (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:jit :direct)))))
+
+(defmacro with-restored-test-machine ((m s &rest args) &body body)
+  `(let ((,m (restore-test-machine ,s ,@args)))
+     (unwind-protect (progn ,@body) (machine-close ,m))))
+
+(defmacro with-saved ((s m boot-args &body saved) &body body)
+  "Run body with s bound to the snapshot that saved, run with the machine m, returns; m is closed then."
+  `(let ((,s (with-test-machine (,m ,@boot-args) ,@saved)))
+     (unwind-protect (progn ,@body) (snapshot-close ,s))))
+
+(defun snapshot-in-the-end (m &rest args)
+  "A busy machine may refuse: it then runs on, and is asked again."
+  (loop for tries from 1
+        do (handler-case (return (apply #'machine-snapshot m args))
+             (snapshot-blocked (e) (when (= tries 6) (error e))))))
+
+(defparameter *ticking* "n=0; while :; do n=$((n+1)); echo $n > /tmp/next; mv /tmp/next /tmp/tick; sleep 0.01; done")
+(defparameter *still-ticking* "a=$(cat /tmp/tick); for i in $(seq 500); do [ $(cat /tmp/tick) -gt $a ] && { echo ticking; exit; }; sleep 0.02; done; echo stuck")
+
+(deftest test-snapshot-right-after-new "snapshot"
+  (with-saved (s m () (machine-snapshot m))
+    (check "the machine's memory" (= (snapshot-memory-bytes s) (* 128 1024 1024)))
+    (check "most of it is left out" (< (area-bytes (snapshot-area s)) (* 32 1024 1024)))
+    (with-restored-test-machine (m s)
+      (check "the restored machine runs programs" (string= (output m "echo up") (nl "up"))))))
+
+(deftest test-restored-machines-diverge "snapshot"
+  (with-saved (s m () (output m "echo template > /tmp/state; cut -d. -f1 /proc/uptime > /tmp/up; dd if=/dev/urandom of=/tmp/random bs=16 count=1 2>/dev/null")
+                      (prog1 (machine-snapshot m)
+                        (output m "echo original > /tmp/state")
+                        (check "the saved machine runs on" (string= (output m "cat /tmp/state") (nl "original")))))
+    (let ((randoms (loop for who in '("a" "b")
+                         collect (with-restored-test-machine (m s :env (list (format nil "WHO=~a" who)))
+                                   (check (format nil "~a starts from the snapshot" who)
+                                          (string= (output m "cat /tmp/state; echo $WHO > /tmp/state; cat /tmp/state") (nl "template" who)))
+                                   (check "its clock goes on" (string= (output m "[ $(cut -d. -f1 /proc/uptime) -ge $(cat /tmp/up) ] && echo on") (nl "on")))
+                                   (check "its date is the host's"
+                                          (< (abs (- (parse-integer (output m "date +%s") :junk-allowed t) (floor (realtime-ns) 1000000000))) 3))
+                                   (output m "od -An -tx1 -N16 /dev/urandom")))))
+      (check "no two draw the same random numbers" (string/= (first randoms) (second randoms))))
+    (let ((next (with-restored-test-machine (m s) (output m "echo again > /tmp/state") (machine-snapshot m))))
+      (unwind-protect (with-restored-test-machine (m next)
+                        (check "a restored machine's snapshot" (string= (output m "cat /tmp/state") (nl "again"))))
+        (snapshot-close next)))))
+
+(deftest test-snapshot-keeps-background-programs-and-ends-commands "snapshot"
+  (with-saved (s m ()
+                 (output m (format nil "setsid sh -c '~a' >/dev/null 2>&1 & while [ ! -s /tmp/tick ]; do sleep 0.01; done" *ticking*))
+                 (let ((held (machine-command m "sh" "-c" "echo $$ > /tmp/held; exec sleep 600")))
+                   (cmd-start held)
+                   (output m "while [ ! -s /tmp/held ]; do sleep 0.01; done")
+                   (prog1 (machine-snapshot m)
+                     (check "the saved machine's Cmd runs on" (string= (output m "kill -0 $(cat /tmp/held) && echo alive") (nl "alive")))
+                     (check "its other program too" (string= (output m *still-ticking*) (nl "ticking")))
+                     (cmd-signal held 15)
+                     (let ((e (failure (cmd-wait held)))) (check "and its Cmd controls it" (and (typep e 'exit-error) (= 15 (exit-error-signal e))))))))
+    (with-restored-test-machine (m s)
+      (check "the background program goes on" (string= (output m *still-ticking*) (nl "ticking")))
+      (check "the Cmd's program has ended"
+             (string= (output m "for i in $(seq 100); do kill -0 $(cat /tmp/held) 2>/dev/null || { echo ended; exit; }; sleep 0.05; done; echo alive")
+                      (nl "ended"))))))
+
+(deftest test-snapshot-after-the-guest-end-was-used "snapshot"
+  (flet ((use (m what)
+           (machine-copy-to m "/tmp" (tar-write (list (tar-file "copied" what #o644))))
+           (with-machine-fs (fs m) (check (format nil "the file system from the host: ~a" what) (= (length what) (guest-stat-size (guest-fs-stat fs "tmp/copied")))))))
+    (with-saved (s m () (use m "one")
+                        (with-machine-fs (fs m) (guest-fs-stat fs "tmp") (prog1 (machine-snapshot m)
+                                                                            (check "an open one is still good" (guest-fs-stat fs "tmp/copied")))))
+      (with-restored-test-machine (m s)
+        (check "what was copied is there" (string= (output m "cat /tmp/copied") "one"))
+        (use m "three")))))
+
+(deftest test-restored-machine-follows-its-own-network "snapshot"
+  (flet ((answering (text) (make-network :allow '("192.0.2.1:7000") :connect (constantly (lambda (s) (write-line text s))))))
+    (let ((fetch "nc 192.0.2.1 7000 < /dev/null 2>&1 || echo failed") (closed nil))
+      (with-saved (s m (:network (answering "first")) (check "the saved machine's" (string= (output m fetch) (nl "first"))) (machine-snapshot m))
+        (with-restored-test-machine (m s :network (answering "second"))
+          (check "the restored one's own" (string= (output m fetch) (nl "second"))))
+        (with-restored-test-machine (m s)
+          (let ((start (now-seconds)))
+            (check "without one nothing is reached" (search "failed" (output m fetch)))
+            (check "which it hears at once" (< (- (now-seconds) start) 2)))
+          (setf closed (machine-snapshot m))))
+      (unwind-protect (with-restored-test-machine (m closed :network (answering "third"))
+                        (check "and one restored from that one can have one" (string= (output m fetch) (nl "third"))))
+        (snapshot-close closed)))))
+
+(deftest test-restore-refuses-what-does-not-fit "snapshot"
+  (with-saved (s m (:memory-bytes 134217000) (machine-snapshot m))
+    (let ((image (temp-file "image" 4096)))
+      (push image *temp-files*)
+      (loop for (what part . args) in `(("another memory size" "bytes of memory" :memory-bytes ,(* 512 1024 1024))
+                                        ("a network it had not" "without a network" :network t)
+                                        ("an image it had not" "no image" :image ,image)
+                                        ("a bad network" "pattern" :network ("*.")))
+            do (let ((e (failure (machine-close (apply #'restore-test-machine s args)))))
+                 (check what (and (typep e 'linux-error) (search part (princ-to-string e)))))))
+    (check "the same size, not a multiple of a page" (with-restored-test-machine (m s :memory-bytes 134217000) (string= (output m "echo up") (nl "up"))))
+    (let ((other (copy-structure s)))
+      (setf (snapshot-kernel other) "another")
+      (check "another kernel" (search "another kernel" (princ-to-string (failure (restore-test-machine other))))))
+    (snapshot-close s)
+    (snapshot-close s)
+    (check "a closed snapshot" (search "closed" (princ-to-string (failure (restore-test-machine s)))))))
+
+(deftest test-machine-that-cannot-be-started "snapshot"
+  (with-saved (s m () (machine-snapshot m))
+    (flet ((failing (fn) (sb-int:encapsulate 'start-machine 'test (lambda (f &rest args) (declare (ignore f args)) (error "no thread")))
+             (unwind-protect (failure (funcall fn)) (sb-int:unencapsulate 'start-machine 'test))))
+      (check "restoring fails" (search "no thread" (princ-to-string (failing (lambda () (restore-test-machine s))))))
+      (check "booting fails" (search "no thread" (princ-to-string (failing #'boot-machine)))))
+    (with-restored-test-machine (m s) (check "the next one starts" (string= (output m "echo up") (nl "up"))))))
+
+(deftest test-snapshot-of-another-process "snapshot"
+  (with-saved (s m () (machine-snapshot m))
+    ;; What starting a saved core does; that a save that failed does not
+    (check "a failed save leaves it alone" (progn (mapc #'funcall (remove 'forget-direct-areas sb-ext:*save-hooks*)) (area-usable-p (snapshot-area s))))
+    (let ((*areas-process* *areas-process*))
+      (forget-areas)
+      (check "is refused" (search "another process" (princ-to-string (failure (restore-test-machine s)))))
+      (snapshot-close s))
+    (setf (area-freed (snapshot-area s)) nil)))
+
+(deftest test-snapshot-of-an-image-machine "snapshot"
+  (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
+    (if (not (and path (plusp (length path))))
+        (format t "~&skip test-snapshot-of-an-image-machine: LINUX_TEST_IMAGE is unset~%")
+        (with-saved (s m (:image path) (output m "echo installed > /usr/share/marker") (machine-snapshot m))
+          (with-restored-test-machine (m s :image (open-image-file path))
+            (check "goes on over the same image"
+                   (string= (exec-result-stdout (machine-exec m '("sh" "-c" "cat /usr/share/marker; id -un; . /etc/os-release; echo $ID; ls /usr/bin | md5sum | wc -l")))
+                            (nl "installed" "user" "alpine" "1"))))
+          (check "not without it" (search "has to be given" (princ-to-string (failure (restore-test-machine s)))))))))
+
+(deftest test-snapshot-refuses-a-writable-disk "snapshot"
+  (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")) (disk (temp-file "disk" 4096)))
+    (push disk *temp-files*)
+    (when (and path (plusp (length path)))
+      (with-test-machine (m :image (format nil "~a,~a:rw" path disk))
+        (check "a writable disk" (search "writable disk" (princ-to-string (failure (machine-snapshot m)))))))))
+
+(deftest test-snapshot-refuses-mounts-and-programs "snapshot"
+  (with-test-host-dir (d (temp-dir "snapshot"))
+    (with-test-machine (m :mounts (list (make-mount :path "/work" :fs d)))
+      (check "mounts" (search "mounts" (princ-to-string (failure (machine-snapshot m)))))))
+  (with-test-machine (m :programs (list (make-program :path "/usr/local/bin/none" :run (constantly 0))))
+    (check "programs" (search "host programs" (princ-to-string (failure (machine-snapshot m)))))))
+
+(deftest test-snapshot-of-a-stopped-machine "snapshot"
+  (let ((m (boot-machine))) (output m "true") (machine-close m)
+    (check "a closed one" (typep (failure (machine-snapshot m)) 'machine-stopped)))
+  ;; It stops while the snapshot is waited for: by the kernel, held up by a program that does not come to rest
+  (flet ((close-amid (m delay)
+           "Ask for a snapshot, and close m delay seconds after the kernel was asked: the snapshot or the condition."
+           (let* ((asked (sb-thread:make-semaphore))
+                  (closer (spawn (lambda () (sb-thread:wait-on-semaphore asked) (when (plusp delay) (sleep delay)) (machine-close m)))))
+             (sb-int:encapsulate 'raise-irqs 'test (lambda (f bits) (funcall f bits) (when (logtest bits (ash 1 +irq-snapshot+)) (sb-thread:signal-semaphore asked))))
+             (unwind-protect (prog1 (handler-case (machine-snapshot m :timeout 20) (error (e) e))
+                               (sb-thread:signal-semaphore asked) ; had it failed before it asked
+                               (join closer))
+               (sb-int:unencapsulate 'raise-irqs 'test)))))
+    (let ((m (boot-machine)))
+      (output m "setsid sh -c 'echo $$ > /tmp/stopped; kill -STOP $$' >/dev/null 2>&1 & sleep 0.2")
+      (check "one closed meanwhile" (typep (close-amid m 0.2) 'machine-stopped)))
+    (loop for delay in '(0 0 0.001 0.002 0.003 0.004 0.006 0.01)
+          do (let ((m (boot-machine)))
+               (output m "true")
+               (let ((r (close-amid m delay)))
+                 (check (format nil "closed ~d ms into it: ~(~a~)" (* 1000 delay) (type-of r)) (typep r '(or snapshot machine-stopped)))
+                 (when (snapshot-p r) (snapshot-close r)))))))
+
+(deftest test-snapshot-blocked-by-a-stopped-program "snapshot"
+  (with-saved (s m ()
+                 (output m "setsid sh -c 'echo $$ > /tmp/stopped; kill -STOP $$' >/dev/null 2>&1 & sleep 0.2")
+                 (let ((e (failure (machine-snapshot m))))
+                   (check "says which" (and (typep e 'snapshot-blocked) (string= (snapshot-blocked-task e) "sh" :end1 2) (search "sh" (princ-to-string e)))))
+                 (output m "kill -CONT $(cat /tmp/stopped); sleep 0.1")
+                 (machine-snapshot m))
+    (with-restored-test-machine (m s) (check "and can be saved later" (string= (output m "echo up") (nl "up"))))))
+
+(deftest test-snapshots-of-a-busy-machine "snapshot"
+  (let ((last nil) (lock (sb-thread:make-mutex)))
+    (with-test-machine (m)
+      (output m "for job in 'while :; do :; done' 'while :; do seq 1 2000 | sort -rn | tail -n 1 > /tmp/piping && mv /tmp/piping /tmp/piped; done' 'while :; do sleep 0.01; done'; do
+                   setsid sh -c \"$job\" >/dev/null 2>&1 & done; while [ ! -s /tmp/piped ]; do sleep 0.01; done")
+      (let* ((stop nil)
+             (beside (spawn (lambda () (loop until stop always (string= (output m "seq 1 500 | wc -l") (nl "500"))))))
+             (takers (loop repeat 3
+                           collect (spawn (lambda ()
+                                            (handler-case
+                                                (loop repeat 3
+                                                      do (let* ((s (snapshot-in-the-end m :timeout 60))
+                                                                (before (sb-thread:with-mutex (lock) (shiftf last s))))
+                                                           (when before (snapshot-close before)))
+                                                      finally (return t))
+                                              (error (e) e)))))))
+        (check "three threads take three each" (equal (mapcar #'join takers) '(t t t)))
+        (setf stop t)
+        (check "programs ran beside them" (join beside)))
+      (check "the machine went on" (string= (output m "rm /tmp/piped; for i in $(seq 1500); do [ -s /tmp/piped ] && { cat /tmp/piped; exit; }; sleep 0.02; done; echo stuck") (nl "1"))))
+    (unwind-protect
+         (with-restored-test-machine (m last)
+           (check "and so does the restored one" (string= (output m "rm -f /tmp/piped; for i in $(seq 1500); do [ -s /tmp/piped ] && { cat /tmp/piped; exit; }; sleep 0.02; done; echo stuck") (nl "1"))))
+      (snapshot-close last))))
+
+(deftest test-abandoned-snapshot-leaves-the-machine-usable "snapshot"
+  (with-saved (s m ()
+                 (output m "true")
+                 (loop for wait in '(0 0 0 0.00005 0.0005 0.002 0.004 0.006 0.008)
+                       do (let* ((e nil) (s (handler-case (machine-snapshot m :timeout wait) (error (c) (setf e c) nil))))
+                            (check (format nil "a time-out of ~f ms" (* 1000 wait)) (or s (typep e 'deadline-exceeded)))
+                            (when s (snapshot-close s))))
+                 (check "left by a throw" (eq :left (catch 'out (sb-int:encapsulate 'raise-irqs 'test (lambda (f bits)
+                                                                                             (funcall f bits)
+                                                                                             (when (logtest bits (ash 1 +irq-snapshot+)) (throw 'out :left))))
+                                                      (unwind-protect (machine-snapshot m) (sb-int:unencapsulate 'raise-irqs 'test)))))
+                 (check "nothing is asked for any more" (null *snapshot-request*))
+                 (let ((e (progn (sb-int:encapsulate 'map-area 'test (lambda (f bytes) (declare (ignore f bytes)) (error "no memory")))
+                                 (unwind-protect (failure (machine-snapshot m)) (sb-int:unencapsulate 'map-area 'test)))))
+                   (check "no memory for it" (and (typep e 'linux-error) (search "no memory" (princ-to-string e)))))
+                 (snapshot-in-the-end m))
+    (with-restored-test-machine (m s) (check "the next is good" (string= (output m "echo up") (nl "up"))))))
+
+(deftest test-snapshot-and-the-jits "snapshot"
+  (let ((sum "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo $((i*7919%65536)); done | sort -n | md5sum")
+        (jits (if (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:direct nil t) '(nil t))))
+    (dolist (from jits)
+      (let (want)
+        (with-saved (s m (:jit from) (setf want (output m sum))
+                         (output m (format nil "setsid sh -c '~a' >/dev/null 2>&1 & while [ ! -s /tmp/tick ]; do sleep 0.01; done" *ticking*))
+                         (snapshot-in-the-end m))
+          (dolist (to jits)
+            (with-restored-test-machine (m s :jit to)
+              (check (format nil "saved with ~s, restored with ~s" from to) (and (string= (output m sum) want) (string= (output m *still-ticking*) (nl "ticking"))))
+              (when to
+                (check "which works there" (plusp (getf (machine-jit-stats m) (if (eq to :direct) :native :requests))))))))))))
 
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
