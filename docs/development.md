@@ -27,6 +27,7 @@
 | `docs/` | The guide, the JITs, and this file |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
+| `examples/` | Examples that are too long for the guide |
 | `scripts/` | For development: load from the repository, build a core, boot on the console |
 | `tools/` | Helpers for the tests (Go) |
 | `roswell/` | The Roswell script (the `cl-linux` command) |
