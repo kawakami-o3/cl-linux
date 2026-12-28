@@ -51,6 +51,12 @@
                   (checksum f 34 (length f))
                   (transport-checksum f (be32 f 26) (be32 f 30) (aref f 23))))))
 
+;;; ---- The queue for the guest ----
+(let ((net (make-net)) (old nil))
+  (net-deliver net (list (make-octets 14) (make-octets 15))) (setf old (net-to-guest net))
+  (let ((*net* net)) (net-dev-recv 0 0) (expect "a frame taken holds on to none behind it" (list (length old) (net-count net) (net-dev-rx-len)) '(1 1 15))
+    (net-dev-recv 0 0) (net-deliver net (list (make-octets 16))) (expect "and the queue goes on" (list (net-count net) (net-dev-rx-len)) '(1 16))))
+
 ;;; ---- Checksum ----
 (expect "the checksum of RFC 1071's example" (checksum (octets #x00 #x01 #xf2 #x03 #xf4 #xf5 #xf6 #xf7) 0 8) (logxor #xffff #xddf2))
 (expect "of an odd number of bytes" (checksum (octets 1 2 3) 0 3) (logxor #xffff #x0402))

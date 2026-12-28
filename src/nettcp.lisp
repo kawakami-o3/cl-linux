@@ -31,6 +31,9 @@
 (defconstant +busy-frames+ 2048
   "Frames waiting for the guest beyond which no more data is sent. Well below +max-queued-frames+: a frame lost there is
    missed for a second")
+(defconstant +busy-frames-bulk+ 1536
+  "The same for a connection with much under way: a few of those keep the queue as full as they may, and others need room, too")
+(defconstant +bulk+ (* 64 1024))
 (defconstant +first-timeout+ 1 "Seconds until something is sent again")
 (defconstant +last-timeout+ 8 "It doubles up to this")
 (defconstant +max-retries+ 8 "Times something is sent again in vain before the connection is given up")
@@ -54,6 +57,8 @@
 (defstruct ring
   "Bytes in order: size of them, from head on, around the end of buf (whose length is a power of 2)."
   (buf nil :type (or null octets)) (head 0 :type fixnum) (size 0 :type fixnum))
+
+(defun ring-capacity (r) (length (ring-buf r)))
 
 (defun ring-copy (r at to start n)
   "Copy n bytes of r, from the at-th on, to the octets to at start."
@@ -100,6 +105,7 @@
   (guest-port 0 :read-only t) (ip 0 :read-only t) (port 0 :read-only t) ; port at ip is where the guest connects to
   (state :connecting)                   ; then :syn-received, :established, :closed
   (on-close nil)                        ; called once, when it ends: with it, and whether the remote has all the guest sent, its end included
+  (link nil)                            ; what carries it on (netsock.lisp)
   (out nil) (out-count 0)               ; the frames made in this call, latest first
   ;; From the guest
   (irs 0 :read-only t)                  ; its first sequence number
@@ -208,7 +214,9 @@
       (let ((at (+ (net-now (tcp-net c)) wait)))
         (when (or (null (tcp-deadline c)) (< at (tcp-deadline c))) (setf (tcp-deadline c) at))))))
 
-(defun tcp-busy-p (c) (>= (+ (net-count (tcp-net c)) (tcp-out-count c)) +busy-frames+))
+(defun tcp-busy-p (c)
+  (>= (+ (net-count (tcp-net c)) (tcp-out-count c))
+      (if (> (seq- (tcp-nxt c) (tcp-una c)) +bulk+) +busy-frames-bulk+ +busy-frames+)))
 
 (defun tcp-syn-ack (c)
   (tcp-emit c (logior +syn+ +ack+) (tcp-una c)

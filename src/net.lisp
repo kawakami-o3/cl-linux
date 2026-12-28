@@ -6,8 +6,9 @@
 ;;;;   10.0.2.3      DNS server
 ;;;;   10.0.2.15     the guest (handed out by DHCP)
 ;;;;
-;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp). No packet of the guest leaves the host yet,
-;;;; and there is no way to ask for a network in the public API: *network* (linux.lisp) turns it on for the tests.
+;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp), and carries TCP connections on
+;;;; (nettcp.lisp, netsock.lisp). There is no way to ask for a network in the public API yet: *network* (linux.lisp) turns it
+;;;; on for the tests.
 ;;;;
 ;;;; Two layers. net-handle, on the network's thread (netloop.lisp), takes a frame of the guest and returns the frames
 ;;;; that answer it at once; later answers go to net-deliver. It does not touch the guest's memory. The device (net-dev-*,
@@ -19,6 +20,8 @@
 (defconstant +max-ip-payload+ (- 1500 20) "The most a frame for the guest carries above its IPv4 header: the guest's MTU is 1500")
 (defconstant +max-queued-frames+ 4096
   "Frames waiting for the guest, at most. It loses the ones beyond, as on a real link; TCP sends them again")
+
+(defconstant +drained-frames+ 1024 "Frames left for the guest at which connections that were held back go on")
 
 (defconstant +ether-arp+ #x0806)
 (defconstant +ether-ipv4+ #x0800)
@@ -44,6 +47,10 @@
   "What a new network asks for the addresses of a name: it returns a list of them (integers), nil if there is no such name, or
    fails. The tests put their own here.")
 
+(defvar *net-route* nil
+  "For the tests: a function that gets the address (an integer) and port a new network is to connect to, once the rules have
+   allowed it, and returns those to use in their place.")
+
 (defstruct net
   (rules (make-network) :read-only t)   ; where the guest may go (netrule.lisp)
   (resolve *resolve-host* :read-only t)
@@ -57,6 +64,10 @@
   (tcps (make-hash-table))              ; the guest's connections (nettcp.lisp)
   (iss (random (ash 1 32) (make-random-state t))) ; the first number of the last one: here, of none
   (now 0)                               ; the time for them, in seconds
+  (route *net-route* :read-only t)      ; the rest: netsock.lisp
+  (buffer nil)                          ; what is read of a remote goes here first
+  (to-guest-bytes 0)                    ; what the connections' buffers for the guest take
+  (turn 0)                              ; of those that were held back, which one is the next to go on first
   ;; What waits for that thread, latest first; any thread, under the lock (netloop.lisp)
   (in-lock (sb-thread:make-mutex :name "net from guest"))
   (in nil) (in-bytes 0)
@@ -66,7 +77,8 @@
   (thread nil)
   ;; Frames the kernel has not taken yet, oldest first; any thread, under the lock
   (lock (sb-thread:make-mutex :name "net to guest"))
-  (to-guest nil) (tail nil) (count 0))
+  (to-guest nil) (tail nil) (count 0)
+  (waiting nil))                        ; the thread wants to be told when most of them are gone
 
 ;;; ---- Frames ----
 
@@ -169,7 +181,8 @@
         (setf (net-mac net) (subseq f 6 12))
         (case (aref f 23)
           (#.+ip-icmp+ (handle-icmp net f l4 end))
-          (#.+ip-udp+ (handle-udp net f l4 end)))))))
+          (#.+ip-tcp+ (handle-tcp net f l4 end))
+        (#.+ip-udp+ (handle-udp net f l4 end)))))))
 
 (defun handle-icmp (net f l4 end)
   (when (and (>= (- end l4) 8) (= (aref f l4) 8)) ; echo requests only
@@ -282,13 +295,25 @@
         (sb-thread:with-mutex ((net-lock net)) (if (net-to-guest net) (length (car (net-to-guest net))) 0))
         0)))
 
+(defun net-drained-p (net &optional tell)
+  "Whether the guest has taken most of its frames. If not and tell is true, the network's thread is woken once it has."
+  (sb-thread:with-mutex ((net-lock net))
+    (or (<= (net-count net) +drained-frames+)
+        (progn (when tell (setf (net-waiting net) t)) nil))))
+
 (defun net-dev-recv (buf max)
   "Take the next frame off the queue: at most max bytes of it go to buf (none if buf is 0: the driver drops it). Its length."
-  (let* ((net *net*)
+  (let* ((net *net*) (wake nil)
          (f (and net (sb-thread:with-mutex ((net-lock net))
                        (when (net-to-guest net)
                          (decf (net-count net))
-                         (pop (net-to-guest net)))))))
+                         (when (and (net-waiting net) (<= (net-count net) +drained-frames+))
+                           (setf (net-waiting net) nil wake t))
+                         ;; Cut off: a cell that has grown old would keep alive all that ever came after it
+                         (let ((cell (net-to-guest net)))
+                           (setf (net-to-guest net) (shiftf (cdr cell) nil))
+                           (car cell)))))))
+    (when wake (net-post net (lambda ())))
     (cond ((null f) 0)
           (t (let ((n (min (length f) (max max 0))))
                (when (and (/= buf 0) (guest-range-p buf n)) (copy-in buf f :end n)))
