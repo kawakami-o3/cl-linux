@@ -904,6 +904,33 @@
          (setf (m64 *cpu*) 0)))
 (check "registers outside it are refused" (handler-case (progn (direct-run *cpu* (- *ram-bytes* 16)) nil) (error () t)))
 
+;;; ---- Installing code ----
+
+;; Thrown out of at any moment of it: the code that is there, on the same page of the host, still runs
+(clean)
+(reset-code)
+(code 0 (mov 1 7) +svc+)
+(go-at +code-va+)
+(let ((me sb-thread:*current-thread*) (thrown 0) (wrong 0) (n 500) (pos **code-pos**))
+  (loop repeat n
+        do (let* ((ready nil)
+                  (th (sb-thread:make-thread
+                       (lambda ()
+                         (loop until ready)
+                         (let ((until (+ (get-internal-real-time) (rnd 100)))) (loop while (< (get-internal-real-time) until)))
+                         (sb-thread:interrupt-thread me (lambda () (throw 'out :thrown)))))))
+             (fill **w** #xd503201f)
+             (when (eq :thrown (catch 'out
+                                 (setf ready t)
+                                 (loop (setf **code-pos** pos) (install-code 16))))
+               (incf thrown))
+             (sb-thread:join-thread th)
+             (setf (reg 1) 0)
+             (handler-case (go-at +code-va+) (error () nil))
+             (unless (= (reg 1) 7) (incf wrong))))
+  (check (format nil "code still runs after a throw out of installing more (~d of ~d thrown, ~d wrong)" thrown n wrong)
+         (and (= thrown n) (= wrong 0))))
+
 ;;; ---- The code area full ----
 
 (clean)

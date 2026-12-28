@@ -102,21 +102,33 @@
 ;;; ---- The code area ----
 
 (defconstant +host-page+ 16384)
+(declaim (type (simple-array (unsigned-byte 32) (8192)) **w32**))
+(sb-ext:defglobal **w32** (make-array 8192 :element-type '(unsigned-byte 32))) ; **w** as it goes to the code area
+
+(defun map-code-area (bytes)
+  "Memory a thread may either write or run, as it says itself; at first it runs it."
+  (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write sb-posix:prot-exec)
+                 (logior sb-posix:map-private sb-posix:map-anon #x800) -1 0)) ; MAP_JIT
 
 (defun install-code (n)
-  "Copy the first n words of **w** to the code area's free end. The host pages written lose execution meanwhile: no
-   task but this one runs."
-  (declare (type fixnum n))
+  "Copy the first n words of **w** to the code area's free end."
+  (declare (type (integer 0 8192) n))
   #+(and arm64 darwin)
-  (let* ((start (* 4 **code-pos**)) (bytes (* 4 n)) (from (logandc2 start (1- +host-page+)))
-         (page (sb-sys:sap+ **code** from)) (size (- (+ start bytes) from)) (to (sb-sys:sap+ **code** start)))
-    (sb-posix:mprotect page size (logior sb-posix:prot-read sb-posix:prot-write))
-    (dotimes (i n) (setf (sb-sys:sap-ref-32 to (* 4 i)) (aref **w** i)))
-    (sb-posix:mprotect page size (logior sb-posix:prot-read sb-posix:prot-exec))
-    (sb-alien:alien-funcall (sb-alien:extern-alien "sys_icache_invalidate"
-                                                   (function sb-alien:void sb-sys:system-area-pointer sb-alien:unsigned-long))
-                            to bytes)
-    (incf **code-pos** n)
+  (let* ((bytes (* 4 n)) (to (sb-sys:sap+ **code** (* 4 **code-pos**))) (w **w32**))
+    (dotimes (i n) (setf (aref w i) (aref **w** i)))
+    ;; While SBCL's jit_memcpy copies, this thread can run nothing in such memory. macOS was seen to let a signal's handler
+    ;; run there all the same, and the copy go on after it, which a GC's stop needs. That an interrupt's function could run
+    ;; there too, and throw, is not counted on
+    (sb-sys:without-interrupts
+      (sb-sys:with-pinned-objects (w)
+        (sb-alien:alien-funcall (sb-alien:extern-alien "jit_memcpy"
+                                                       (function sb-alien:void sb-sys:system-area-pointer
+                                                                 sb-sys:system-area-pointer sb-alien:unsigned-long))
+                                to (sb-sys:vector-sap w) bytes))
+      (sb-alien:alien-funcall (sb-alien:extern-alien "sys_icache_invalidate"
+                                                     (function sb-alien:void sb-sys:system-area-pointer sb-alien:unsigned-long))
+                              to bytes)
+      (incf **code-pos** n))
     (sb-sys:sap-int to))
   #-(and arm64 darwin)
   (error "a64: ~d words for another host" n))
@@ -662,7 +674,7 @@
         ;; The areas are the process's: a saved core has none (forget-direct-areas)
         (when (= 0 (sb-sys:sap-int **code**))
           (let ((state (funcall map state-bytes)))
-            (setf **code** (funcall map *direct-code-bytes*)
+            (setf **code** (map-code-area *direct-code-bytes*)
                   **st** (sb-sys:sap+ state +host-page+)))))
       (install-stubs-code)
       (setf **ram** *ram-bytes* **pages** (make-array (ceiling *ram-bytes* +page+) :initial-element nil)
