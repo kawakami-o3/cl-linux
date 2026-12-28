@@ -94,4 +94,5 @@ sbcl --core kernel.core --non-interactive --load tests/exec-test.lisp
 ## Benchmarks
 
 The files of `bench/` say at their top what they measure and how to run them. Several are the same measurement as a
-go-linux benchmark; those of the guest took 1.1 to 1.4 times as long as on go-linux, both without a JIT.
+go-linux benchmark; those of the guest took 1.1 to 1.4 times as long as on go-linux, both without a JIT. The network was not
+compared: `bench/bench-network.lisp` measured 700 to 900 MB/s to the guest and 1,400 MB/s from it on an arm64 Mac.
