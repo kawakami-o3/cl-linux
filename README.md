@@ -31,10 +31,11 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - Lisp functions the guest runs as programs
 - Files copied in and out, or read and written in place
 - Lisp streams to the guest's servers, and their ports published on the host
+- The guest's own connections to the outside, as far as you allow them: by name, address and port, or by a Lisp function
 - A shell of the guest, or the kernel's console, on your terminal
 - Optional JITs for the guest's programs: `:jit t`, or `:jit :direct` (experimental, macOS on arm64)
 
-Not yet: the guest's own network (to the outside), host directories on Linux hosts, OCI images, snapshots.
+Not yet: host directories on Linux hosts, OCI images, snapshots.
 
 ## Documentation
 
@@ -62,6 +63,7 @@ With Roswell:
 ros install kawakami-o3/cl-linux
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # a shell of the guest on this terminal
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # the kernel's console; Ctrl-] leaves
 ```
 

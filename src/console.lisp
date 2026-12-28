@@ -45,7 +45,8 @@
           (finish-output *standard-output*) (finish-output *error-output*)
           ;; TCSANOW, not TCSAFLUSH: keys typed already are kept for the guest
           (sb-posix:tcsetattr fd sb-posix:tcsanow raw)
-          (unwind-protect (funcall fn)
+          (unwind-protect (progn (setf *raw-terminal* t) (funcall fn)) ; set, not bound: other threads write to the terminal
+            (setf *raw-terminal* nil)
             (ignore-errors (sb-posix:tcsetattr fd sb-posix:tcsanow saved)))))))
 
 (defmacro with-raw-terminal ((&optional (fd 0)) &body body)
@@ -233,22 +234,32 @@
   (queue-input (if (stringp data) (utf8 data) (coerce data '(simple-array (unsigned-byte 8) (*)))))
   nil)
 
-(defun run-console (&key image (memory-bytes 0) timeout (escape 29) (report t))
+(defun network-waiter (m)
+  "A thread that sees to the guest's network (wait-for-network) while the terminal is in use, and says so if it fails."
+  (sb-thread:make-thread
+   (lambda ()
+     (handler-case (wait-for-network m)
+       (error (e) (unless (machine-stopped-p m) (say-line "~a" e)))))
+   :name "console network"))
+
+(defun run-console (&key image (memory-bytes 0) network timeout (escape 29) (report t))
   "Boot a machine on this process's terminal, as go-linux's golinux console: its console writes to standard output
    (file descriptor 1), and what is typed goes to the console's shell (the terminal is raw: every key goes to the
    guest, Ctrl-C and Ctrl-Z too). Returns, with the machine closed, once the guest powers off (poweroff -f), after
    timeout seconds or at the escape byte (29: Ctrl-], as telnet's); the end of the input (a pipe's) is not the end.
    The value says which: (:escape), (:timeout) or how the machine stopped (machine-result's form: (:halt ...),
    (:panic ...)). report writes it to *error-output*. In an editor's REPL, whose streams are not this process's
-   file descriptors, it signals an error: use machine-shell or machine-console-input there."
+   file descriptors, it signals an error: use machine-shell or machine-console-input there. network is new-machine's."
   (unless (stdin-stream-p *standard-input*)
     (error 'linux-error :message "linux: run-console needs this process's own terminal (*standard-input* reads something else): use machine-shell or machine-console-input"))
   (finish-output *standard-output*)
   (let* ((out (make-instance 'fd-octet-stream :fd 1 :direction :output))
-         (m (new-machine :image image :memory-bytes memory-bytes :console out))
-         (deadline (deadline-from timeout)) (why nil) (lock (sb-thread:make-mutex :name "console")))
+         (deadline (deadline-from timeout))
+         (m (let ((*wait-for-network* nil)) (new-machine :image image :memory-bytes memory-bytes :network network :console out)))
+         (waiter nil) (why nil) (lock (sb-thread:make-mutex :name "console")))
     (unwind-protect
          (with-raw-terminal (0)
+           (when (machine-net m) (setf waiter (network-waiter m)))
            (let ((typeahead (take-typeahead)))
              (when typeahead (ignore-errors (machine-console-input m typeahead))))
            (let ((pump (pump-fd 0 (lambda () (sb-thread:with-mutex (lock) why))
@@ -268,6 +279,7 @@
                (sb-thread:with-mutex (lock) (setf why (or why '(:aborted))))
                (sb-thread:join-thread pump :default nil))))
       (machine-close m)
+      (when waiter (sb-thread:join-thread waiter :default nil))
       ;; Left in the middle of the guest's output: plain characters and a shown cursor again
       (when (fd-terminal-p 1)
         (let ((reset (sb-ext:string-to-octets (format nil "~c[0m~c[?25h" (code-char 27) (code-char 27)))))

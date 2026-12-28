@@ -7,8 +7,7 @@
 ;;;;   10.0.2.15     the guest (handed out by DHCP)
 ;;;;
 ;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp), and carries TCP connections
-;;;; (nettcp.lisp, netsock.lisp) and UDP datagrams (netudp.lisp) on. There is no way to ask for a network in the public API yet: *network* (linux.lisp) turns it
-;;;; on for the tests.
+;;;; (nettcp.lisp, netsock.lisp) and UDP datagrams (netudp.lisp) on.
 ;;;;
 ;;;; Two layers. net-handle, on the network's thread (netloop.lisp), takes a frame of the guest and returns the frames
 ;;;; that answer it at once; later answers go to net-deliver. It does not touch the guest's memory. The device (net-dev-*,

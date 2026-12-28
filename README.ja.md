@@ -31,10 +31,11 @@
 - Lisp の関数を、ゲストのプログラムとして動かす
 - ファイルを出し入れする。ゲストのファイルをその場で読み書きする
 - ゲストのサーバに Lisp の stream で接続する。そのポートをホストに公開する
+- 許した相手 (名前、番地、port、または Lisp の関数で決める) にだけ、ゲストから外へ通信させる
 - ゲストのシェルやカーネルのコンソールを、手元の端末で使う
 - ゲストのプログラムを速くする JIT (任意): `:jit t`、または `:jit :direct` (実験的。macOS/arm64 のみ)
 
-まだないもの: ゲスト自身のネットワーク (外への通信)、Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット。
+まだないもの: Linux ホストでのホストのディレクトリ、OCI イメージ、スナップショット。
 
 ## ドキュメント
 
@@ -63,6 +64,7 @@ Roswell:
 ros install kawakami-o3/cl-linux
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # ゲストのシェルをこの端末で
+UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # カーネルのコンソール。Ctrl-] で抜ける
 ```
 

@@ -103,23 +103,34 @@
                               port)))))
 
 ;;; ---- Patterns ----
-;;; Read: :any, (:address first last), (:name name), (:below ".example.com") or (:any-end "example.")
+;;; Read: :any, (:address first last), (:name name), (:below ".example.com") or (:any-end "example."), or one of those for one
+;;; port: (:port port pattern)
 
 (defun bad-pattern (s why) (lerror "linux: network: ~s is not a pattern: ~a" s why))
 
 (defun read-pattern (s)
-  "A pattern of hosts, read."
+  "A pattern of hosts, and of a port if it ends in one, read."
   (unless (stringp s) (bad-pattern s "it is not a string"))
-  (flet ((name (part)
+  (let ((colon (position #\: s)))
+    (if colon
+        (let ((port (read-decimal (subseq s (1+ colon)) 65535)))
+          (unless (and port (plusp port))
+            (bad-pattern s "after a : comes a port, from 1 to 65535, and nothing else (no http://, and no IPv6)"))
+          (list :port port (read-host-pattern (subseq s 0 colon) s)))
+        (read-host-pattern s s))))
+
+(defun read-host-pattern (s whole)
+  "The pattern of hosts s, a part of the pattern whole."
+  (flet ((bad-pattern (part why) (declare (ignore part)) (bad-pattern whole why))
+         (name (part)
            (or (read-host-name part)
-               (bad-pattern s (cond ((find #\: s) "names and IPv4 addresses only (a predicate can look at the port)")
-                                    ((find #\* s) "a * stands for all of the first labels, or for the last one: *.example.com, example.*, or * alone")
+               (bad-pattern whole (cond ((find #\* s) "a * stands for all of the first labels, or for the last one: *.example.com, example.*, or * alone")
                                     (t "neither a host name nor an IPv4 address"))))))
     (let ((slash (position #\/ s)))
       (cond ((string= s "*") :any)
             (slash
              (let ((ip (read-ipv4 (subseq s 0 slash))) (bits (read-decimal (subseq s (1+ slash)) 32)))
-               (unless (and ip bits) (bad-pattern s "a range of addresses is as 203.0.113.0/24"))
+               (unless (and ip bits) (bad-pattern s "a / is for a range of addresses, as in 203.0.113.0/24"))
                (let ((rest (1- (ash 1 (- 32 bits)))))
                  (unless (zerop (logand ip rest))
                    (bad-pattern s (format nil "the range that holds this address is ~a/~d" (ipv4-string (logandc2 ip rest)) bits)))
@@ -134,22 +145,26 @@
             (t (list :name (name s)))))))
 
 (defun pattern-matches-p (pattern d)
-  "Whether a pattern that was read matches one of d's names, or its address."
+  "Whether a pattern that was read matches one of d's names, or its address; and its port, if it says one."
   (if (eq pattern :any)
       t
       (destructuring-bind (kind a &optional b) pattern
-        (if (eq kind :address)
-            (and (destination-ip d) (<= a (destination-ip d) b))
+        (case kind
+          (:address (and (destination-ip d) (<= a (destination-ip d) b)))
+          ;; Without a look at the port when a name is looked up: it is not known yet, and is judged when the guest connects
+          (:port (and (or (null (destination-port d)) (= (destination-port d) a)) (pattern-matches-p b d)))
+          (t
             (some (lambda (name)
                     (ecase kind
                       (:name (string= name a))
                       (:below (ends-with-p name a))
                       (:any-end (and (starts-with-p name a) (not (find #\. name :start (length a)))))))
-                  (destination-name-list d))))))
+                  (destination-name-list d)))))))
 
 (defun destination-matches-p (d &rest patterns)
   "Whether one of the patterns matches one of d's names, or its address: example.com, *.example.com (all below it, not itself),
-   example.* (any one last label), 203.0.113.7, 203.0.113.0/24, or * (anything). For use in a predicate."
+   example.* (any one last label), 203.0.113.7, 203.0.113.0/24, or * (anything). Each may end in a port, as in
+   example.com:443: it matches that port alone, over TCP and UDP, and any lookup of the name. For use in a predicate."
   (some (lambda (p) (pattern-matches-p p d)) (mapcar #'read-pattern patterns))) ; all are read, so that a bad one is an error
 
 ;;; ---- Rules ----
@@ -159,6 +174,38 @@
   (allow nil :read-only t)
   (private nil :read-only t)
   (failures 0 :type sb-ext:word))       ; of predicates, over all machines
+
+(defun ip-range (pattern) (rest (read-pattern pattern)))
+(defun in-ranges-p (ip ranges) (loop for (first last) in ranges thereis (<= first ip last)))
+
+(defparameter *private-ranges*
+  (mapcar #'ip-range '("10.0.0.0/8" "100.64.0.0/10" ; internal in many clouds
+                       "169.254.0.0/16"             ; link-local; clouds serve credentials there
+                       "172.16.0.0/12" "192.0.0.0/24" "192.168.0.0/16"
+                       "198.18.0.0/15"))            ; for tests of networks; some proxies hand these out
+  "What needs private's permission, besides the host's own addresses.")
+
+(defparameter *unreachable-ranges* (mapcar #'ip-range '("0.0.0.0/8" "10.0.2.0/24" "127.0.0.0/8" "224.0.0.0/3"))
+  "What remote-ip-p says no to, whatever the rules say.")
+
+(defun pattern-within-p (pattern ranges)
+  "Whether a pattern that was read is of addresses that are all in one of ranges."
+  (case (if (consp pattern) (first pattern))
+    (:port (pattern-within-p (third pattern) ranges))
+    (:address (loop for (first last) in ranges thereis (<= first (second pattern) (third pattern) last)))))
+
+(defun refuse-within (patterns ranges why)
+  "An error if one of patterns, strings, can only match addresses in ranges."
+  (when (consp patterns)
+    (let ((p (find-if (lambda (p) (pattern-within-p (read-pattern p) ranges)) patterns)))
+      (when p (lerror "linux: network: ~s would permit nothing: ~a" p why)))))
+
+(defun patterns-meet-p (a b)
+  "Whether patterns that were read, of which a is of addresses, can match the same connection. Any address can have the name of b."
+  (flet ((port (p) (when (eq (first p) :port) (second p))) (hosts (p) (if (eq (first p) :port) (third p) p)))
+    (let ((a (hosts a)) (pa (port a)) (b (if (consp b) (hosts b) b)) (pb (and (consp b) (port b))))
+      (and (or (null pa) (null pb) (= pa pb))
+           (or (atom b) (not (eq (first b) :address)) (and (<= (second a) (third b)) (<= (second b) (third a))))))))
 
 (defun read-rule (what x)
   (cond ((member x '(nil t)) x)
@@ -175,22 +222,24 @@
   "What a guest may reach. allow is a list of patterns (destination-matches-p), a predicate of a destination, t for anything, or
    nil for nothing. Addresses of internal networks are refused whatever allow says, unless private, of the same forms, permits
    them too: for all that allow permits, so private t lets whoever answers for a name that is allowed lead the guest to any of
-   them. Some are refused whatever both say: the guest's own network, loopback, multicast (remote-ip-p)."
-  (%make-network (read-rule :allow allow) (read-rule :private private)))
+   them. The two are asked apart: a port that is to narrow private's hosts has to be in private. Some addresses are refused
+   whatever both say: the guest's own network, loopback, multicast. A pattern of addresses that could permit nothing is an error,
+   and so is private alone."
+  (let ((network (%make-network (read-rule :allow allow) (read-rule :private private))))
+    (when (and private (null allow))
+      (lerror "linux: network: private permits nothing by itself: what it names has to be in allow too"))
+    (dolist (rule (list allow private))
+      (refuse-within rule *unreachable-ranges* "a guest never reaches the host's loopback, its own network (10.0.2.0/24), 0.0.0.0/8 or multicast"))
+    (when (and (consp allow) (consp (network-private network)))
+      (loop for p in allow for read in (network-allow network)
+            when (and (pattern-within-p read *private-ranges*) (notany (lambda (q) (patterns-meet-p read q)) (network-private network)))
+              do (lerror "linux: network: ~s would permit nothing: private has no pattern for these internal addresses and this port" p)))
+    (unless private (refuse-within allow *private-ranges* "internal addresses need make-network's private too (cl-linux --allow-private)"))
+    network))
 
 (defun as-network (x)
   "The network that x stands for: one of make-network, nil for none, or what its allow takes."
   (if (or (null x) (network-p x)) x (make-network :allow x)))
-
-(defun ip-range (pattern) (rest (read-pattern pattern)))
-(defun in-ranges-p (ip ranges) (loop for (first last) in ranges thereis (<= first ip last)))
-
-(defparameter *private-ranges*
-  (mapcar #'ip-range '("10.0.0.0/8" "100.64.0.0/10" ; internal in many clouds
-                       "169.254.0.0/16"             ; link-local; clouds serve credentials there
-                       "172.16.0.0/12" "192.0.0.0/24" "192.168.0.0/16"
-                       "198.18.0.0/15"))            ; for tests of networks; some proxies hand these out
-  "What needs private's permission, besides the host's own addresses.")
 
 (defun ask-rule (rule d)
   "What rule says of d without calling a predicate: :allow, :deny or :ask."
@@ -221,13 +270,16 @@
                 ((member :ask said) :ask)
                 (t :allow))))))
 
-(defun network-permits-p (network d own)
-  "Whether the guest may go to d, t or nil, calling the predicates if need be: in the caller's thread, for as long as they take."
-  (ecase (network-verdict network d own)
-    (:allow t)
-    (:deny nil)
-    (:ask (every (lambda (rule) (ecase (ask-rule rule d) (:allow t) (:ask (predicate-permits-p network rule d))))
-                 (rules-for network d own)))))
+(defun network-permits-p (network d &optional (own (host-addresses)))
+  "Whether a guest with this network (new-machine's) may go to d, t or nil, calling the predicates if need be: in the caller's
+   thread, for as long as they take. own is a list of the host's own addresses, as integers, which count as internal."
+  (let ((network (as-network network)))
+    (when network
+      (ecase (network-verdict network d own)
+        (:allow t)
+        (:deny nil)
+        (:ask (every (lambda (rule) (ecase (ask-rule rule d) (:allow t) (:ask (predicate-permits-p network rule d))))
+                     (rules-for network d own)))))))
 
 (defconstant +max-said-failures+ 10 "Failures of a network's predicates that are written to *error-output*: the guest could repeat them")
 
@@ -235,6 +287,17 @@
   "The value of body, which runs the user's code; nil if that fails in any way or chooses to abort."
   `(handler-case (with-simple-restart (abort "Give up on this.") ,@body)
      (serious-condition () nil)))
+
+(defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
+
+(defun say-line (control &rest args)
+  "Write a line to *error-output*, from any thread; nothing if that fails, as when the stream is closed."
+  (or-nothing
+    (let ((text (format nil "cl-linux: ~?" control args)))
+      (if *raw-terminal*
+          (format *error-output* "~c~%~{~a~c~%~}" #\Return (loop for line in (split-at #\Newline text) collect line collect #\Return))
+          (format *error-output* "~&~a~%" text))
+      (finish-output *error-output*))))
 
 (defun failure-text (e)
   "What condition e says. A stack or heap that is exhausted has no room to say it."
@@ -252,9 +315,8 @@
         (when failure
           (let ((n (1+ (sb-ext:atomic-incf (network-failures network)))))
             (when (<= n +max-said-failures+)
-              (or-nothing               ; the stream may be closed
-                (format *error-output* "~&cl-linux: network: refused ~a, as the predicate failed: ~a~@[ (further failures are not shown)~]~%"
-                        (or (connection-string d) (first (destination-name-list d))) failure (= n +max-said-failures+)))))
+              (say-line "network: refused ~a, as the predicate failed: ~a~@[ (further failures are not shown)~]"
+                        (or (connection-string d) (first (destination-name-list d))) failure (= n +max-said-failures+))))
           nil))))
 
 ;;; ---- The names the guest got its addresses for ----

@@ -107,8 +107,7 @@
 (defun net-fault (net e)
   "Something of the guest's was given up for error e. The guest could repeat it: say so only at first."
   (when (<= (incf (net-faults net)) 3)
-    (or-nothing                         ; the stream may be closed
-      (format *error-output* "~&cl-linux: network: a frame of the guest was dropped, or a connection ended: ~a~%" (failure-text e)))))
+    (say-line "network: a frame of the guest was dropped, or a connection ended: ~a" (failure-text e))))
 
 (defun net-work (net readable)
   "Handle what was posted, or a part of it, and the names that are due."
@@ -126,7 +125,7 @@
            (serious-condition (e) (setf failure (failure-text e))))
       (unwind-protect (links-end net) (net-end net)))
     (when failure
-      (or-nothing (format *error-output* "~&cl-linux: network: stopped; the machine goes on without it: ~a~%" failure)))))
+      (say-line "network: stopped; the machine goes on without it: ~a" failure))))
 
 (defun net-start (net)
   "Start the network's thread. Frames may have been posted before."

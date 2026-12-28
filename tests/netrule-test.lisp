@@ -49,7 +49,8 @@
       do (expect (format nil "~a permits ~a: ~a" pattern address want) (permits (allow pattern) (to address)) want))
 (dolist (s '("" "." ".." "*." "**" "*.*" "*.*." "*.example.*" "a.*.example.com" "*ample.com" "exam*" "*.exam*le.com" "example.*." "example..*"
              "example..com" "example.com.." ".example.com" "*..example.com" ".*"
-             " example.com" "example.com " "exam ple.com" "example.com/24" "*.com/24" "*/0" "http://example.com" "example.com:443" "[::1]" "::1" "2001:db8::/32"
+             " example.com" "example.com " "exam ple.com" "example.com/24" "*.com/24" "*/0" "http://example.com" "http://example.com:80" "example.com:" "example.com:0" "example.com:080" "example.com:65536" "example.com:443:1" "example.com:https" "example.com: 443" "example.com:+443"
+             ":443" "example.com:80/24" "example.com:443." "[::1]" "::1" "2001:db8::/32"
              "1.2.3" "1.2.3.4.5" "300.1.1.1" "010.0.0.1" "1.2.3.04" "1.2.3.+4" "1.2.3. 4" "1.2.3.-4" "1.2.3." "7" "10.*" "203.0.113.*" "0x7f.0x1" "1.2.3.0x4" "0X7F000001" "10.0x0.*" "*.1.2.3" "*.0.0.1" "a.7"
              "10.0.0.0/" "10.0.0.0/08" "10.0.0.0/-1" "10.0.0.0/+8" "10.0.0.0/33" "10.0.0.0/8/8" "10.0.0.0/ 8" "/8" "10/8" "10.0.0.5/0" "10.0.0.5/8" "203.0.113.1/24"
              "10.0.0.0/255.0.0.0" "1.2.3.4294967300"
@@ -65,7 +66,8 @@
       do (expect-refusal (format nil "no pattern: ~a" what) (make-network :allow (list s))))
 (expect "a label of 63 and a name of 253 are"
         (failure (allow (format nil "~{~a~^.~}" (append (loop repeat 3 collect (make-string 63 :initial-element #\a)) (list (make-string 61 :initial-element #\b)))))) nil)
-(expect-refusal "a port is pointed to predicates" (allow "example.com:443") "a predicate can look at the port")
+(expect-refusal "a port that is none is shown whole" (allow "example.com:https") "\"example.com:https\" is not a pattern: after a : comes a port")
+(expect-refusal "and so is what is before a port" (allow "a..b:443") "\"a..b:443\" is not a pattern: neither a host name")
 (expect-refusal "an address in a range is answered with the range" (allow "203.0.113.9/24") "203.0.113.0/24")
 (expect "destination-matches-p of several patterns"
         (list (destination-matches-p (lookup "b.test") "a.test" "b.test") (destination-matches-p (lookup "c.test") "a.test" "b.test") (destination-matches-p (lookup "c.test")))
@@ -93,7 +95,7 @@
       do (expect-refusal (format nil "no destination: ~a" what) (apply #'make-destination args)))
 
 ;;; ---- Rules ----
-(dolist (n (list (make-network) (make-network :private t) (make-network :allow '())))
+(dolist (n (list (make-network) (make-network :allow '())))
   (expect "a network that allows nothing" (list (permits n (lookup "example.com")) (permits n (to *public*)) (permits n (to "10.0.0.1"))) '(nil nil nil)))
 (loop for x in `("example.com" 7 #("example.com") ("a.test" . "b.test") :all and if defmacro no-such-function-here (lambda (d) d))
       do (expect-refusal (format nil "no rule: ~s" x) (make-network :allow x))
@@ -103,6 +105,17 @@
           (list (permits n (to *public* :names '("example.com"))) (permits n (to *public*)) (permits n (to *public* :names '("other.test")))
                 (permits n (to *public* :names '("other.test" "example.com"))) (permits n (to *public* :names '("example.com") :protocol :udp)))
           '(t nil nil t t)))
+(flet ((ports (pattern &rest args) (let ((n (allow pattern))) (loop for port in '(1 53 443 65535) when (permits n (apply #'to *public* :port port args)) collect port))))
+  (expect "a pattern with a port" (list (ports "example.com:443" :names '("example.com")) (ports "example.com:443" :names '("example.com") :protocol :udp)
+                                        (ports "example.com:443" :names '("a.test")) (ports "*.example.com:53" :names '("a.example.com")) (ports "example.*:1" :names '("example.org"))
+                                        (ports (format nil "~a:65535" *public*)) (ports (format nil "~a/32:53" *public*)) (ports "*:443"))
+          '((443) (443) nil (53) (1) (65535) (53) (443))))
+(expect "a lookup has no port" (list (permits (allow "example.com:443") (lookup "example.com")) (permits (allow "example.com:443") (lookup "a.test")) (permits (allow "*:443") (lookup "a.test")) (permits (allow "8.8.8.8:53") (lookup "a.test")))
+        '(t nil t nil))
+(let ((n (make-network :allow '("a.test:443" "a.test:80") :private '("10.0.0.0/8:443"))))
+  (expect "ports in both rules" (loop for port in '(80 443 22) collect (permits n (to "10.0.0.1" :names '("a.test") :port port))) '(nil t nil))
+  (expect "one of several" (loop for port in '(80 443 22) collect (permits n (to *public* :names '("a.test") :port port))) '(t t nil)))
+(expect "in a predicate" (list (destination-matches-p (to *public*) "*:443") (destination-matches-p (to *public*) "*:80" "a.test")) '(t nil))
 (let ((n (make-network :allow (lambda (d) (and (destination-matches-p d "example.com") (member (destination-port d) '(nil 443)))))))
   (expect "a predicate that narrows the port; its values are made t or nil"
           (list (permits n (lookup "example.com")) (permits n (to *public* :names '("example.com"))) (permits n (to *public* :names '("example.com") :port 80)))
@@ -126,7 +139,7 @@
   '(("10/8" "10.0.0.0" "10.255.255.255") ("100.64/10" "100.64.0.0" "100.127.255.255") ("169.254/16" "169.254.0.0" "169.254.255.255")
     ("172.16/12" "172.16.0.0" "172.31.255.255") ("192.0.0/24" "192.0.0.0" "192.0.0.255") ("192.168/16" "192.168.0.0" "192.168.255.255")
     ("198.18/15" "198.18.0.0" "198.19.255.255")))
-(loop with open = (make-network :allow t) with both = (make-network :allow t :private t) with alone = (make-network :private t)
+(loop with open = (make-network :allow t) with both = (make-network :allow t :private t) with alone = (make-network :allow (constantly nil) :private t)
       for (range first last) in *edges*
       do (dolist (a (list first last))
            (expect (format nil "~a (~a) needs private besides allow" a range) (list (permits open (to a)) (permits both (to a)) (permits alone (to a))) '(nil t nil)))
@@ -243,7 +256,7 @@
                                                (0 (cons nil nil)) (1 (cons t t)) (2 (cons (mapcar #'car some) yes))
                                                (t (cons (let ((yes yes)) (lambda (d) (declare (ignore d)) yes)) yes))))))
              (own (loop repeat (random 3) collect (if (zerop (random 2)) (read-ipv4 address) (random (expt 2 32)))))
-             (n (make-network :allow (car (first rules)) :private (car (second rules))))
+             (n (%make-network (read-rule :allow (car (first rules))) (read-rule :private (car (second rules))))) ; some could permit nothing
              (want (and (not (apply #'naive-never-p octets)) (cdr (first rules)) (or (not (or (member (read-ipv4 address) own) (apply #'naive-private-p octets))) (cdr (second rules))) t))
              (got (handler-case (permits n (to address :names names) :own own) (error (e) (princ-to-string e)))))
         (incf (nth (if want 0 1) said))
@@ -270,6 +283,109 @@
   (dotimes (i 9000) (remember-address r (+ 100000 i) "more.test"))
   (expect "nothing piles up" (list (hash-table-count (resolved-names r)) (length (resolved-order r)) (address-names r (+ 100000 8999)) (address-names r (+ 100000 4903)))
           '(4096 4096 ("more.test") nil)))
+
+;;; ---- Rules that could permit nothing ----
+(expect "what remote-ip-p says no to" (loop for (first last) in *unreachable-ranges* collect (list (remote-ip-p first) (remote-ip-p last) (remote-ip-p (1+ last)))) 
+        '((nil nil t) (nil nil t) (nil nil t) (nil nil nil)))
+(dolist (p '("127.0.0.1" "127.0.0.1:8080" "10.0.2.2" "10.0.2.0/25:80" "0.0.0.0" "224.0.0.1" "255.255.255.255"))
+  (expect-refusal (format nil "~a in private" p) (make-network :allow (list "a.test" p) :private (list "192.168.1.1" p)) "never reaches")
+  (expect-refusal (format nil "~a in allow" p) (allow p) "never reaches"))
+(dolist (p '("192.168.1.10" "10.0.0.0/8:443" "169.254.169.254"))
+  (expect-refusal (format nil "~a without private" p) (allow p) "make-network's private")
+  (expect (format nil "~a with it" p) (network-p (make-network :allow (list p) :private (list p))) t))
+(expect-refusal "never reached, in private alone" (make-network :allow '("*") :private '("127.0.0.1")) "never reaches")
+(loop for (allow private ok) in '(("192.168.1.10:443" "192.168.1.10:5432" nil) ("192.168.1.10" "192.168.1.11" nil) ("192.168.1.11" "192.168.1.10" nil) ("10.1.0.0/16" "10.2.0.0/16:80" nil) ("192.168.1.10:443" "192.168.1.10" t)
+                                  ("192.168.1.10" "192.168.1.0/24:80" t) ("10.0.0.0/8:80" "10.9.0.0/16:80" t) ("192.168.1.10:443" "a.test:443" t) ("192.168.1.10:443" "a.test:80" nil) ("192.168.1.10:443" "*" t)
+                                  ("a.test" "10.0.0.1" t) ("8.8.8.8" "10.0.0.1" t))
+      do (expect (format nil "~a with ~a in private" allow private) (null (failure (make-network :allow (list allow) :private (list private)))) ok))
+(expect "private of another form" (mapcar (lambda (p) (network-p (make-network :allow '("10.0.0.1") :private p))) (list t (constantly t))) '(t t))
+(expect-refusal "private alone" (make-network :private '("192.168.1.1")) "in allow too")
+(expect "ranges that hold more" (mapcar (lambda (p) (network-p (allow p))) '("0.0.0.0/0" "8.0.0.0/5" "192.0.0.0/8:443" "*:80")) '(t t t t))
+
+;;; ---- Asking a whole network, as a user would ----
+(expect "network-permits-p takes what new-machine takes"
+        (mapcar (lambda (n) (network-permits-p n (to *public* :names '("a.test")) nil)) (list nil t '("a.test:443") '("a.test:80") (lambda (d) (destination-port d)) (make-network)))
+        '(nil t t nil t nil))
+(sb-int:encapsulate 'host-addresses 'test (lambda (f) (declare (ignore f)) (list (read-ipv4 "8.8.8.8"))))
+(expect "the host's own addresses, unless given" (list (network-permits-p t (to "8.8.8.8")) (network-permits-p t (to "8.8.8.8") nil)) '(nil t))
+(sb-int:unencapsulate 'host-addresses 'test)
+(expect "what is public" (remove :external '("MAKE-NETWORK" "NETWORK" "NETWORK-PERMITS-P" "DESTINATION-MATCHES-P" "MAKE-DESTINATION" "DESTINATION" "DESTINATION-PROTOCOL" "DESTINATION-NAMES"
+                                             "DESTINATION-ADDRESS" "DESTINATION-PORT") :key (lambda (n) (nth-value 1 (find-symbol n :cl-linux)))) nil)
+(expect "a line on a raw terminal" (let ((*raw-terminal* t) (*error-output* (make-string-output-stream))) (say-line "a~%b") (substitute #\r #\Return (substitute #\n #\Newline (get-output-stream-string *error-output*))))
+        "rncl-linux: arnbrn")
+
+;;; ---- The command's options (its script, but for Roswell's part) ----
+(with-open-file (in (merge-pathnames "../roswell/cl-linux.ros" *load-truename*) :external-format :utf-8)
+  (loop until (search "(progn" (read-line in)))
+  (loop for line = (read-line in) until (string= line ""))
+  (let ((*package* *package*)) (loop for form = (read in nil in) until (eq form in) do (eval form))))
+(flet ((ros (name &rest args) (apply (find-symbol name :ros.script.cl-linux) args))
+       (quietly (f) (let* ((*error-output* (make-string-output-stream)) (code (funcall f))) (list code (get-output-stream-string *error-output*)))))
+  (let ((n (ros "NETWORK" '(:allow ("a.test:443") :allow-private ("192.168.1.10:5432")))))
+    (expect "--allow and --allow-private"
+            (list (permits n (to *public* :names '("a.test"))) (permits n (to *public* :names '("a.test") :port 80)) (permits n (to "192.168.1.10" :port 5432)) (permits n (to "192.168.1.10" :port 22))
+                  (permits n (to "192.168.1.11" :names '("a.test"))))
+            '(t nil t nil nil)))
+  (expect "neither: no network" (ros "NETWORK" '(:memory 1)) nil)
+  (expect "options, and what is after them"
+          (multiple-value-list (ros "READ-OPTIONS" '("--allow" "a" "--memory" "64" "--allow" "b" "--" "--allow" "c") '(:allow :memory)))
+          '((:memory 64 :allow ("a" "b")) ("--allow" "c")))
+  (expect "a program's own options" (nth-value 1 (ros "READ-OPTIONS" '("ls" "--allow") '(:allow))) '("ls" "--allow"))
+  (loop for (argv said) in '((("--allow") "usage:") (("--allow" "a.test") "usage:") (("--memory" "x" "true") "usage:") (("--timeout" "-1" "true") "usage:") (("--no-such" "x" "true") "usage:")
+                             (("-t" "--timeout" "3" "sh") "usage:") (("console" "--user" "x") "usage:") (("console" "ls") "usage:") (() "usage:")
+                             (("--allow" "a..b" "true") "\"a..b\" is not a pattern") (("--allow" "192.168.1.1" "true") "--allow-private")
+                             (("--allow-private" "127.0.0.1:80" "true") "never reaches") (("console" "--allow" "*.") "is not a pattern"))
+        do (destructuring-bind (code text) (quietly (lambda () (ros "RUN" argv)))
+             (expect (format nil "wrong: ~s" argv) (list code (and (search said text) t)) '(2 t))))
+  ;; What the library is asked to do, and the exit code
+  (let ((asked nil) (stopped '(:halt)) (code 5) (signal 0))
+    (flet ((note (name) (lambda (f &rest args) (declare (ignore f)) (push (cons name (mapcar (lambda (a) (if (network-p a) (length (network-allow a)) a)) args)) asked)))
+           (plist (name args) (rest (find name args :key #'first))))
+      (macrolet ((standing-in ((&rest names) &body body)
+                   `(unwind-protect (progn ,@(loop for (n value) in names collect `(let ((note (note ',n))) (sb-int:encapsulate ',n 'test (lambda (f &rest args) (apply note f args) ,value)))) ,@body)
+                      ,@(loop for (n) in names collect `(sb-int:unencapsulate ',n 'test)))))
+        (standing-in ((new-machine :m) (machine-close nil) (machine-shell 7) (run-console stopped)
+                      (machine-exec (make-exec-result :exit-code code :signal signal :stdout "out" :stderr "err")))
+          (let* ((out (make-string-output-stream))
+                 (r (let ((*standard-output* out)) (quietly (lambda () (ros "RUN" '("--image" "i" "--memory" "64" "--user" "u" "--timeout" "9" "--allow" "a.test" "ls" "-l"))))))
+                 (new (plist 'new-machine asked)))
+            (expect "a program" (list r (get-output-stream-string out)) '((5 "err") "out"))
+            (expect "its machine" (list (getf new :image) (getf new :memory-bytes) (getf new :user) (getf new :network) (plist 'machine-exec asked) (plist 'machine-close asked))
+                    (list "i" (* 64 1024 1024) "u" 1 '(:m ("ls" "-l") :timeout 9) '(:m))))
+          (setf signal 9 asked nil)
+          (expect "one that a signal ended" (first (let ((*standard-output* (make-broadcast-stream))) (quietly (lambda () (ros "RUN" '("ls")))))) 137)
+          (expect "no network without --allow" (getf (plist 'new-machine asked) :network :none) nil)
+          (setf asked nil)
+          (expect "a terminal" (list (ros "RUN" '("-t" "--user" "u" "sh")) (plist 'machine-shell asked)) '(7 (:m :program ("sh") :user "u" :terminal t)))
+          (setf asked nil)
+          (expect "the console" (let ((code (ros "RUN" '("console" "--image" "i" "--memory" "64" "--timeout" "9" "--allow" "a.test" "--allow-private" "10.0.0.1"))) (a (plist 'run-console asked)))
+                                  (list code (getf a :image) (getf a :memory-bytes) (getf a :timeout) (getf a :network))) (list 0 "i" (* 64 1024 1024) 9 2))
+          (expect "how it ends" (loop for why in '((:timeout) (:panic "x") (:error) (:escape)) do (setf stopped why) collect (ros "RUN" '("console"))) '(124 1 1 0))
+          (setf stopped '(:timeout))
+          (expect "main's exit code" (block quit (sb-ext:without-package-locks (sb-int:encapsulate 'uiop:quit 'test (lambda (f &optional c &rest r) (declare (ignore f r)) (return-from quit c))))
+                                       (unwind-protect (ros "MAIN" "console") (sb-int:unencapsulate 'uiop:quit 'test))) 124)))))
+  (expect "an error that is not a linux-error" (first (quietly (lambda () (let ((*m-path* nil)) (sb-posix:setenv "UNKERNEL_WASM" "/nowhere/to.wasm" 1) (ros "RUN" '("true")))))) 1))
+
+;;; ---- The documents' examples ----
+(defun lisp-examples (file)
+  "The forms of the Lisp blocks in a document, as a user's package reads them: a name that is not public is an error."
+  (with-open-file (in (merge-pathnames file *load-truename*) :external-format :utf-8)
+    (let ((*package* (find-package :cl-user)) (block nil) (forms nil))
+      (loop for line = (read-line in nil) while line
+            do (cond ((string= line "```lisp") (setf block (make-string-output-stream)))
+                     ((and block (string= line "```"))
+                      (let ((text (get-output-stream-string block)))
+                        (unless (search "ql:" text) ; Quicklisp is not loaded here
+                          (with-input-from-string (s text)
+                            (loop for form = (read s nil s) until (eq form s) do (push form forms)))))
+                      (setf block nil))
+                     (block (write-line (let ((dots (search "..." line))) (if dots (concatenate 'string (subseq line 0 dots) (subseq line (+ dots 3))) line)) block))))
+      (nreverse forms))))
+(expect "the guide's examples use public names" (typep (failure (lisp-examples "../docs/guide.md")) 'null) t)
+(expect "and those of the README" (typep (failure (lisp-examples "../README.md")) 'null) t)
+(let ((forms (remove-if-not (lambda (f) (and (consp f) (member (string (first f)) '("DEFUN" "MAKE-NETWORK" "NETWORK-PERMITS-P") :test #'string=))) (lisp-examples "../docs/guide.md"))))
+  (expect "those on networks work" (mapcar (lambda (v) (if (network-p v) :network (and v t))) (mapcar #'eval forms)) '(:network t t t t))
+  (expect "the one of a port" (loop for d in (list (lookup "a.test") (to *public* :port 25) (to *public* :port 80)) collect (network-permits-p (find-symbol "NO-MAIL" :cl-user) d nil)) '(t nil t)))
 
 (format t "~&netrule: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)

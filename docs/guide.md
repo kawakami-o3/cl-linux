@@ -10,6 +10,7 @@ The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requ
 - [Copying files, and the guest's files from the host](#copying-files-and-the-guests-files-from-the-host)
 - [Host programs](#host-programs)
 - [Connections](#connections)
+- [The guest's network](#the-guests-network)
 - [Terminals and the console](#terminals-and-the-console)
 - [What is not there yet](#what-is-not-there-yet)
 
@@ -36,6 +37,7 @@ machine runs at a time in a process.
 | `:exec-timeout` `:max-exec-output-bytes` | Limits on a program's time (seconds) and output |
 | `:mounts` | [Mounts](#mounts) |
 | `:programs` `:max-host-programs` | [Host programs](#host-programs), and how many may run at once (32) |
+| `:network` | What the guest may reach outside: [The guest's network](#the-guests-network). Without it, nothing |
 | `:console` | A stream for the kernel's console output (discarded by default) |
 | `:jit` | Makes the guest's programs faster: [JITs](jit.md) |
 
@@ -120,6 +122,138 @@ None of these needs the machine to have a network.
     (cl-linux:published-port-port p)))  ; `echo hi | nc 127.0.0.1 <port>` reaches the guest
 ```
 
+## The guest's network
+
+Without `:network`, a guest has no network device. With it, the guest's programs can look names up and connect over TCP
+and UDP, to what you allow and nothing else. This process makes the connections, from the host's own address; the guest
+needs no setup.
+
+```lisp
+;; One name, on one port
+(cl-linux:with-machine (m :network '("example.com:80"))
+  (cl-linux:machine-run m '("wget" "-qO-" "http://example.com/") :output :string))
+```
+
+| `:network` | The guest may reach |
+|---|---|
+| `nil`, which is also `'()` | Nothing: there is no device (the default) |
+| `(make-network)` | Nothing, but it has a device |
+| A list of patterns | What one of them matches |
+| A function, or its name | What it returns true for |
+| `t` | Anything |
+| `(make-network :allow ... :private ...)` | What `:allow` permits, of the forms above; internal addresses, if `:private` permits them too |
+
+Internal addresses are refused in all of these but the last. A pattern of addresses that could permit nothing, or one that cannot be
+read, is an error. `new-machine` waits until the guest's network is up: a fraction of a second, but about a minute when a kernel is run
+for the first time.
+
+A distribution's package manager needs root, and leave to reach its servers:
+
+```lisp
+(cl-linux:with-machine (m :image "alpine.erofs" :user "root" :network '("dl-cdn.alpinelinux.org:443"))
+  (cl-linux:machine-run m '("apk" "add" "--no-cache" "less") :output t))
+```
+
+### Patterns
+
+| Pattern | Matches |
+|---|---|
+| `example.com` | That name |
+| `*.example.com` | All names below it, but not `example.com` itself |
+| `example.*` | `example.com`, `example.org`: any one last label, also those anyone can register |
+| `203.0.113.7`, `203.0.113.0/24` | Addresses |
+| `*` | Anything |
+| Any of these and a port: `example.com:443`, `*:443` | The same, on that port alone |
+
+- A pattern allows both TCP and UDP.
+- **Allowing a name allows its addresses.** Many sites share an address, and the guest then reaches all of them. So names
+  are good for allowing, not for refusing: a predicate that refuses a name stops nobody who gets to its address in another
+  way. An address stays allowed while the machine runs, also when the name moves elsewhere (of more than 4,096 addresses, the
+  oldest have to be looked up again).
+- A name is judged as the guest asks for it: other names it stands for (CNAME) are not looked at. The host's search domains
+  are not used.
+- A name counts only if the guest looked it up at its own name server, which it uses by default. A program that brings an
+  address along, or asks a name server elsewhere, is judged by the address alone.
+- **Looking a name up reaches the outside too**, and has no port: `example.com:443` permits any lookup of `example.com`. The
+  host's resolver is asked, which tells whoever runs the name's servers what was asked. With `*`, `*:443`, `*.example.com` or
+  `t`, a guest can send data out as names, and see the internal names and addresses that the host's resolver knows (though not
+  connect to them).
+- Patterns of addresses permit no lookups.
+
+### Internal addresses
+
+These need permission of their own, whatever `:allow` says: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+`100.64.0.0/10`, `169.254.0.0/16` (where clouds hand out credentials), `192.0.0.0/24`, `198.18.0.0/15`, and the addresses of
+the host itself.
+
+```lisp
+;; A database on the LAN, and a site outside
+(cl-linux:make-network :allow '("192.168.1.10:5432" "example.com:443")
+                       :private '("192.168.1.10:5432"))
+```
+
+- **Put addresses in `:private`, with their ports**, as above. A name there, as `t`, trusts whoever controls the name: they can
+  have it lead to any internal address, the host's and the cloud's credentials included.
+- `:allow` and `:private` are asked apart, and different patterns may permit the same connection. A port that is only in
+  `:allow` does not narrow `:private`.
+- Only the addresses above are known to be internal. Others that only your network can reach, such as a company's public
+  range or `168.63.129.16` in Azure, count as outside; so does an address that only a router knows to be the host's.
+- The guest never reaches the host's loopback (`127.0.0.1`). To give it something of the host there, use a
+  [host program](#host-programs).
+
+### Predicates
+
+```lisp
+;; HTTPS to one domain, over TCP alone
+(defun https-only (d)
+  (and (cl-linux:destination-matches-p d "*.example.com:443")
+       (member (cl-linux:destination-protocol d) '(nil :tcp))))
+
+;; Anything but mail. A lookup has no port: a test of the port has to let nil pass
+(defun no-mail (d)
+  (not (eql (cl-linux:destination-port d) 25)))
+
+(cl-linux:with-machine (m :network #'https-only)
+  (cl-linux:machine-run m '("wget" "-qO-" "https://www.example.com/") :output :string))
+```
+
+Without a machine, `network-permits-p` says what a guest may do. It takes what `:network` takes:
+
+```lisp
+(cl-linux:network-permits-p 'https-only (cl-linux:make-destination :names '("www.example.com")))          ; a lookup
+(cl-linux:network-permits-p 'https-only (cl-linux:make-destination :protocol :tcp :address "203.0.113.7"  ; a connection
+                                                                   :port 443 :names '("www.example.com")))
+```
+
+- A predicate is asked at every lookup and again at every connection. For a lookup, `destination-names` is the one name, and
+  `destination-protocol`, `destination-address` and `destination-port` are `nil`. **If it refuses the lookup, the guest never gets
+  as far as connecting.** So don't put a pattern with a port under `not`: it matches all lookups of its names.
+- For a connection, `destination-names` are the names the guest got the address for. There may be several, or none.
+- It is called on other threads, by several at once, and does not see your dynamic bindings.
+- It may take its time, for example to ask you; let it remember the answers, as nothing else does. A lookup fails after 10
+  seconds, and while eight calls are under way, others that need the predicate fail or wait.
+- An error in it is a refusal. The first ten are written to `*error-output*`.
+
+### Limits
+
+- 128 TCP connections and 64 UDP flows (a port of the guest with a remote) at a time, each with a file descriptor of this process (macOS gives a process 256
+  unless told otherwise), and 16 lookups. A connection too many is refused; the UDP flow unused the longest makes room.
+- IPv4 only, and only addresses are looked up (no MX or TXT records), over UDP. Pings are
+  answered by the gateway and the name server alone, 10.0.2.2 and 10.0.2.3. UDP datagrams
+  carry up to 1,472 bytes.
+- Machines cannot reach one another, also not by sharing what `make-network` returned.
+
+### On the command line
+
+```sh
+cl-linux --allow example.com:80 wget -qO- http://example.com/
+cl-linux --allow '*.example.com' --allow-private 192.168.1.10:5432 -t sh
+```
+
+Both options may be repeated. `--allow-private` is `--allow` for internal addresses too: what it names is in both `:allow` and
+`:private`. Quote a `*`, which the shell would take for files. `--timeout` counts from when the network is up, except for
+`cl-linux console`.
+
 ## Terminals and the console
 
 - `machine-shell` runs a shell of the guest on this Lisp's terminal, with a terminal of its own in the guest (as
@@ -129,4 +263,4 @@ None of these needs the machine to have a network.
 
 ## What is not there yet
 
-The guest's own network (to the outside), host directories on Linux hosts, OCI images and snapshots.
+Host directories on Linux hosts, OCI images and snapshots.
