@@ -917,25 +917,37 @@
 
 (defparameter +install-program+ "mkdir -p \"$(dirname \"$1\")\" && rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"")
 
-(defun install-programs (m programs max)
+(defun remove-programs (m paths programs deadline)
+  "Take the programs at paths away, those of the machine that m was restored from, but for those programs, m's own, will
+   replace, and those where the guest has put something else since."
+  (dolist (path paths)
+    (unless (assoc path programs :test #'string=)
+      ;; A file: the guest may have put a pipe there, which nobody writes
+      (prepare-guest m (format nil "remove the saved program ~a" path)
+                     (list "sh" "-c" "[ -f \"$1\" ] && cmp -s \"$1\" - && rm -f \"$1\"" "sh" path)
+                     :stdin (program-file path) :deadline deadline :may-fail t))))
+
+(defun remove-guest-end (m deadline)
+  "Take away the guest's end, which the machine that m was restored from had for its programs. (install-guest-end puts it
+   there again when something else needs it.)"
+  (prepare-guest m "remove the saved machine's end of host programs"
+                 (list "sh" "-c" +remove-guest-end+ "sh" +guest-end+ +guest-end-rule+) :deadline deadline))
+
+(defun install-programs (m programs max &optional (deadline (deadline-from +prepare-timeout+)))
   "Put the programs' files in the booted guest and serve the processes that run them. programs is what
    resolve-programs returned."
+  (setf (machine-program-paths m) (mapcar #'car programs)) ; for a snapshot
   (when programs
-    (let ((deadline (deadline-from +prepare-timeout+)))
-      (install-guest-end m deadline)
-      (sb-thread:with-mutex ((machine-hp-lock m))
-        (setf (machine-max-programs m) (if (and max (plusp max)) max +default-max-host-programs+))
-        (loop for (path . p) in programs
-              do (setf (gethash (octets-key (program-file path)) (machine-programs m)) (cons path p))))
-      (serve-host-programs m)
-      (loop for (path) in programs
-            ;; The path is removed first: writing through a symbolic link there would replace the file it points to.
-            do (handler-case (run-system m (list "sh" "-c" +install-program+ "sh" path)
-                                         :stdin (program-file path) :deadline deadline)
-                 (machine-stopped (e) (error e))
-                 (deadline-exceeded (e) (error e))
-                 (linux-error (e)
-                   (error 'linux-error :message (format nil "linux: program ~a: ~a" path e) :cause e)))))))
+    (install-guest-end m deadline)
+    (sb-thread:with-mutex ((machine-hp-lock m))
+      (setf (machine-max-programs m) (if (and max (plusp max)) max +default-max-host-programs+))
+      (loop for (path . p) in programs
+            do (setf (gethash (octets-key (program-file path)) (machine-programs m)) (cons path p))))
+    (serve-host-programs m)
+    (loop for (path) in programs
+          ;; The path is removed first: writing through a symbolic link there would replace the file it points to.
+          do (prepare-guest m (format nil "program ~a" path) (list "sh" "-c" +install-program+ "sh" path)
+                            :stdin (program-file path) :deadline deadline))))
 
 (defun serve-host-programs (m)
   "Serve the guest processes that run host programs (or a guest-fs's process), once for a machine."

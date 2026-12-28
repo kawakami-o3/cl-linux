@@ -246,11 +246,11 @@
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
   (guest-done nil)
-  (mounts nil)           ; true if it has mounts
+  (mounts nil)           ; the paths of its mounts, in the order they were made
   ;; Host programs (hostprog.lisp): the programs by the content of their files, how many run and may run, the
   ;; guest-fs processes waited for by the content of their files, and whether the host program port is served.
   (hp-lock (sb-thread:make-mutex :name "host programs"))
-  (programs (make-hash-table :test 'equal))
+  (programs (make-hash-table :test 'equal)) (program-paths nil)
   (running 0) (max-programs 32)
   (fs-waiters (make-hash-table :test 'equal))
   (serving nil)
@@ -290,6 +290,21 @@
 
 (defvar *wait-for-network* t "Whether new-machine waits for the guest's network; run-console does so itself, beside the terminal")
 
+(defmacro preparing-machine ((m) &body body)
+  "Run body, what the started machine m needs before its user has it, and return m. If it fails m is closed, and the
+   condition is a linux-error. Not with *machine-lock* held, which closing takes. m is closed once the failure has unwound,
+   so that no lock taken where it was signaled is held while the machine stops."
+  (let ((ok (gensym "OK")))
+    `(let ((,ok nil))
+       (unwind-protect
+            (handler-bind ((error (lambda (e)
+                                    (unless (typep e 'linux-error)
+                                      (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
+              ,@body
+              (setf ,ok t))
+         (unless ,ok (machine-close ,m)))
+       ,m)))
+
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
                       randomize-addresses mounts programs max-host-programs network console (wasm (default-wasm)) cache jit)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
@@ -312,20 +327,10 @@
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                                randomize-addresses console wasm cache jit network)))
-    ;; Outside *machine-lock*: a failure closes the machine, which takes it. It is closed once the failure has
-    ;; unwound, so that no lock taken where it was signaled is held while the machine stops.
-    (let ((ok nil))
-      (unwind-protect
-           (handler-bind ((error (lambda (e)
-                                   (unless (typep e 'linux-error)
-                                     (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
-             (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
-             (setf (machine-mounts m) (and mounts t))
-             (mount-all m mounts)
-             (install-programs m programs max-host-programs)
-             (setf ok t))
-        (unless ok (machine-close m))))
-    m))
+    (preparing-machine (m)
+      (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
+      (mount-all m mounts)
+      (install-programs m programs max-host-programs))))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                           randomize-addresses console wasm cache jit network &optional snapshot)
@@ -717,6 +722,20 @@ up || { rm -f /run/kw-net.msg; /usr/lib/kw/net background; up; } || { echo 'no D
    kernel used for the first time may still be compiling the functions it needs: so it gets a second round. Whether there is
    an address decides, as 'net wait' reports a failure only where the boot left DHCP to a job (a distribution's does not).")
 
+(defun tool-failure-p (e)
+  "Whether run-system's error e is the tool's own: it ran, and failed."
+  (or (typep e 'exit-error) (typep (linux-error-cause e) 'exit-error)))
+
+(defun prepare-guest (m what args &key stdin deadline may-fail)
+  "run-system for what a machine needs before its user has it: a failure says what it was for. may-fail: the tool may."
+  (handler-case (run-system m args :stdin stdin :deadline deadline)
+    (machine-stopped (e) (error e))
+    (deadline-exceeded (e)
+      (error 'deadline-exceeded :message (format nil "linux: ~a: the guest did not do it in time" what) :cause e))
+    (linux-error (e)
+      (unless (and may-fail (tool-failure-p e))
+        (error 'linux-error :message (format nil "linux: ~a: ~a" what e) :cause e)))))
+
 (defun wait-for-network (m)
   (handler-case (run-system m (list "sh" "-c" *network-wait*) :deadline (deadline-from +network-timeout+))
     (machine-stopped (e) (error e))
@@ -745,6 +764,11 @@ cat > \"$1\"
 chmod 755 \"$1\"
 for name in enter forward init copy killall; do ln -sf \"$(basename \"$1\")\" \"$(dirname \"$1\")/$name\"; done
 printf '%s' \"$3\" > $d/register")
+
+(defparameter +remove-guest-end+
+  "d=/proc/sys/fs/binfmt_misc
+[ ! -e \"$d/$2\" ] || echo -1 > \"$d/$2\"
+cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy killall")
 
 (defvar *guest-end-bytes* nil "The guest end executable (in the core if it was read when building the core)")
 

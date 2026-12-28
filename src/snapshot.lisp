@@ -41,6 +41,7 @@
   next-port                             ; the kernel may still hold the connections of the ports before it
   network                               ; whether it has a network device
   image                                 ; image-identity
+  mounts programs                       ; the paths of the machine's mounts, in the order they were made, and programs
   runs                                  ; the saved pages, in order: a list of (first page . number of pages)
   area                                  ; and what they hold, one after another
   ;; Held while the area is read, so that it is not given back then
@@ -135,7 +136,9 @@
                                    :cid (vsock-host-guest-cid *vsock*)
                                    :max-packet (+ (vsock-host-max-payload *vsock*) +vsock-header-size+)
                                    :next-port (vsock-host-next-port *vsock*)
-                                   :network (and *net* t) :image (snap-request-image q) :runs runs :area area))
+                                   :network (and *net* t) :image (snap-request-image q)
+                                   :mounts (machine-mounts (snap-request-machine q))
+                                   :programs (machine-program-paths (snap-request-machine q)) :runs runs :area area))
              (sb-ext:finalize snapshot (lambda () (free-area area)) :dont-save t)
              snapshot)
         (unless snapshot (free-area area))))))
@@ -167,9 +170,7 @@
         (unless (= n (%pread (disk-fd d) (sb-sys:vector-sap head) n 0)) (lerror "linux: the image ~a cannot be read" (disk-path d))))
       (list (disk-size d) (hex-digest (sb-md5:md5sum-sequence head))))))
 
-(defun check-saveable (m)
-  (when (or (machine-mounts m) (plusp (hash-table-count (machine-programs m))))
-    (lerror "linux: a machine with mounts or host programs cannot be saved yet"))
+(defun check-saveable ()
   (when (or (> (length *disks*) 1) (some #'disk-writable *disks*))
     (lerror "linux: a machine with a writable disk, or several, cannot be saved: the snapshot would not fit what is on them later")))
 
@@ -204,14 +205,14 @@
   "Save machine m as it is, its running programs included, and return the snapshot, for restore-machine; snapshot-close gives
    its memory back. The machine stands still while its memory is copied (a few ms for a small one) and then runs on. Waits
    for the guest to boot, at most timeout seconds in all (nil: as long as it takes). Signals snapshot-blocked if a program does not
-   come to rest: a stopped one, or a busy machine's now and then, where trying again helps.
-   What is saved is all of the guest's memory, whatever secrets are in it. What is not: the image's content, connections and
-   the programs of Cmds, which end in the restored machine as if their other end had gone.
-   In the saved machine, a program that waits with a time limit (epoll_wait, sigtimedwait) may see EINTR once.
-   A machine with mounts or host programs cannot be saved yet."
+   come to rest: a stopped one, one that waits for a mount's file system on the host, or a busy machine's now and then, where
+   trying again helps.
+   What is saved is all of the guest's memory, whatever secrets are in it. What is not: the image's and the mounts' content, connections,
+   and what the programs of Cmds and host programs do on the host: they end in the restored machine as if their other end had gone.
+   In the saved machine, a program that waits with a time limit (epoll_wait, sigtimedwait) may see EINTR once."
   (let ((deadline (deadline-from timeout)))
     (check-live m)
-    (check-saveable m)
+    (check-saveable)
     (vsock-close (dial-machine m deadline)) ; a guest that answers has booted
     (sb-thread:with-mutex (*snapshot-lock* :timeout (wait-left deadline))
       (check-live m)                    ; still, and so the one that would be saved
@@ -245,20 +246,32 @@
   (setf *start-time* (- (get-internal-real-time)
                         (floor (snapshot-clock s) (floor 1000000000 internal-time-units-per-second)))))
 
-(defun restore-machine (snapshot &key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes network console
-                                   (wasm (default-wasm)) cache jit)
+(defun restore-machine (snapshot &key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes mounts programs
+                                   max-host-programs network console (wasm (default-wasm)) cache jit)
   "Start a machine that goes on from where snapshot was taken, in a fraction of the time a boot takes. Any number of machines
    can be restored from a snapshot, one after another: as with new-machine, another machine, the saved one too, has to be
    closed first. The options are new-machine's, and none is taken over from the saved machine: image has to be the
    one it had (its size and first 64 KiB are compared); memory-bytes can be left out; network can be given only if it had one, and
-   without it nothing is reached; jit need not be the same."
+   without it nothing is reached; jit need not be the same. With mounts or programs, or if the saved machine had some, this waits
+   for the guest to take the saved machine's away and to have these. A host program that ran when the snapshot was taken ends with
+   exit code 126 here."
   (check-type snapshot snapshot)
-  (let ((network (as-network network)))
+  (let ((network (as-network network)) (mounts (resolve-mounts mounts)) (programs (resolve-programs programs)) (m nil))
     (when (and network (not (snapshot-network snapshot)))
       (lerror "linux: the snapshot is of a machine without a network: it cannot be given one"))
     (with-snapshot-area (snapshot)
-      (start-new-machine image env work-dir user (if (zerop memory-bytes) (snapshot-memory-bytes snapshot) memory-bytes)
-                         exec-timeout max-exec-output-bytes nil console wasm cache jit
-                         ;; The guest has the device: what it sends has to be refused, not lost
-                         (or network (and (snapshot-network snapshot) (make-network :allow nil)))
-                         snapshot))))
+      (setf m (start-new-machine image env work-dir user (if (zerop memory-bytes) (snapshot-memory-bytes snapshot) memory-bytes)
+                                 exec-timeout max-exec-output-bytes nil console wasm cache jit
+                                 ;; The guest has the device: what it sends has to be refused, not lost
+                                 (or network (and (snapshot-network snapshot) (make-network :allow nil)))
+                                 snapshot)))
+    (preparing-machine (m)
+      (let ((deadline (deadline-from +prepare-timeout+)) (old (snapshot-programs snapshot)))
+        (detach-mounts m (snapshot-mounts snapshot) deadline)
+        ;; Twice: they can lie under one of the mounts, or in the file system it brings
+        (remove-programs m old programs deadline)
+        (when mounts
+          (mount-all m mounts deadline)
+          (remove-programs m old programs deadline))
+        (when (and old (null programs)) (remove-guest-end m deadline))
+        (install-programs m programs max-host-programs deadline)))))

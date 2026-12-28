@@ -823,21 +823,29 @@
                (lerror "linux: mount ~s: ~s is no file system (a host-dir, or an object with fs-* methods)" clean fs)))
         (push (list clean (p9-fs-of fs) (mount-read-only m)) out)))))
 
-(defun mount-all (m mounts)
+(defparameter +detach+
+  "while /run/kw-lower/bin/umount -l \"$1\" 2>/dev/null; do :; done"
+  "Takes away all that is mounted at $1: over a mount of the guest's own there, m's could not be made. (If nothing is, or it
+   cannot be, that is no failure.) With the tools of the kernel's own file system by their full names: looked for in PATH, the
+   search ends with an error at a saved mount that is there.")
+
+(defun detach-mounts (m paths deadline)
+  "Detach what was mounted at paths in the machine that m was restored from: its files are served no more."
+  (dolist (path (reverse paths))
+    (prepare-guest m (format nil "detach the saved mount ~a" path) (list "/run/kw-lower/bin/sh" "-c" +detach+ "sh" path)
+                   :deadline deadline :may-fail t)))
+
+(defun mount-all (m mounts &optional (deadline (deadline-from +prepare-timeout+)))
   "Mount the machine's file systems in the booting guest: serve them on the 9p port and run the guest's mount helper
    for each, as root."
+  (setf (machine-mounts m) (mapcar #'first mounts)) ; for a snapshot
   (when mounts
-    (let ((server (make-p9-server))
-          (deadline (deadline-from +prepare-timeout+)))
+    (let ((server (make-p9-server)))
       (check-live m)
       (handler-case (vsock-listen *vsock* +p9-port+ (lambda (c) (p9-serve server (vsock-p9-conn c))))
         (vsock-error () (check-live m) (lerror "linux: the guest's vsock is closed")))
       (loop for (path fs read-only) in mounts
             do (let ((export (p9-server-add server fs :read-only read-only)))
-                 (handler-case
-                     (run-system m (append (list *mount-helper* "9p" (ex-name export) path) (and read-only '("ro")))
-                                 :deadline deadline)
-                   (machine-stopped (e) (error e))
-                   (deadline-exceeded (e) (error e))
-                   (linux-error (e)
-                     (error 'linux-error :message (format nil "linux: mount ~a: ~a" path e) :cause e))))))))
+                 (prepare-guest m (format nil "mount ~a" path)
+                                (append (list *mount-helper* "9p" (ex-name export) path) (and read-only '("ro")))
+                                :deadline deadline))))))

@@ -2450,7 +2450,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (with-test-machine (m)
       (check "the next machine has a network" (string= (output m *address*) (nl "10.0.2.15/24"))))))
 
-;;; ---- Snapshots: snapshot_test.go, without its mounts and file form. One machine runs at a time here: where go-linux's tests
+;;; ---- Snapshots: snapshot_test.go, without its file form, and program_test.go's of restored machines. One machine runs at a time here: where go-linux's tests
 ;;; run the saved machine and the restored ones side by side, these run them one after another ----
 
 (defun restore-test-machine (s &rest args)
@@ -2598,12 +2598,112 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (with-test-machine (m :image (format nil "~a,~a:rw" path disk))
         (check "a writable disk" (search "writable disk" (princ-to-string (failure (machine-snapshot m)))))))))
 
-(deftest test-snapshot-refuses-mounts-and-programs "snapshot"
-  (with-test-host-dir (d (temp-dir "snapshot"))
-    (with-test-machine (m :mounts (list (make-mount :path "/work" :fs d)))
-      (check "mounts" (search "mounts" (princ-to-string (failure (machine-snapshot m)))))))
-  (with-test-machine (m :programs (list (make-program :path "/usr/local/bin/none" :run (constantly 0))))
-    (check "programs" (search "host programs" (princ-to-string (failure (machine-snapshot m)))))))
+(defun dir-with (name &rest files)
+  "A new directory with files, names and texts in turn; its path."
+  (let ((path (temp-dir name)))
+    (loop for (file text) on files by #'cddr
+          do (host-file path file text))
+    path))
+
+(deftest test-restored-machine-has-its-own-mounts "snapshot"
+  (let* ((first (dir-with "first" "name" (nl "first"))) (second (dir-with "second" "name" (nl "second"))) (third (dir-with "third" "hello" (nl "hello")))
+         (new "/new"))
+    (with-test-host-dir (d1 first)
+      (with-test-host-dir (d2 second)
+        (with-test-host-dir (d3 third)
+          (with-saved (s m (:mounts (list (make-mount :path "/work" :fs d1) (make-mount :path "/gone" :fs d1) (make-mount :path "/gone/deep" :fs d3)))
+                         ;; A program that sits in the mount and holds a file of it open
+                         (output m "cd /work && setsid sh -c 'exec 3<name; while :; do cat name > /dev/null; echo $? > /tmp/next; mv /tmp/next /tmp/held; sleep 0.05; done' >/dev/null 2>&1 & while [ ! -s /tmp/held ]; do sleep 0.01; done")
+                         (check "a program that works in it" (string= (output m "cat /tmp/held") (nl "0")))
+                         (prog1 (machine-snapshot m)
+                           (check "the saved machine keeps its mounts" (string= (output m "cat /work/name /gone/name /gone/deep/hello") (nl "first" "first" "hello")))))
+            (with-restored-test-machine (m s :mounts (list (make-mount :path "/work" :fs d2) (make-mount :path "/data" :fs d3 :read-only t)))
+              (check "the restored machine's" (string= (output m "cat /work/name /data/hello") (nl "second" "hello")))
+              (check "and no others" (string= (output m "echo written > /work/new; ls /gone | wc -l; grep -c ' 9p ' /proc/mounts") (nl "0" "2")))
+              (check "the program that worked in the old one gets errors"
+                     (string= (output m "for i in $(seq 200); do [ $(cat /tmp/held) = 0 ] || { echo errors; exit; }; sleep 0.05; done; echo none") (nl "errors")))
+              (check "a write goes to its directory" (and (probe-file (concatenate 'string second new)) (not (probe-file (concatenate 'string first new)))))
+              ;; A snapshot of this one names this one's mounts. The guest has undone one itself: that is no failure
+              (output m "umount /data")
+              (let ((next (machine-snapshot m)))
+                (machine-close m)
+                (unwind-protect
+                     (with-restored-test-machine (m next)
+                       (check "none are given: none are there" (string= (output m "grep -c ' 9p ' /proc/mounts; ls /work | wc -l") (nl "0" "0"))))
+                  (snapshot-close next))))))))))
+
+(deftest test-restored-machine-has-its-own-programs "snapshot"
+  (let* ((started (sb-thread:make-semaphore))
+         (saying (lambda (path text) (make-program :path path :run (lambda (p) (say p "~a~%" text) 0)))))
+    (flet ((ls (m) (output m "ls /usr/lib/go-linux/hostprog /proc/sys/fs/binfmt_misc/go-linux 2>/dev/null; true")))
+      (with-saved (s m (:programs (list (funcall saying "/usr/bin/kept" "old kept") (funcall saying "/usr/bin/dropped" "old dropped") (funcall saying "/usr/bin/replaced" "old replaced")
+                                        (make-program :path "/usr/bin/waits" :run (lambda (p) (sb-thread:signal-semaphore started) (process-wait-gone p) 0))))
+                     ;; The guest puts a file of its own where one program was, and one runs while the snapshot is taken
+                     (output m (format nil "rm /usr/bin/replaced; printf '#!/bin/sh\\necho the guest own\\n' > /usr/bin/replaced; chmod 755 /usr/bin/replaced; (waits; echo waits=$? > /tmp/waits) >/dev/null 2>&1 &"))
+                     (sb-thread:wait-on-semaphore started)
+                     (prog1 (machine-snapshot m)
+                       (check "the saved machine goes on with its own" (string= (output m "kept; dropped; ls /tmp/waits 2>/dev/null; true") (nl "old kept" "old dropped")))))
+        (with-restored-test-machine (m s :programs (list (funcall saying "/usr/bin/kept" "new kept") (funcall saying "/usr/bin/added" "new added")) :max-host-programs 3)
+          (check "the restored machine's"
+                 (string= (output m "kept; added; replaced; dropped 2>/dev/null; echo dropped=$?; while [ ! -s /tmp/waits ]; do sleep 0.1; done; cat /tmp/waits")
+                          (nl "new kept" "new added" "the guest own" "dropped=127" "waits=126"))))
+        (with-restored-test-machine (m s)
+          (check "restored without programs" (string= (output m "kept 2>/dev/null; echo $?; ls /usr/bin/kept /usr/bin/replaced 2>/dev/null; true") (nl "127" "/usr/bin/replaced")))
+          (check "nor has it the guest's end" (string= (ls m) ""))
+          ;; Which is put there again when it is needed
+          (with-machine-fs (fs m) (check "until it is asked for" (guest-fs-stat fs "tmp/waits"))))))))
+
+(deftest test-restore-over-what-the-guest-made-of-the-saved-mounts "snapshot"
+  (let ((dir (dir-with "path" "name" (nl "text"))) (run (lambda (p) (say p "hosted~%") 0)))
+    (with-test-host-dir (d dir)
+      (flet ((mounts (&rest paths) (loop for path in paths collect (make-mount :path path :fs d))))
+        ;; The first is where programs are looked for; the others have a mount of the guest's on top, and are gone
+        (with-saved (s m (:mounts (mounts "/usr/local/bin" "/work" "/bound" "/undone" "/with space's"))
+                       (output m "mount -t tmpfs none /work; mount --bind /bound /bound; umount /undone") (machine-snapshot m))
+          (with-restored-test-machine (m s :mounts (mounts "/usr/local/bin" "/work" "/bound" "/undone" "/with space's"))
+            (check "the same again" (string= (output m "cat /usr/local/bin/name /work/name /bound/name /undone/name \"/with space's/name\"; grep -c ' 9p ' /proc/mounts")
+                                             (nl "text" "text" "text" "text" "text" "5"))))
+          (with-restored-test-machine (m s)
+            (check "none of them" (string= (output m "grep -c -e ' 9p ' -e ' /work ' /proc/mounts; true") (nl "0")))))
+        ;; Where programs were: a pipe, and what a new mount hides
+        (with-saved (s m (:programs (list (make-program :path "/usr/bin/pipe" :run run) (make-program :path "/opt/tools/hidden" :run run)))
+                       (output m "rm /usr/bin/pipe; mkfifo /usr/bin/pipe") (machine-snapshot m))
+          (let ((start (now-seconds)))
+            (with-restored-test-machine (m s :mounts (mounts "/opt/tools"))
+              (check "a pipe is not read" (< (- (now-seconds) start) 20))
+              (check "and is left" (string= (output m "[ -p /usr/bin/pipe ] && echo pipe; umount /opt/tools; ls /opt/tools | wc -l") (nl "pipe" "0"))))))
+        ;; A program in a directory of the host that both machines mount
+        (with-saved (s m (:mounts (mounts "/work") :programs (list (make-program :path "/work/shared" :run run))) (output m "/work/shared") (machine-snapshot m))
+          (check "its file is the host's" (probe-file (format nil "~a/shared" dir)))
+          (with-restored-test-machine (m s :mounts (mounts "/work"))
+            (check "from which it is taken away" (string= (output m "ls /work") (nl "name")))))))))
+
+(deftest test-snapshot-while-a-mount-does-not-answer "snapshot"
+  (let ((asked (sb-thread:make-semaphore)) (go (sb-thread:make-semaphore)))
+    (with-test-host-dir (d (dir-with "slow" "name" (nl "text")))
+      (with-test-machine (m :mounts (list (make-mount :path "/work" :fs d)))
+        (sb-int:encapsulate 'p9-handle 'test (lambda (f &rest args) (sb-thread:signal-semaphore asked) (sb-thread:wait-on-semaphore go :timeout 20) (apply f args)))
+        (unwind-protect
+             (let ((c (machine-command m "cat" "/work/name")))
+               (cmd-start c)
+               (sb-thread:wait-on-semaphore asked)
+               (let ((e (failure (machine-snapshot m)))) (check "the program that waits is named" (and (typep e 'snapshot-blocked) (string= "cat" (snapshot-blocked-task e) :end2 3)))))
+          (sb-int:unencapsulate 'p9-handle 'test)
+          (sb-thread:signal-semaphore go 100))
+        (check "the machine runs on" (string= (output m "cat /work/name") (nl "text")))
+        (snapshot-close (snapshot-in-the-end m))))))
+
+(deftest test-restore-with-mounts-that-fail "snapshot"
+  (let ((dir (dir-with "failing" "name" (nl "text"))))
+    (with-test-host-dir (d dir)
+      (with-saved (s m (:mounts (list (make-mount :path "/work" :fs d))) (output m "echo file > /tmp/file") (machine-snapshot m))
+        (check "a bad one, before anything starts" (typep (failure (restore-test-machine s :mounts (list (make-mount :path "relative" :fs d)))) 'linux-error))
+        (check "a bad program" (typep (failure (restore-test-machine s :programs (list (make-program :path "bin/tool" :run #'identity)))) 'linux-error))
+        (let ((e (failure (restore-test-machine s :mounts (list (make-mount :path "/tmp/file" :fs d))))))
+          (check "one the guest cannot make" (and (typep e 'linux-error) (search "mount /tmp/file" (princ-to-string e)))))
+        (check "the machine is closed then" (machine-stopped-p *current-machine*))
+        (with-restored-test-machine (m s :mounts (list (make-mount :path "/work" :fs d)))
+          (check "the next is good" (string= (output m "cat /work/name /tmp/file") (nl "text" "file"))))))))
 
 (deftest test-snapshot-of-a-stopped-machine "snapshot"
   (let ((m (boot-machine))) (output m "true") (machine-close m)
@@ -2638,10 +2738,10 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (with-restored-test-machine (m s) (check "and can be saved later" (string= (output m "echo up") (nl "up"))))))
 
 (deftest test-snapshots-of-a-busy-machine "snapshot"
-  (let ((last nil) (lock (sb-thread:make-mutex)))
-    (with-test-machine (m)
-      (output m "for job in 'while :; do :; done' 'while :; do seq 1 2000 | sort -rn | tail -n 1 > /tmp/piping && mv /tmp/piping /tmp/piped; done' 'while :; do sleep 0.01; done'; do
-                   setsid sh -c \"$job\" >/dev/null 2>&1 & done; while [ ! -s /tmp/piped ]; do sleep 0.01; done")
+  (let ((last nil) (lock (sb-thread:make-mutex)) (d (open-host-dir (temp-dir "busy"))))
+    (with-test-machine (m :mounts (list (make-mount :path "/work" :fs d)))
+      (output m "for job in 'while :; do :; done' 'while :; do seq 1 2000 | sort -rn | tail -n 1 > /tmp/piping && mv /tmp/piping /tmp/piped; done' 'n=0; while :; do n=$((n+1)); echo $n > /work/next && mv /work/next /work/count; done' 'while :; do sleep 0.01; done'; do
+                   setsid sh -c \"$job\" >/dev/null 2>&1 & done; while [ ! -s /tmp/piped ] || [ ! -s /work/count ]; do sleep 0.01; done")
       (let* ((stop nil)
              (beside (spawn (lambda () (loop until stop always (string= (output m "seq 1 500 | wc -l") (nl "500"))))))
              (takers (loop repeat 3
@@ -2656,11 +2756,14 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (check "three threads take three each" (equal (mapcar #'join takers) '(t t t)))
         (setf stop t)
         (check "programs ran beside them" (join beside)))
+      (check "the one that writes the mount went on"
+             (string= (output m "a=$(cat /work/count); for i in $(seq 1500); do [ $(cat /work/count) -gt $a ] && { echo running; exit; }; sleep 0.02; done; echo stuck") (nl "running")))
       (check "the machine went on" (string= (output m "rm /tmp/piped; for i in $(seq 1500); do [ -s /tmp/piped ] && { cat /tmp/piped; exit; }; sleep 0.02; done; echo stuck") (nl "1"))))
     (unwind-protect
          (with-restored-test-machine (m last)
            (check "and so does the restored one" (string= (output m "rm -f /tmp/piped; for i in $(seq 1500); do [ -s /tmp/piped ] && { cat /tmp/piped; exit; }; sleep 0.02; done; echo stuck") (nl "1"))))
-      (snapshot-close last))))
+      (snapshot-close last)
+      (host-dir-close d))))
 
 (deftest test-abandoned-snapshot-leaves-the-machine-usable "snapshot"
   (with-saved (s m ()
