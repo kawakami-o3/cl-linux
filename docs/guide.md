@@ -340,12 +340,17 @@ there: much sooner than one that boots, and with whatever was set up already.
 - Programs run by `machine-run` or a `cmd` end in the restored machine, as nobody there holds their other end. Background
   programs go on, but their connections to the outside are gone. One that only waits for data from such a connection may
   not notice.
+- The restored machine has the `:mounts` and `:programs` it is given, not the saved one's. Those are taken away: whatever is mounted at the
+  mounts' paths, by the guest too, and the programs' files, but for one that the guest has changed. A program of the guest that used one of the saved mounts gets errors from the files it
+  held open there; a host program that was running ends with exit code 126.
+- A machine with a mount over all of `/etc` or `/bin` can be saved, but not restored.
 - `snapshot-blocked` is signaled if a program does not come to rest: one stopped by a signal (`snapshot-blocked-task` names it),
+  one that waits for a mounted file system of yours to answer,
   or now and then one of a busy machine, where trying again helps.
 - In the saved machine, a program that waits with a time limit (`epoll_wait`, `sigtimedwait`) may see `EINTR` once.
 - A snapshot holds all of the guest's memory, secrets included.
-- It is not kept in a core saved with `save-lisp-and-die`. Machines with mounts, host programs or a writable disk cannot be saved.
+- It is not kept in a core saved with `save-lisp-and-die`. A machine with a writable disk cannot be saved.
 
 ## What is not there yet
 
-Host directories on Linux hosts, OCI images, and snapshots as files or of machines with mounts or host programs.
+Host directories on Linux hosts, OCI images, and snapshots as files.
