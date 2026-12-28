@@ -2352,6 +2352,17 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (check "anything but internal networks" (equal (reached t) '("eth0 lo " (t t nil))))
         (check "those, too" (equal (reached (make-network :allow t :private '("inside.example.com"))) '("eth0 lo " (t t t))))))))
 
+(deftest test-connect-to-a-lisp-function "net"
+  (let ((*resolve-host* *example*) (heard nil) (big (some-bytes 3000000)))
+    (flet ((serve (s)
+             (setf heard (loop for line = (string-right-trim '(#\Return) (read-line s)) until (string= line "") collect line))
+             (format s "HTTP/1.0 200 OK~c~%~c~%" #\Return #\Return)
+             (if (search "/big" (first heard)) (write-sequence big s) (write-string "from Lisp" s))))
+      (with-test-machine (m :network (make-network :allow '("www.example.com:80") :connect (constantly #'serve)))
+        (check "wget gets what a function says" (string= "from Lisp" (output m "wget -qO- http://www.example.com/")))
+        (check "which hears the request" (and (search "GET / " (first heard)) (member "Host: www.example.com" heard :test #'string-equal)))
+        (check "much of it" (string= (output m "wget -qO- http://www.example.com/big | wc -c") (nl "3000000")))))))
+
 (deftest test-guest-datagrams "net"
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)) (open t) (fds nil) (sizes nil))
     (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0)

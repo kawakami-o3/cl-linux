@@ -169,11 +169,15 @@
 
 ;;; ---- Rules ----
 
-(defstruct (network (:constructor %make-network (allow private)) (:copier nil))
+(defstruct (network (:constructor %make-network (allow private &optional connect)) (:copier nil))
   "What a guest may reach: two rules, each nil (nothing), t (anything), a list of patterns that were read, or a predicate."
   (allow nil :read-only t)
   (private nil :read-only t)
-  (failures 0 :type sb-ext:word))       ; of predicates, over all machines
+  (connect nil :read-only t)            ; a function that says where to instead (network-target)
+  ;; Failures of each of these, and of the functions connect returned, over all machines
+  (failures 0 :type sb-ext:word)
+  (connect-failures 0 :type sb-ext:word)
+  (serve-failures 0 :type sb-ext:word))
 
 (defun ip-range (pattern) (rest (read-pattern pattern)))
 (defun in-ranges-p (ip ranges) (loop for (first last) in ranges thereis (<= first ip last)))
@@ -207,27 +211,35 @@
       (and (or (null pa) (null pb) (= pa pb))
            (or (atom b) (not (eq (first b) :address)) (and (<= (second a) (third b)) (<= (second b) (third a))))))))
 
+(defun names-function-p (x) (and (symbolp x) (fboundp x) (not (macro-function x)) (not (special-operator-p x))))
+
 (defun read-rule (what x)
   (cond ((member x '(nil t)) x)
         ((functionp x) x)
         ;; Called by its name, so that defining it anew counts from the next question on
         ((symbolp x)
-         (unless (and (fboundp x) (not (macro-function x)) (not (special-operator-p x)))
-           (lerror "linux: network: ~(~s~) ~s names no function" what x))
+         (unless (names-function-p x) (lerror "linux: network: ~(~s~) ~s names no function" what x))
          x)
         ((proper-list-p x) (mapcar #'read-pattern x))
         (t (lerror "linux: network: ~(~s~) is a list of patterns, a predicate, t or nil, not ~a" what (short-text x)))))
 
-(defun make-network (&key allow private)
+(defun make-network (&key allow private connect)
   "What a guest may reach. allow is a list of patterns (destination-matches-p), a predicate of a destination, t for anything, or
    nil for nothing. Addresses of internal networks are refused whatever allow says, unless private, of the same forms, permits
    them too: for all that allow permits, so private t lets whoever answers for a name that is allowed lead the guest to any of
    them. The two are asked apart: a port that is to narrow private's hosts has to be in private. Some addresses are refused
    whatever both say: the guest's own network, loopback, multicast. A pattern of addresses that could permit nothing is an error,
-   and so is private alone."
-  (let ((network (%make-network (read-rule :allow allow) (read-rule :private private))))
+   and so is private or connect alone.
+   connect is a function that is called with the destination of each connection the rules permit, and says where it goes: t,
+   there; nil, nowhere; an address and port, as in \"127.0.0.1:8080\", there instead, whatever the rules say of that; or, for
+   TCP, a function, which is called with a stream to the guest and is the connection's other end until it returns."
+  (unless (or (null connect) (functionp connect) (and (not (eq connect t)) (names-function-p connect)))
+    (lerror "linux: network: connect is a function of a destination, not ~a" (short-text connect)))
+  (let ((network (%make-network (read-rule :allow allow) (read-rule :private private) connect)))
     (when (and private (null allow))
       (lerror "linux: network: private permits nothing by itself: what it names has to be in allow too"))
+    (when (and connect (null allow))
+      (lerror "linux: network: connect is asked only about what allow permits, which is nothing"))
     (dolist (rule (list allow private))
       (refuse-within rule *unreachable-ranges* "a guest never reaches the host's loopback, its own network (10.0.2.0/24), 0.0.0.0/8 or multicast"))
     (when (and (consp allow) (consp (network-private network)))
@@ -290,10 +302,15 @@
 
 (defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
 
+(defun plain-text (s)
+  "s without what a terminal would obey, and not too long: an error may hold what the guest sent."
+  (let ((s (if (> (length s) 2000) (concatenate 'string (subseq s 0 2000) "...") s)))
+    (substitute-if #\? (lambda (c) (not (or (graphic-char-p c) (char= c #\Newline)))) s)))
+
 (defun say-line (control &rest args)
   "Write a line to *error-output*, from any thread; nothing if that fails, as when the stream is closed."
   (or-nothing
-    (let ((text (format nil "cl-linux: ~?" control args)))
+    (let ((text (plain-text (format nil "cl-linux: ~?" control args))))
       (if *raw-terminal*
           (format *error-output* "~c~%~{~a~c~%~}" #\Return (loop for line in (split-at #\Newline text) collect line collect #\Return))
           (format *error-output* "~&~a~%" text))
@@ -305,19 +322,47 @@
         (or-nothing (let ((*print-circle* t) (*print-length* 10) (*print-level* 4)) (princ-to-string e))))
       (prin1-to-string (type-of e))))
 
-(defun predicate-permits-p (network f d)
-  "Ask the user's predicate: a failure in it, or a choice of its abort restart, is a no."
+(defun say-failure (before control &rest args)
+  "Write of a failure in the user's code, unless many were before, whose number that is: the guest could repeat it."
+  (when (< before +max-said-failures+)
+    (say-line "network: ~?~@[ (further failures are not shown)~]" control args (= (1+ before) +max-said-failures+))))
+
+(defmacro ask-user ((d what count) &body body) `(call-user ,d ,what (lambda () ,@body) (lambda () (sb-ext:atomic-incf ,count))))
+
+(defun call-user (d what f count)
+  "The value of f, which asks the user's function what about d: a failure in it, which count counts, or a choice of its abort
+   restart, is a no."
   (let ((failure nil))
     (or (block ask
           ;; The text is made before the stack is unwound: what the condition holds may live there
           (handler-bind ((serious-condition (lambda (e) (setf failure (failure-text e)) (return-from ask nil))))
-            (with-simple-restart (abort "Refuse the guest this destination.") (and (funcall f d) t))))
+            (with-simple-restart (abort "Refuse the guest this destination.") (funcall f))))
         (when failure
-          (let ((n (1+ (sb-ext:atomic-incf (network-failures network)))))
-            (when (<= n +max-said-failures+)
-              (say-line "network: refused ~a, as the predicate failed: ~a~@[ (further failures are not shown)~]"
-                        (or (connection-string d) (first (destination-name-list d))) failure (= n +max-said-failures+))))
+          (say-failure (funcall count) "refused ~a, as ~a failed: ~a" (or (connection-string d) (first (destination-name-list d))) what failure)
           nil))))
+
+(defun predicate-permits-p (network f d) (and (ask-user (d "the predicate" (network-failures network)) (funcall f d)) t))
+
+;;; ---- Where a permitted connection goes ----
+
+(defun read-target (x d)
+  "What the user's connect function said of d: t, nil, an address and port as a cons, or a function."
+  (cond ((member x '(t nil)) x)
+        ((stringp x)
+         (let* ((colon (position #\: x)) (ip (read-ipv4 (subseq x 0 colon))) (port (and colon (read-decimal (subseq x (1+ colon)) 65535))))
+           (unless (and ip port (plusp port)) (lerror "~s is not an IPv4 address and port, as in \"127.0.0.1:8080\"" x))
+           ;; 0.0.0.0 would be this host, without saying so
+           (when (or (< ip (ash 1 24)) (>= (ash ip -28) 14)) (lerror "~s is no address of one host" x))
+           (cons ip port)))
+        ((or (functionp x) (names-function-p x))
+         (unless (eq (destination-protocol d) :tcp) (lerror "a function can be the other end of a TCP connection only"))
+         x)
+        (t (lerror "it returned ~a, which is not t, nil, an address and port, or a function" (short-text x)))))
+
+(defun network-target (network d)
+  "Where the connection d goes, which the rules permit (read-target's): in the caller's thread, for as long as that takes."
+  (let ((f (network-connect network)))
+    (or (null f) (ask-user (d "the connect function" (network-connect-failures network)) (read-target (funcall f d) d)))))
 
 ;;; ---- The names the guest got its addresses for ----
 

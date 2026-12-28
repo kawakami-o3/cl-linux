@@ -234,6 +234,56 @@ Without a machine, `network-permits-p` says what a guest may do. It takes what `
   seconds, and while eight calls are under way, others that need the predicate fail or wait.
 - An error in it is a refusal. The first ten are written to `*error-output*`.
 
+### Having connections go elsewhere
+
+`make-network`'s `:connect` is a function that says, of each connection the rules permit, where it goes. With it, a server in
+this process can stand in for a real one, and a guest can reach a server on the host's loopback:
+
+```lisp
+(defun answer (stream)
+  (format stream "hello ~a~%" (read-line stream)))
+
+(defun where-to (d)
+  (case (cl-linux:destination-port d)
+    (7000 #'answer)              ; the function is the connection's other end
+    (5432 "127.0.0.1:5432")      ; a server on this host
+    (443 t)))                    ; where the guest wanted to; anything else is refused
+
+(cl-linux:with-machine (m :network (cl-linux:make-network :allow '("192.0.2.1" "example.com:443") :connect #'where-to))
+  (cl-linux:machine-run m '("sh" "-c" "echo guest | nc 192.0.2.1 7000") :output :string))
+;; => "hello guest
+;; ", NIL, 0
+```
+
+| It returns | The connection |
+|---|---|
+| `t` | Goes where the guest wanted to |
+| `nil` | Is refused |
+| `"127.0.0.1:5432"` | Goes to that IPv4 address and port |
+| A function, or its name | Is served by that function (TCP only) |
+
+- It is asked only about what `:allow` and `:private` permit, when a TCP connection or UDP flow begins, and never about
+  lookups. It may be asked again about the same one, as when a guest repeats what was refused or had to wait.
+  Like a predicate, it runs on other threads, may take its time, and refuses by an error. 32 calls run at
+  a time; while they all wait for something, no other connection gets through.
+- **An address it returns is not judged by the rules**: this is how to reach loopback. Return only addresses you mean, and `t`,
+  not `destination-address`, for where the guest wanted to.
+- Let it return `nil` for what you don't expect, as above. A test by name alone is not enough to keep a guest from the real server:
+  one that connects without a lookup has no names.
+- A function that serves gets a stream for bytes and characters, on a thread of its own; it knows no more of the connection unless
+  the one that returned it is a closure over `d`. When it returns, what it wrote is sent and the connection ends; what it did not
+  read is dropped. If it fails, closes the stream with `:abort t`, or a write was left in the middle, as by a timeout, the guest
+  sees the connection break off. It cannot end its own side and go on reading.
+- 128 such functions run at a time for a machine, also counting those whose guest has gone but that have not returned: while these
+  take all the places, new connections wait. Each takes two file descriptors.
+- Reading and writing wait as long as the guest makes them wait. Once the guest has ended, a function that reads nothing of what is
+  left for 5 minutes loses the connection.
+- If the guest breaks off, or the machine is closed, reading or writing signals `connection-closed`. No other thread may use the
+  stream once the function has returned.
+- `network-permits-p` tells what the rules say, and not where a connection would go.
+- Names are still looked up by the host. For a server that exists only here, use an address that is nobody's, from
+  `192.0.2.0/24`, and give it a name in the guest's `/etc/hosts` if you need one.
+
 ### Limits
 
 - 128 TCP connections and 64 UDP flows (a port of the guest with a remote) at a time, each with a file descriptor of this process (macOS gives a process 256

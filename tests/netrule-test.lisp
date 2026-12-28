@@ -314,6 +314,19 @@
 (expect "a line on a raw terminal" (let ((*raw-terminal* t) (*error-output* (make-string-output-stream))) (say-line "a~%b") (substitute #\r #\Return (substitute #\n #\Newline (get-output-stream-string *error-output*))))
         "rncl-linux: arnbrn")
 
+;;; ---- Where a connection goes ----
+(defun some-server (s) s)
+(let ((d (to *public*)) (u (to *public* :protocol :udp)))
+  (flet ((target (x &optional (d d)) (let* ((*error-output* (make-string-output-stream)) (n (make-network :allow t :connect (constantly x)))) (list (network-target n d) (network-connect-failures n)))))
+    (expect "what connect may say" (mapcar #'target (list t nil "127.0.0.1:8080" "10.0.0.1:65535" #'some-server 'some-server))
+            `((t 0) (nil 0) ((#x7f000001 . 8080) 0) ((#x0a000001 . 65535) 0) (,#'some-server 0) (some-server 0)))
+    (dolist (x '("127.0.0.1" "127.0.0.1:0" "127.0.0.1:http" "localhost:80" ":80" "127.0.0.1:80:80" "" "0.0.0.0:80" "0.1.2.3:80" "224.0.0.1:80" "255.255.255.255:80" 80 :host when ("127.0.0.1" 80)))
+      (expect (format nil "it may not say ~s" x) (target x) '(nil 1)))
+    (expect "of UDP, no function" (mapcar (lambda (x) (target x u)) (list t "127.0.0.1:53" #'some-server)) '((t 0) ((#x7f000001 . 53) 0) (nil 1)))
+    (expect "without connect" (network-target (make-network :allow t) d) t)))
+(loop for x in '(t "127.0.0.1:80" no-such-function-here when 7 ("a.test")) do (expect-refusal (format nil "no connect: ~s" x) (make-network :allow t :connect x) "connect is a function"))
+(expect-refusal "connect alone" (make-network :connect 'some-server) "which is nothing")
+
 ;;; ---- The command's options (its script, but for Roswell's part) ----
 (with-open-file (in (merge-pathnames "../roswell/cl-linux.ros" *load-truename*) :external-format :utf-8)
   (loop until (search "(progn" (read-line in)))
@@ -384,7 +397,7 @@
 (expect "the guide's examples use public names" (typep (failure (lisp-examples "../docs/guide.md")) 'null) t)
 (expect "and those of the README" (typep (failure (lisp-examples "../README.md")) 'null) t)
 (let ((forms (remove-if-not (lambda (f) (and (consp f) (member (string (first f)) '("DEFUN" "MAKE-NETWORK" "NETWORK-PERMITS-P") :test #'string=))) (lisp-examples "../docs/guide.md"))))
-  (expect "those on networks work" (mapcar (lambda (v) (if (network-p v) :network (and v t))) (mapcar #'eval forms)) '(:network t t t t))
+  (expect "those on networks work" (mapcar (lambda (v) (if (network-p v) :network (and v t))) (mapcar #'eval forms)) '(:network t t t t t t))
   (expect "the one of a port" (loop for d in (list (lookup "a.test") (to *public* :port 25) (to *public* :port 80)) collect (network-permits-p (find-symbol "NO-MAIL" :cl-user) d nil)) '(t nil t)))
 
 (format t "~&netrule: ~d/~d passed~%" (- *checks* *fails*) *checks*)
