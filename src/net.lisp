@@ -6,8 +6,8 @@
 ;;;;   10.0.2.3      DNS server
 ;;;;   10.0.2.15     the guest (handed out by DHCP)
 ;;;;
-;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp), and carries TCP connections on
-;;;; (nettcp.lisp, netsock.lisp). There is no way to ask for a network in the public API yet: *network* (linux.lisp) turns it
+;;;; It answers ARP, DHCP, pings of the gateway and the DNS server, and DNS (dns.lisp), and carries TCP connections
+;;;; (nettcp.lisp, netsock.lisp) and UDP datagrams (netudp.lisp) on. There is no way to ask for a network in the public API yet: *network* (linux.lisp) turns it
 ;;;; on for the tests.
 ;;;;
 ;;;; Two layers. net-handle, on the network's thread (netloop.lisp), takes a frame of the guest and returns the frames
@@ -23,6 +23,12 @@
 
 (defconstant +drained-frames+ 1024 "Frames left for the guest at which connections that were held back go on")
 
+(defconstant +max-queued-datagrams+ 256
+  "The datagrams among them (UDP, and errors for what reached nothing) at which no more are read from sockets.
+   Nothing slows a sender of those down: they would fill the queue, and no connection would go on")
+(defconstant +drained-datagrams+ 128
+  "The datagrams at which reading goes on. From there on no errors are told: they would leave no room for what remotes send")
+
 (defconstant +ether-arp+ #x0806)
 (defconstant +ether-ipv4+ #x0800)
 (defconstant +ip-icmp+ 1)
@@ -36,6 +42,7 @@
 (defconstant +guest-ip+ #x0a00020f)
 (defconstant +broadcast-ip+ #xffffffff)
 
+(defconstant +icmp-port-unreachable+ 3)
 (defconstant +icmp-prohibited+ 13)
 
 (defun mac-octets (&rest octets) (coerce octets 'octets))
@@ -68,9 +75,14 @@
   (buffer nil)                          ; what is read of a remote goes here first
   (to-guest-bytes 0)                    ; what the connections' buffers for the guest take
   (turn 0)                              ; of those that were held back, which one is the next to go on first
+  (flows (make-hash-table))             ; the guest's UDP flows (netudp.lisp)
+  (flow-turn 0)                         ; which one is the next to be read first
+  (flow-uses 0)                         ; counts the datagrams of all
+  (own nil) (own-time nil)              ; the host's addresses, and the round they were looked at in
+  (todo nil)                            ; what is left of the last net-take, oldest first
   ;; What waits for that thread, latest first; any thread, under the lock (netloop.lisp)
   (in-lock (sb-thread:make-mutex :name "net from guest"))
-  (in nil) (in-bytes 0)
+  (in nil) (in-bytes 0) (in-datagram-bytes 0)
   (wake-in nil) (wake-out nil)          ; a pipe, once the thread is started
   (woken nil)                           ; whether it holds a byte
   (halted nil)
@@ -78,7 +90,9 @@
   ;; Frames the kernel has not taken yet, oldest first; any thread, under the lock
   (lock (sb-thread:make-mutex :name "net to guest"))
   (to-guest nil) (tail nil) (count 0)
-  (waiting nil))                        ; the thread wants to be told when most of them are gone
+  (waiting nil)                         ; the thread wants to be told when most of them are gone
+  (datagrams 0)                         ; how many of them are datagrams
+  (datagrams-waiting nil))              ; the same for those
 
 ;;; ---- Frames ----
 
@@ -182,7 +196,7 @@
         (case (aref f 23)
           (#.+ip-icmp+ (handle-icmp net f l4 end))
           (#.+ip-tcp+ (handle-tcp net f l4 end))
-        (#.+ip-udp+ (handle-udp net f l4 end)))))))
+          (#.+ip-udp+ (handle-udp net f l4 end)))))))
 
 (defun handle-icmp (net f l4 end)
   (when (and (>= (- end l4) 8) (= (aref f l4) 8)) ; echo requests only
@@ -195,7 +209,7 @@
                        (be16 r 36) (checksum r 34 (length r)))
                  (list r))))
             ;; Echo requests do not leave the host
-            ((remote-ip-p dst) (icmp-unreachable net f l4 end src +gateway-ip+ +icmp-prohibited+))))))
+            ((and (remote-ip-p dst) (errors-told-p net)) (icmp-unreachable net f l4 end src +gateway-ip+ +icmp-prohibited+))))))
 
 (defun icmp-unreachable (net f l4 end to from code)
   "Tell the guest at to, in the name of from, that its packet in frame f reached nothing. It is quoted up to 8 bytes beyond
@@ -212,9 +226,10 @@
     (let ((data (+ l4 8)) (data-end (min end (+ l4 (max 8 (be16 f (+ l4 4)))))))
       (case (be16 f (+ l4 2))
         (67 (handle-dhcp net f data data-end))
-        (53 (let ((to (be32 f 30)))
-              (when (or (= to +dns-ip+) (= to +gateway-ip+))
-                (handle-dns net f data data-end (be32 f 26) (be16 f l4) to))))))))
+        (t (let ((to (be32 f 30)))
+             (if (and (= (be16 f (+ l4 2)) 53) (or (= to +dns-ip+) (= to +gateway-ip+)))
+                 (handle-dns net f data data-end (be32 f 26) (be16 f l4) to)
+                 (flow-input net f l4 end))))))))
 
 (defconstant +dhcp-magic+ #x63825363)
 
@@ -260,6 +275,11 @@
 
 ;;; ---- The device ----
 
+(defun datagram-p (f)
+  "Whether frame f, one for the guest, is a UDP datagram, or tells that one of the guest reached nothing."
+  (and (> (length f) 34) (= (be16 f 12) +ether-ipv4+)
+       (or (= (aref f 23) +ip-udp+) (and (= (aref f 23) +ip-icmp+) (= (aref f 34) 3)))))
+
 (defun net-deliver (net frames)
   "Queue frames for the guest, and raise the interrupt if it had taken all there were. May be called from any thread."
   (when frames
@@ -270,7 +290,8 @@
                            (let ((cell (list f)))
                              (if (net-to-guest net) (setf (cdr (net-tail net)) cell) (setf (net-to-guest net) cell))
                              (setf (net-tail net) cell)
-                             (incf (net-count net))))))))
+                             (incf (net-count net))
+                             (when (datagram-p f) (incf (net-datagrams net)))))))))
       ;; The interrupts are the current machine's: an earlier one's network leaves them alone
       (when (and was-empty (eq net *net*)) (raise-irq +irq-net+)))))
 
@@ -301,6 +322,15 @@
     (or (<= (net-count net) +drained-frames+)
         (progn (when tell (setf (net-waiting net) t)) nil))))
 
+(defun datagram-room (net &optional tell)
+  "How many more datagrams may be queued. If none and tell is true, the network's thread is woken once there is room."
+  (sb-thread:with-mutex ((net-lock net))
+    (let ((room (max 0 (- +max-queued-datagrams+ (net-datagrams net)))))
+      (when (and tell (zerop room)) (setf (net-datagrams-waiting net) t))
+      room)))
+
+(defun errors-told-p (net) "Whether there is room for an error." (> (datagram-room net) (- +max-queued-datagrams+ +drained-datagrams+)))
+
 (defun net-dev-recv (buf max)
   "Take the next frame off the queue: at most max bytes of it go to buf (none if buf is 0: the driver drops it). Its length."
   (let* ((net *net*) (wake nil)
@@ -309,6 +339,10 @@
                          (decf (net-count net))
                          (when (and (net-waiting net) (<= (net-count net) +drained-frames+))
                            (setf (net-waiting net) nil wake t))
+                         (when (datagram-p (car (net-to-guest net)))
+                           (decf (net-datagrams net))
+                           (when (and (net-datagrams-waiting net) (<= (net-datagrams net) +drained-datagrams+))
+                             (setf (net-datagrams-waiting net) nil wake t)))
                          ;; Cut off: a cell that has grown old would keep alive all that ever came after it
                          (let ((cell (net-to-guest net)))
                            (setf (net-to-guest net) (shiftf (cdr cell) nil))

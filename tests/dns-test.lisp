@@ -32,7 +32,7 @@
 
 (defun answers-to (net)
   "The frames that wait for the guest, taken."
-  (prog1 (net-to-guest net) (setf (net-to-guest net) nil (net-tail net) nil (net-count net) 0)))
+  (prog1 (net-to-guest net) (setf (net-to-guest net) nil (net-tail net) nil (net-count net) 0 (net-datagrams net) 0)))
 (defun read-answer (f)
   "(id code addresses to-port from) of a DNS answer, its form checked."
   (assert (and (zerop (checksum f 14 34)) (zerop (transport-checksum f (be32 f 26) (be32 f 30) +ip-udp+)) (= (be16 f 34) 53) (= (be32 f 30) +guest-ip+)))
@@ -101,7 +101,10 @@
                             ("a name that fills the longest frame" . ,(query (loop repeat 32000 collect "a")))
                             ("half a class" . ,(let ((q (query "example.com"))) (subseq q 0 (- (length q) 1)))))
         do (expect (format nil "dropped: ~a" what) (list (ask net m) (net-faults net)) '(nil 0)))
-  (expect "dropped: to another port, or another server" (list (ask net (query "example.com") :to-port 54) (ask net (query "example.com") :to #x08080808) *asked*) '(nil nil nil))
+  (flet ((refused (&rest args) ; type and code of the ICMP message in answer
+           (net-post net (apply #'frame (query "example.com") args)) (net-work net nil)
+           (mapcar (lambda (f) (list (aref f 23) (aref f 34) (aref f 35))) (answers-to net))))
+    (expect "no question to us: to another port, or another server" (list (refused :to-port 54) (refused :to #x08080808) *asked*) '(((1 3 3)) ((1 3 13)) nil)))
   (let ((edns (octets 0 (u16 41) (u16 4096) 0 0 0 0 (u16 0))))
     (net-post net (frame (query "example.com" :more edns :additional 1 :flags #x0120))) (work-until net (lambda () (net-to-guest net)))
     (let ((f (first (answers-to net))))
