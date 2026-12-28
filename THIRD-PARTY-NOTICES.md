@@ -36,3 +36,5 @@ SOFTWARE.
   it loaded are made from the kernel, so distributing them is subject to GPL-2.0-or-later.
 - **go-linux's guest program** (`internal/hostprog/guest.linux-arm64`, MIT), which `CopyTo` / `CopyFrom` put in the guest,
   is not in this repository (its path is given in the environment variable `GO_LINUX_GUEST_END`).
+- **Modus** (`modus-linux-arm64`, MIT), which [examples/two-lisps](examples/two-lisps/README.md) runs in the guest, is not
+  in this repository (its path is given in the environment variable `MODUS`).

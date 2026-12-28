@@ -41,6 +41,7 @@ Not yet: host directories on Linux hosts, OCI images, snapshots.
 
 - [Guide](docs/guide.md): each of the above, with examples
 - [JITs](docs/jit.md): which one to choose, and how fast they are
+- [Two Lisps, one factorial](examples/two-lisps/README.md): an example, with another Lisp in the guest
 - [Development](docs/development.md): the source's layout, tests, benchmarks
 
 ## Requirements

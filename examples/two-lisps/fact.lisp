@@ -8,7 +8,8 @@
 (defvar *top* 6)                        ; the first call's argument
 
 (defun send (kind value)
-  (format *wire* "~s~%" (list kind value))
+  (let ((*print-pretty* nil))           ; one message is one line, however long
+    (format *wire* "~s~%" (list kind value)))
   (finish-output *wire*))
 
 (defun say (n control &rest args)

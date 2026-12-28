@@ -28,10 +28,11 @@ Modus connects to an address that no computer has: a Lisp function on the host a
 
 ## Running it
 
-It needs macOS on arm64, for `:jit :direct`, and 3 GB for the guest's memory. Modus is not in this repository:
+It needs macOS on arm64, for `:jit :direct`, and 3 GB for the guest's memory. Modus
+([MIT license](https://github.com/modus-lisp/modus)) is not in this repository:
 
-1. Set `UNKERNEL_WASM` and `GO_LINUX_GUEST_END`, as in [Requirements](../../README.md#requirements).
-2. Get `modus-linux-arm64` of 2026-12-27 (35 MB, MIT license) from
+1. Set `UNKERNEL_WASM`, as in [Requirements](../../README.md#requirements).
+2. Get `modus-linux-arm64` of 2026-12-27 (35 MB) from
    [modus-lisp/dist](https://github.com/modus-lisp/dist/tree/HEAD/bin/20261227). The example checks its SHA-256, and
    runs it in the guest only.
 3. From the root of this repository:
@@ -40,4 +41,5 @@ It needs macOS on arm64, for `:jit :direct`, and 3 GB for the guest's memory. Mo
 MODUS=/path/to/modus-linux-arm64 sbcl --non-interactive --load examples/two-lisps/demo.lisp
 ```
 
-The first lines take a while: Modus compiles its socket library when it is first used, and each run is a new machine.
+The first run takes a minute or more, and prints what it compiles: the kernel's functions are translated when first
+used. Later runs take about ten seconds, most of it Modus compiling its socket library, as each run is a new machine.
