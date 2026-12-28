@@ -2306,6 +2306,38 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                                  r=$(head -c 1000 /dev/zero | (echo -n u; cat) | timeout 10 nc 93.184.216.34 80); killall nc; echo \"[$r]\"")))
           (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
 
+(deftest test-guest-datagrams "net"
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)) (open t) (fds nil) (sizes nil))
+    (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0)
+    (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name s)))
+           (*resolve-host* *example*) (*network* '("www.example.com"))
+           ;; Port 7 has a server that says it back; port 9 nobody
+           (*net-route* (lambda (ip p) (declare (ignore ip)) (values #x7f000001 (if (= p 7) port 1))))
+           (server (sb-thread:make-thread
+                    (lambda ()
+                      (loop (multiple-value-bind (b n ip p) (sb-bsd-sockets:socket-receive s (make-array 2000 :element-type '(unsigned-byte 8)) nil :element-type '(unsigned-byte 8))
+                              (unless open (return))
+                              (push n sizes)
+                              (sb-bsd-sockets:socket-send s (subseq b 0 n) nil :address (list ip p))))))))
+      (unwind-protect
+           (progn
+             (setf fds (count-fds))
+             (with-test-machine (m)
+               (flet ((say (host port text) (output m (format nil "echo ~a | nc -u -w 2 ~a ~d 2>&1; true" text host port))))
+                 (check "there and back" (search "hello" (say "www.example.com" 7 "hello")))
+                 (check "one flow for it" (= 1 (hash-table-count (net-flows *net*))))
+                 (check "as much as a datagram takes" (progn (output m "head -c 1472 /dev/zero | nc -u -w 1 93.184.216.34 7 | wc -c") (member 1472 sizes)))
+                 (check "nobody there: told at once" (let ((start (now-seconds))) (output m "echo x | nc -u -w 20 93.184.216.34 9; true") (< (- (now-seconds) start) 10)))
+                 (let ((n (length sizes)))
+                   (check "not allowed: told at once" (let ((start (now-seconds))) (output m "echo x | nc -u -w 20 93.184.216.35 7; true") (< (- (now-seconds) start) 10)))
+                   (check "and does not get there" (= n (length sizes))))))
+             (check "no fd is left" (wait-for 10 (lambda () (<= (count-fds) fds)))))
+        (setf open nil)
+        (let ((c (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)))
+          (sb-bsd-sockets:socket-send c (make-array 1 :element-type '(unsigned-byte 8)) nil :address (list #(127 0 0 1) port)) (sb-bsd-sockets:socket-close c))
+        (sb-thread:join-thread server :timeout 5 :default nil)
+        (sb-bsd-sockets:socket-close s)))))
+
 (deftest test-machine-ends-amid-connections "net"
   (let ((ends (make-array 0 :adjustable t :fill-pointer t)) (block (some-bytes 1000000)) (*network* '("93.184.216.34")))
     (with-loopback-server (port (lambda (s) (vector-push-extend (handler-case (loop (write-sequence block s) (finish-output s)) (error () :cut)) ends)))

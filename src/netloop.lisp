@@ -6,6 +6,9 @@
 ;;;; predicate of the user) runs on the pool.
 (in-package :cl-linux)
 
+(defconstant +round-share+ 256 "Items of the queue handled before sockets and deadlines get their turn")
+(defconstant +max-inbox-datagram-bytes+ (* 256 1024)
+  "The same for UDP: as nothing slows its sender down, what the guest's connections send would wait behind it")
 (defconstant +max-inbox-bytes+ (* 16 1024 1024) "Frames of the guest waiting for the network's thread, at most; it loses the ones beyond")
 
 ;;; ---- The queue ----
@@ -27,13 +30,21 @@
   (when (and (net-wake-out net) (not (net-woken net)))
     (setf (net-woken net) (write-a-byte (net-wake-out net)))))
 
+(defun datagram-bytes (item)
+  "The length of item if it is a frame with a UDP datagram, else 0."
+  (if (and (not (functionp item)) (> (length item) 23) (= (be16 item 12) +ether-ipv4+) (= (aref item 23) +ip-udp+)) (length item) 0))
+
 (defun net-post (net item)
-  "Have the network's thread handle item, a frame of the guest or a function to call. Not once it has stopped."
-  (sb-thread:with-mutex ((net-in-lock net))
-    (unless (net-halted net)
-      (push item (net-in net))
-      (unless (functionp item) (incf (net-in-bytes net) (length item)))
-      (wake-net net)))
+  "Have the network's thread handle item, a frame of the guest or a function to call. Not once it has stopped, nor if too many
+   datagrams wait already and it is another."
+  (let ((datagram (datagram-bytes item)))
+    (sb-thread:with-mutex ((net-in-lock net))
+      (unless (or (net-halted net)
+                  (and (plusp datagram) (> (+ (net-in-datagram-bytes net) datagram) +max-inbox-datagram-bytes+)))
+        (push item (net-in net))
+        (unless (functionp item) (incf (net-in-bytes net) (length item)))
+        (incf (net-in-datagram-bytes net) datagram)
+        (wake-net net))))
   nil)
 
 (defun net-room-p (net size)
@@ -51,20 +62,27 @@
 (defun net-end (net)
   "What the network's thread leaves: an empty queue that takes nothing more, and no fds."
   (sb-thread:with-mutex ((net-in-lock net))
-    (setf (net-halted net) t (net-in net) nil (net-in-bytes net) 0)
+    (setf (net-halted net) t (net-in net) nil (net-todo net) nil (net-in-bytes net) 0 (net-in-datagram-bytes net) 0)
     (dolist (fd (list (shiftf (net-wake-in net) nil) (shiftf (net-wake-out net) nil)))
       (when fd (ignore-errors (sb-posix:close fd)))))
   nil)
 
 (defun net-take (net readable)
-  "All that was posted, oldest first. readable: the pipe has something to read."
+  "Some of what was posted, oldest first; the rest is in net-todo. readable: the pipe has something to read."
   (sb-thread:with-mutex ((net-in-lock net))
-    (when readable
-      (let ((b (make-octets 64)))
-        (sb-sys:with-pinned-objects (b) (sb-posix:read (net-wake-in net) (sb-sys:vector-sap b) 64)))
-      (setf (net-woken net) nil))
-    (setf (net-in-bytes net) 0)
-    (nreverse (shiftf (net-in net) nil))))
+    ;; As long as something is left, the pipe is, too: what is posted meanwhile wakes the thread after that
+    (unless (net-todo net)
+      (when readable
+        (let ((b (make-octets 64)))
+          (sb-sys:with-pinned-objects (b) (sb-posix:read (net-wake-in net) (sb-sys:vector-sap b) 64)))
+        (setf (net-woken net) nil))
+      (setf (net-todo net) (nreverse (shiftf (net-in net) nil))))
+    (loop repeat +round-share+
+          while (net-todo net)
+          collect (let ((item (pop (net-todo net))))
+                    (unless (functionp item) (decf (net-in-bytes net) (length item)))
+                    (decf (net-in-datagram-bytes net) (datagram-bytes item))
+                    item))))
 
 ;;; ---- The thread ----
 
@@ -93,7 +111,7 @@
       (format *error-output* "~&cl-linux: network: a frame of the guest was dropped, or a connection ended: ~a~%" (failure-text e)))))
 
 (defun net-work (net readable)
-  "Handle all that was posted, and the names that are due."
+  "Handle what was posted, or a part of it, and the names that are due."
   (dolist (item (net-take net readable))
     (when (net-halted net) (return))
     ;; A mistake here costs the frame, not the machine

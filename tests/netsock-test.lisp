@@ -4,10 +4,10 @@
 (require :sb-bsd-sockets)
 (in-package :cl-linux)
 (load (merge-pathnames "tcp-guest.lisp" *load-truename*))
+(load (merge-pathnames "net-rounds.lisp" *load-truename*))
 
 ;;; ---- Remotes ----
 
-(defconstant +loopback+ #x7f000001)
 (defun listener ()
   "A server's socket, and its port."
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
@@ -30,7 +30,7 @@
   (let* ((b (make-octets size)) (n (socket-read (sb-bsd-sockets:socket-file-descriptor s) b size)))
     (case n (0 :end) (:failed :reset) (:again :again) (t (subseq b 0 n)))))
 
-(defun open-fds () (loop for fd below 300 count (ignore-errors (sb-posix:fcntl fd sb-posix:f-getfd))))
+
 
 ;;; ---- The network, by hand ----
 
@@ -38,30 +38,12 @@
   (let* ((*net-route* route) (net (make-net :rules (if (network-p rules) rules (make-network :allow rules)))))
     (loop for (ip name) in resolved do (remember-address (net-resolved net) ip name))
     net))
-(defun to (port) "A route: everything to that port of this host." (lambda (ip p) (declare (ignore ip p)) (values +loopback+ port)))
 (defun taken (net)
   "The segments for the guest, which takes them."
   (sb-thread:with-mutex ((net-lock net))
-    (setf (net-count net) 0 (net-tail net) nil)
+    (setf (net-count net) 0 (net-tail net) nil (net-datagrams net) 0)
     (mapcar #'parse (shiftf (net-to-guest net) nil))))
 (defun look (g) (setf (g-seen g) (append (g-seen g) (taken (g-net g)))) g)
-(defun round-of (net)
-  "One round that does not sleep for long."
-  (let ((poll (fdefinition 'poll-fds)))
-    (declare (ignorable poll))
-    (sb-int:encapsulate 'poll-fds 'short (lambda (f v n deadline) (funcall f v n (earlier deadline (+ (now-seconds) 0.01)))))
-    (unwind-protect (net-round net) (sb-int:unencapsulate 'poll-fds 'short))))
-(defun sleeps-p (net)
-  "Whether rounds without anything to do sleep as long as they may, 10 ms."
-  (round-of net) (let ((start (now-seconds))) (loop repeat 10 do (round-of net)) (>= (- (now-seconds) start) 0.09)))
-(defun net-work-now (net)
-  "Handle the guest's frames, but no sockets yet."
-  (setf (net-now net) (now-seconds)) (net-work net nil))
-(defun rounds-until (net test &optional (seconds 5))
-  (let ((end (+ (now-seconds) seconds)))
-    (loop (let ((v (funcall test))) (when v (return v)))
-          (when (> (now-seconds) end) (return nil))
-          (round-of net))))
 (defun say (g seq flags &rest args) (net-post (g-net g) (apply #'segment-in g seq flags args)))
 (defun say-next (g flags &rest args &key data &allow-other-keys)
   (apply #'say g (g-nxt g) flags args)

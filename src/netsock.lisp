@@ -46,21 +46,18 @@
 
 (defun end-socket (fd) (c-call "close" sb-alien:int (sb-alien:int fd)))
 
-(defun open-connection (ip port)
-  "Start to connect to port at ip. A socket that never waits; nil if it failed at once."
-  (let ((fd (c-call "socket" sb-alien:int (sb-alien:int sockint::af-inet) (sb-alien:int sockint::sock-stream) (sb-alien:int 0)))
+(defun open-socket (type ip port &optional (setup (constantly nil)))
+  "A socket of type that is connected to port at ip, or about to be, and never waits; nil if that failed at once. setup is
+   called with it before."
+  (let ((fd (c-call "socket" sb-alien:int (sb-alien:int sockint::af-inet) (sb-alien:int type) (sb-alien:int 0)))
         (address (make-octets 16)) (started nil))
     (unless (minusp fd)
       (unwind-protect
            (progn
              (sb-posix:fcntl fd sb-posix:f-setfd 1) ; FD_CLOEXEC
              (sb-posix:fcntl fd sb-posix:f-setfl (logior (sb-posix:fcntl fd sb-posix:f-getfl) sb-posix:o-nonblock))
-             (set-socket-option fd 6 1 1) ; TCP_NODELAY: the guest's kernel has put together what it wants to
-             (set-socket-option fd sockint::sol-socket sockint::so-keepalive 1)
-             (set-socket-option fd 6 +tcp-keep-idle+ +keepalive-time+)
-             (set-socket-option fd 6 +tcp-keep-interval+ 15) ; and four times without an answer: it is gone, after two minutes
-             (set-socket-option fd 6 +tcp-keep-count+ 4)
              #+darwin (set-socket-option fd sockint::sol-socket #x1022 1) ; SO_NOSIGPIPE
+             (funcall setup fd)
              #+darwin (setf (aref address 0) 16)
              (setf (aref address #+darwin 1 #-darwin 0) sockint::af-inet
                    (be16 address 2) port
@@ -72,6 +69,16 @@
                        (member (sb-alien:get-errno) (list sb-posix:einprogress sb-posix:eintr)))))
         (unless started (end-socket fd)))
       (and started fd))))
+
+(defun open-connection (ip port)
+  "Start to connect to port at ip."
+  (open-socket sockint::sock-stream ip port
+               (lambda (fd)
+                 (set-socket-option fd 6 1 1) ; TCP_NODELAY: the guest's kernel has put together what it wants to
+                 (set-socket-option fd sockint::sol-socket sockint::so-keepalive 1)
+                 (set-socket-option fd 6 +tcp-keep-idle+ +keepalive-time+)
+                 (set-socket-option fd 6 +tcp-keep-interval+ 15) ; and four times without an answer: it is gone, after two minutes
+                 (set-socket-option fd 6 +tcp-keep-count+ 4))))
 
 (defmacro socket-transfer (&body call)
   "Bytes moved by call, a recv or send; :again if the socket is not ready; :failed."
@@ -171,29 +178,53 @@
           ((and c (tcp-link c)) (guarding (net (tcp-link c)) (link-write net (tcp-link c)))))
     nil))
 
+(defun own-addresses (net)
+  "The host's addresses, looked at once a round; :unknown if they are not to be had."
+  (unless (eql (net-own-time net) (net-now net))
+    (setf (net-own net) (handler-case (host-addresses) (error (e) (net-fault net e) :unknown))
+          (net-own-time net) (net-now net)))
+  (net-own net))
+
+(defun net-judge (net protocol ip port then)
+  "Whether the guest may get to port at ip over protocol: call then, once, with :allow, :deny, or :busy if it takes the user's
+   predicate and that is asked too much already; at once, or later on this thread. If the host's own addresses are not to be had,
+   it is :deny. The second argument is whether ip was judged as one of those."
+  (let* ((rules (net-rules net)) (own (own-addresses net)) (own-p (and (listp own) (member ip own) t))
+         (d (make-destination :protocol protocol :names (address-names (net-resolved net) ip) :address ip :port port)))
+    (ecase (if (eq own :unknown) :deny (network-verdict rules d own))
+      (:deny (funcall then :deny own-p))
+      (:allow (funcall then :allow own-p))
+      (:ask
+       (cond ((>= (net-asking net) +max-asking+) (funcall then :busy own-p))
+             (t (incf (net-asking net))
+                (net-ask-pool net (lambda () (network-permits-p rules d own))
+                              (lambda (yes failed)
+                                (decf (net-asking net))
+                                (funcall then
+                                         (if (and yes (not failed)
+                                                  ;; The host may have got the address while the predicate took its time
+                                                  (or own-p
+                                                      (handler-case (not (member ip (host-addresses)))
+                                                        (error (e) (net-fault net e) nil))))
+                                             :allow
+                                             :deny)
+                                         own-p)))))))
+    nil))
+
 (defun link-judge (net l)
-  "Connect if the guest may; ask the user's predicate if it takes that."
-  (let* ((c (link-tcp l)) (ip (tcp-ip c)) (port (tcp-port c)) (rules (net-rules net)))
-    (if (zerop port)
+  "Connect if the guest may."
+  (let ((c (link-tcp l)))
+    (if (zerop (tcp-port c))
         (link-abort net l)
-        (let ((d (make-destination :protocol :tcp :names (address-names (net-resolved net) ip) :address ip :port port))
-              (own (host-addresses)))
-          (ecase (network-verdict rules d own)
-            (:deny (link-abort net l))
-            (:allow (link-connect net l))
-            (:ask
-             (cond ((>= (net-asking net) +max-asking+) (tcp-forget c)) ; the guest sends its SYN again
-                   (t (incf (net-asking net))
-                      (net-ask-pool net (lambda () (network-permits-p rules d own))
-                                    (lambda (yes failed)
-                                      (decf (net-asking net))
-                                      (when (eq (link-state l) :asking) ; the guest may have given up
-                                        (guarding (net l)
-                                          (if (and yes (not failed)
-                                                   ;; The host may have got the address while the predicate took its time
-                                                   (or (member ip own) (not (member ip (host-addresses)))))
-                                              (link-connect net l)
-                                              (link-abort net l))))))))))))))
+        (net-judge net :tcp (tcp-ip c) (tcp-port c)
+                   (lambda (verdict own)
+                     (declare (ignore own))
+                     (when (eq (link-state l) :asking) ; the guest may have given up
+                       (guarding (net l)
+                         (ecase verdict
+                           (:allow (link-connect net l))
+                           (:deny (link-abort net l))
+                           (:busy (tcp-forget c)))))))))) ; the guest sends its SYN again
 
 (defun link-connect (net l)
   (let ((ip (tcp-ip (link-tcp l))) (port (tcp-port (link-tcp l))))
@@ -272,43 +303,49 @@
                      (if (and (not (link-broken l)) (tcp-pending c)) +pollout+ 0)))
       (t 0))))
 
-(defun links-poll (net connections)
-  "Sleep until something is to be done. Whether the pipe has something to read, and the links whose sockets are ready, each with
-   what for: not their fds, which by the time they are used may be another's."
-  (let* ((polled (loop for c in connections
-                       for l = (tcp-link c)
-                       for events = (if l (link-events net l) 0)
-                       unless (zerop events) collect (cons l events)))
+(defun link-ready (net l events)
+  "poll reported events of l's socket."
+  (guarding (net l)
+    (case (link-state l)
+      (:connecting (link-connected net l))
+      ;; Not only for these bits: a socket that failed has others
+      (:open (when (/= events +pollout+) (link-read net l))
+       (link-write net l)))))
+
+(defun net-poll (net connections)
+  "Sleep until something is to be done. Whether the pipe has something to read, and what to call for the sockets that are ready:
+   functions, not their fds, which by the time they are used may be another's."
+  (let* ((polled (nconc (loop for c in connections
+                              for l = (tcp-link c)
+                              for events = (if l (link-events net l) 0)
+                              unless (zerop events)
+                                collect (list (link-fd l) events (let ((l l)) (lambda (events) (link-ready net l events)))))
+                        (flows-polled net)))
          (pipe (net-wake-in net))
          (v (make-array (* 2 (1+ (length polled))) :element-type '(unsigned-byte 32) :initial-element 0))
-         (deadline (dns-deadline net)) (n 0))
+         (deadline (earlier (dns-deadline net) (flows-deadline net))) (n 0))
     (flet ((add (fd events) (setf (aref v (* 2 n)) fd (aref v (1+ (* 2 n))) events) (incf n))
            (ready (i) (ash (aref v (1+ (* 2 i))) -16)))
       (when pipe (add pipe +pollin+))
-      (loop for (l . events) in polled do (add (link-fd l) events))
+      (loop for (fd events) in polled do (add fd events))
       (dolist (c connections)
         (setf deadline (earlier (earlier deadline (tcp-deadline c)) (and (tcp-link c) (link-deadline (tcp-link c))))))
-      (when (and (some #'tcp-held connections) (net-drained-p net t)) (setf deadline (now-seconds)))
+      (when (or (net-todo net) (and (some #'tcp-held connections) (net-drained-p net t))) (setf deadline (now-seconds)))
       (poll-fds v n deadline)
       (values (and pipe (plusp (ready 0)))
-              (loop for (l) in polled for i from (if pipe 1 0)
-                    unless (zerop (ready i)) collect (cons l (ready i)))))))
+              (loop for (nil nil handler) in polled for i from (if pipe 1 0)
+                    for events = (ready i)
+                    unless (zerop events) collect (let ((h handler) (e events)) (lambda () (funcall h e))))))))
 
 (defun net-round (net)
   "Sleep until there is something to do, and do it."
   (let ((connections (net-connections net)))
     (setf (net-to-guest-bytes net) (loop for c in connections sum (ring-capacity (tcp-to-guest c))))
-    (multiple-value-bind (woken ready) (links-poll net connections)
+    (multiple-value-bind (woken ready) (net-poll net connections)
       (setf (net-now net) (now-seconds))
       (net-work net woken)
-      (loop for (l . events) in ready
-            until (net-halted net)
-            do (guarding (net l)
-                 (case (link-state l)
-                   (:connecting (link-connected net l))
-                   ;; Not only for these bits: a socket that failed has others
-                   (:open (when (/= events +pollout+) (link-read net l))
-                          (link-write net l)))))
+      (loop for f in ready until (net-halted net) do (funcall f))
+      (flows-expire net)
       (let ((connections (net-connections net)))
         (dolist (c connections)
           (when (net-halted net) (return))
@@ -324,5 +361,6 @@
                 (guarding (net (tcp-link c)) (net-deliver net (tcp-flush c)))))))))))
 
 (defun links-end (net)
-  "End all connections: the guest is not told."
-  (dolist (c (net-connections net)) (ignore-errors (tcp-forget c))))
+  "End all connections and flows: the guest is not told."
+  (dolist (c (net-connections net)) (ignore-errors (tcp-forget c)))
+  (flows-end net))

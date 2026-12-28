@@ -19,6 +19,7 @@
 | `src/netloop.lisp` | The thread that carries a machine's network, and the work it gives to others |
 | `src/dns.lisp` | The DNS server the guest sees (go-linux's `internal/netstack`, `internal/egress`) |
 | `src/nettcp.lisp` | The guest's TCP connections, as a state machine without sockets (go-linux's `internal/netstack`) |
+| `src/netudp.lisp` | The guest's UDP flows, on sockets of the host (go-linux's `internal/netstack`) |
 | `src/netsock.lisp` | What carries those connections on sockets of the host (go-linux's `internal/egress`, `internal/netstack`) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
@@ -61,6 +62,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `netrule-test.lisp` | Rules for where a guest may connect to |
 | `dns-test.lisp` | The network's thread and the DNS server (no kernel; looks up nothing but localhost) |
 | `nettcp-test.lisp` | The guest's TCP connections, against a guest that loses frames (no kernel, no sockets) |
+| `netudp-test.lisp` | The guest's UDP flows on sockets of the host (no kernel; loopback alone) |
 | `netsock-test.lisp` | The same on sockets of the host (no kernel; loopback alone) |
 | `direct-test.lisp` | `:jit :direct` against kwemu, on random instructions, and its verifier. `DIRECT_TEST_SEED` gives other ones (macOS on arm64) |
 
