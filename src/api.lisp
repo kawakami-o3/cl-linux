@@ -25,6 +25,10 @@
   "Run body with s bound to a snapshot of machine m (machine-snapshot), and close the snapshot however body is left."
   `(closing (,s (machine-snapshot ,m ,@machine-snapshot-args) snapshot-close) ,@body))
 
+(defmacro with-snapshot-file ((s source) &body body)
+  "Run body with s bound to the snapshot read from source (read-snapshot), and close the snapshot however body is left."
+  `(closing (,s (read-snapshot ,source) snapshot-close) ,@body))
+
 (defmacro with-restored-machine ((m snapshot &rest restore-machine-args) &body body)
   "Run body with m bound to a machine restored from snapshot (restore-machine), and close the machine however body is left."
   `(closing (,m (restore-machine ,snapshot ,@restore-machine-args) machine-close) ,@body))

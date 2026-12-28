@@ -47,6 +47,12 @@
   ;; Held while the area is read, so that it is not given back then
   (lock (sb-thread:make-mutex :name "snapshot")))
 
+(defun snapshot-over-area (area &rest slots)
+  "A snapshot whose pages area holds, which goes with it."
+  (let ((s (apply #'%make-snapshot :area area slots)))
+    (sb-ext:finalize s (lambda () (free-area area)) :dont-save t)
+    s))
+
 (defmethod print-object ((s snapshot) stream)
   (print-unreadable-object (s stream :type t :identity t)
     (format stream "~d of ~d MiB~:[ closed~;~]" (round (area-bytes (snapshot-area s)) 1048576)
@@ -132,15 +138,14 @@
            (progn
              (map-saved-runs (lambda (guest saved n) (cl-linux.kernel::%memmove saved guest n)) runs area)
              (setf snapshot
-                   (%make-snapshot :memory-bytes *ram-bytes* :kernel (module-digest) :clock (monotonic-ns)
-                                   :cid (vsock-host-guest-cid *vsock*)
-                                   :max-packet (+ (vsock-host-max-payload *vsock*) +vsock-header-size+)
-                                   :next-port (vsock-host-next-port *vsock*)
-                                   :network (and *net* t) :image (snap-request-image q)
-                                   :mounts (machine-mounts (snap-request-machine q))
-                                   :programs (machine-program-paths (snap-request-machine q)) :runs runs :area area))
-             (sb-ext:finalize snapshot (lambda () (free-area area)) :dont-save t)
-             snapshot)
+                   (snapshot-over-area area
+                                       :memory-bytes *ram-bytes* :kernel (module-digest) :clock (monotonic-ns)
+                                       :cid (vsock-host-guest-cid *vsock*)
+                                       :max-packet (+ (vsock-host-max-payload *vsock*) +vsock-header-size+)
+                                       :next-port (vsock-host-next-port *vsock*)
+                                       :network (and *net* t) :image (snap-request-image q)
+                                       :mounts (machine-mounts (snap-request-machine q))
+                                       :programs (machine-program-paths (snap-request-machine q)) :runs runs)))
         (unless snapshot (free-area area))))))
 
 (defun task-name-at (addr)

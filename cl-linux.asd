@@ -33,6 +33,6 @@
                (:file "hostfs") (:file "hostprog")
                (:file "connect")
                (:file "netserve")
-               (:file "snapshot")
+               (:file "snapshot") (:file "snapfile")
                (:file "api")
                (:file "console")))
