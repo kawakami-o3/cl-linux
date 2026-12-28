@@ -26,6 +26,7 @@
                (:file "netloop")
                (:file "dns")
                (:file "nettcp")
+               (:file "netsock")
                (:file "stream")
                (:file "p9")
                (:file "hostfs") (:file "hostprog")

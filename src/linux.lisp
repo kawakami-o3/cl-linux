@@ -268,8 +268,8 @@
     (setf (machine-closers m) (remove fn (machine-closers m)))))
 
 (defvar *network* nil
-  "The network new-machine gives the machine (as-network), nil for none. Not public yet: the guest can look names up, but not
-   connect.")
+  "The network new-machine gives the machine (as-network), nil for none. Not public yet: the guest can look names up and
+   connect over TCP.")
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
 

@@ -2226,6 +2226,109 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (machine-close m)
     (check "machine-close clears it" (null *net*))))
 
+(defun loopback-server (serve)
+  "A server on this host's loopback that calls serve with each connection's stream, on a thread of its own: its port, and a
+   function that ends it."
+  (let* ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)) (open t))
+    (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) (sb-bsd-sockets:socket-listen s 50)
+    (let ((port (nth-value 1 (sb-bsd-sockets:socket-name s))))
+      (sb-thread:make-thread
+       (lambda ()
+         (loop (let ((c (ignore-errors (sb-bsd-sockets:socket-accept s))))
+                 (unless (and c open) (when c (sb-bsd-sockets:socket-close c)) (sb-bsd-sockets:socket-close s) (return))
+                 (sb-thread:make-thread
+                  (lambda () (unwind-protect
+                                  (ignore-errors (funcall serve (sb-bsd-sockets:socket-make-stream c :input t :output t :element-type '(unsigned-byte 8) :buffering :full)))
+                               (ignore-errors (sb-bsd-sockets:socket-close c)))))))))
+      (values port
+              (lambda () (setf open nil)
+                (let ((c (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+                  (ignore-errors (sb-bsd-sockets:socket-connect c #(127 0 0 1) port)) (sb-bsd-sockets:socket-close c)))))))
+(defmacro with-loopback-server ((port serve) &body body)
+  (let ((end (gensym)))
+    `(multiple-value-bind (,port ,end) (loopback-server ,serve) (unwind-protect (progn ,@body) (funcall ,end)))))
+(defun read-request (stream)
+  "The lines of an HTTP request, as one string."
+  (let ((all (make-string-output-stream)))
+    (loop with line = 0 for b = (read-byte stream nil) while b
+          do (write-char (code-char b) all)
+             (case b (13) (10 (when (zerop line) (return)) (setf line 0)) (t (incf line))))
+    (get-output-stream-string all)))
+(defun respond (stream body)
+  (write-sequence (map 'octets #'char-code (format nil "HTTP/1.0 200 OK~c~cContent-Length: ~d~c~c~c~c" #\Return #\Newline (length body) #\Return #\Newline #\Return #\Newline)) stream)
+  (write-sequence body stream) (finish-output stream))
+(defun some-bytes (n) (let ((b (make-array n :element-type '(unsigned-byte 8)))) (dotimes (i n b) (setf (aref b i) (logand (logxor (* i 31) (ash i -7)) 255)))))
+(defun md5 (octets) (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-sequence octets) 'list)))
+(defun count-lines (what text) (loop with at = 0 for i = (search what text :start2 at) while i count t do (setf at (1+ i))))
+(defun count-fds () (loop for fd below 1000 count (ignore-errors (sb-posix:fcntl fd sb-posix:f-getfd))))
+(defun network-connections () (hash-table-count (net-tcps *net*)))
+(defparameter *example* (lambda (name) (when (search "example.com" name) (list (if (search "inside" name) #x0a000001 #x5db8d822)))) "A resolver")
+
+(deftest test-guest-connects-where-it-may "net"
+  (let ((went nil) (requests nil))
+    (with-loopback-server (port (lambda (s) (push (read-request s) requests) (respond s (map 'octets #'char-code "welcome"))))
+      (let ((*resolve-host* *example*)
+            (*net-route* (lambda (ip p) (push (list ip p) went) (values #x7f000001 port)))
+            (*network* (lambda (d) (and (destination-matches-p d "www.example.com" "inside.example.com") (member (destination-port d) '(nil 80 8080))))))
+        (with-test-machine (m)
+          (flet ((get-url (url) (output m (format nil "wget -T 20 -qO- ~a 2>&1; echo status $?" url))))
+            (check "an address it did not look up" (search "refused" (get-url "http://93.184.216.34/")))
+            (check "a name it may not reach" (search "bad address" (get-url "http://EVIL.example.com/")))
+            (check "a name it may" (string= (get-url "http://www.example.com/") (nl "welcomestatus 0")))
+            (check "in other letters, on another port" (string= (get-url "http://WWW.Example.COM.:8080/x") (nl "welcomestatus 0")))
+            (check "a port it may not" (search "refused" (get-url "http://www.example.com:443/")))
+            (check "a name of a private address" (search "refused" (get-url "http://inside.example.com/")))
+            (check "went to the allowed ones alone" (equal (reverse went) '((#x5db8d822 80) (#x5db8d822 8080))))
+            (check "and came there" (and (= (length requests) 2) (search "GET /x " (first requests)))))
+          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
+
+(deftest test-guest-transfers "net"
+  (let* ((down (some-bytes 16000000)) (sum (md5 down)) (got nil) (lock (sb-thread:make-mutex))
+         (*network* '("93.184.216.34")))
+    (with-loopback-server (port (lambda (s)
+                                  (let ((what (read-byte s)))
+                                    (ecase (code-char what)
+                                      (#\d (write-sequence down s) (finish-output s))
+                                      (#\e (loop (write-sequence down s)))
+                                      ;; All of it, then a word back: the guest has ended its side alone
+                                      (#\u (let* ((b (make-array 20000000 :element-type '(unsigned-byte 8))) (n (read-sequence b s)))
+                                             (sb-thread:with-mutex (lock) (push (md5 (subseq b 0 n)) got))
+                                             (write-sequence (map 'octets #'char-code (format nil "got ~d" n)) s) (finish-output s)))))))
+      (let ((*net-route* (lambda (ip p) (declare (ignore ip p)) (values #x7f000001 port))))
+        (with-test-machine (m)
+          (check "16 MB from a remote" (search sum (output m "echo -n d | nc 93.184.216.34 80 | md5sum")))
+          (check "16 MB to it, and its answer after the guest's end"
+                 (let ((r (output m "dd if=/dev/urandom of=/tmp/u bs=1000000 count=16 2>/dev/null; md5sum < /tmp/u; (echo -n u; cat /tmp/u) | nc 93.184.216.34 80")))
+                   (and (search "got 16000000" r) (eql 0 (search (first got) r)))))
+          (check "eight at once" (= 8 (count-lines sum (output m "for i in 1 2 3 4 5 6 7 8; do (echo -n d | nc 93.184.216.34 80 | md5sum) & done; wait"))))
+          (check "one that comes to four that never end gets its share"
+                 (search "[got 1000]" (output m "for i in 1 2 3 4; do (echo -n e | nc 93.184.216.34 80 > /dev/null) & done; sleep 0.5
+                                                 r=$(head -c 1000 /dev/zero | (echo -n u; cat) | timeout 10 nc 93.184.216.34 80); killall nc; echo \"[$r]\"")))
+          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
+
+(deftest test-machine-ends-amid-connections "net"
+  (let ((ends (make-array 0 :adjustable t :fill-pointer t)) (block (some-bytes 1000000)) (*network* '("93.184.216.34")))
+    (with-loopback-server (port (lambda (s) (vector-push-extend (handler-case (loop (write-sequence block s) (finish-output s)) (error () :cut)) ends)))
+      (let ((*net-route* (lambda (ip p) (declare (ignore ip)) (values #x7f000001 (if (= p 80) port 1)))) (fds (count-fds)))
+        (loop for (how end) in (list (list "machine-close" #'machine-close)
+                                     (list "power off" (lambda (m) (failure (machine-exec m '("sh" "-c" "poweroff -f") :timeout 60)) (wait-for 30 (lambda () (zerop (network-threads)))) (machine-close m))))
+              for n from 1
+              do (let ((m (boot-machine)))
+                   (cmd-start (machine-command m "sh" "-c" "nc 93.184.216.34 80 > /dev/null < /dev/zero"))
+                   (check "the guest is busy" (wait-for 20 (lambda () (plusp (network-connections)))))
+                   (sleep 0.2) (funcall end m)
+                   (check (format nil "~a: the remote sees the connection end" how) (wait-for 10 (lambda () (= n (length ends)))))))
+        (check "no fd is left" (wait-for 10 (lambda () (<= (count-fds) fds))))
+        (let ((asked (sb-thread:make-semaphore)) (gate (sb-thread:make-semaphore)))
+          (let* ((*network* (lambda (d) (declare (ignore d)) (sb-thread:signal-semaphore asked) (sb-thread:wait-on-semaphore gate) t)) (m (boot-machine)))
+            (cmd-start (machine-command m "nc" "93.184.216.34" "80"))
+            (check "the predicate is asked" (sb-thread:wait-on-semaphore asked :timeout 20))
+            (let ((start (now-seconds))) (machine-close m) (check "the machine does not wait for it" (< (- (now-seconds) start) 4))))
+          (with-test-machine (m)
+            (sb-thread:signal-semaphore gate) (sleep 0.1)
+            (check "its answer connects nothing, and the next machine connects" (and (zerop (network-connections)) (string= (output m "nc 93.184.216.34 80 < /dev/null | head -c 5 | wc -c") (nl "5"))))
+            (check "a port nobody listens at" (search "refused" (output m "wget -O- http://93.184.216.34:81/ 2>&1; true")))))))))
+
 (deftest test-bad-network-boots-nothing "net"
   (let ((before *current-machine*))
     (check "a bad pattern" (let ((*network* '("*."))) (typep (failure (new-machine)) 'linux-error)))

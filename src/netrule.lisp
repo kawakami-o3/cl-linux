@@ -1,5 +1,5 @@
 ;;;; Where a machine's guest may connect to (go-linux's internal/netrule, and the part of internal/egress that remembers
-;;;; names). Only lookups are asked about yet (dns.lisp): nothing connects.
+;;;; names). dns.lisp asks about names, netsock.lisp about connections.
 ;;;;
 ;;;; A network says it with two rules, each a list of patterns or a predicate in Lisp: allow, and private, which an address of
 ;;;; an internal network needs besides. They are asked twice: when the guest looks a name up, and when it connects to an
