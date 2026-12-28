@@ -23,6 +23,7 @@
 (defconstant +ether-arp+ #x0806)
 (defconstant +ether-ipv4+ #x0800)
 (defconstant +ip-icmp+ 1)
+(defconstant +ip-tcp+ 6)
 (defconstant +ip-udp+ 17)
 
 (defconstant +subnet+ #x0a000200)
@@ -53,6 +54,9 @@
   (lookups (make-hash-table :test 'equal)) ; the lookups under way by name (dns.lisp)
   (asking 0) (resolving 0)              ; how many wait for the user's predicate, and for the host's resolver
   (resolved (make-resolved))            ; the names of the addresses the guest was given
+  (tcps (make-hash-table))              ; the guest's connections (nettcp.lisp)
+  (iss (random (ash 1 32) (make-random-state t))) ; the first number of the last one: here, of none
+  (now 0)                               ; the time for them, in seconds
   ;; What waits for that thread, latest first; any thread, under the lock (netloop.lisp)
   (in-lock (sb-thread:make-mutex :name "net from guest"))
   (in nil) (in-bytes 0)
