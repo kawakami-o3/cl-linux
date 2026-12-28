@@ -7,7 +7,7 @@
 | `cl-linux.asd` | The system definition |
 | `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
-| `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`; not public yet) |
+| `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`) |
 | `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
 | `src/a64.lisp` `verify.lisp` `direct.lisp` | `:jit :direct`: the translator to arm64 machine code, the check of what it wrote, and what runs it (go-linux's `internal/translate`) |
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |

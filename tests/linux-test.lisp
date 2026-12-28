@@ -34,9 +34,10 @@
   (open (format nil "~a/linux-test-console.log" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp")))
         :direction :output :if-exists :supersede))
 
+(defvar *network* nil "The network of the machines the tests start")
 (defun boot-machine (&rest args &key (memory-bytes (* 128 1024 1024)) &allow-other-keys)
   ;; The caller's arguments first: with apply, the first occurrence of a keyword wins.
-  (apply #'new-machine (append args (list :memory-bytes memory-bytes :console *console-log*)
+  (apply #'new-machine (append args (list :memory-bytes memory-bytes :console *console-log* :network *network*)
                                (when (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:jit :direct)))))
 
 (defmacro with-test-machine ((m &rest args) &body body)
@@ -2025,9 +2026,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 
 (defvar *temp-files* nil)
 
-(defun pty-lisp (forms)
-  "Start this Lisp's core under a pseudo-terminal, loading cl-linux and running forms. nil where no pty can be
-   opened (some sandboxes and CI runners refuse them)."
+(defun pty-lisp (forms &key (pty t))
+  "Start this Lisp's core under a pseudo-terminal, or with pty nil on pipes, loading cl-linux and running forms. nil where no
+   pty can be opened (some sandboxes and CI runners refuse them)."
   (let ((script (format nil "~a/pty-~d.lisp" (uiop:temporary-directory) (random 1000000000))))
     (push script *temp-files*)
     (with-open-file (out script :direction :output :if-exists :supersede)
@@ -2040,10 +2041,11 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                            "--non-interactive" "--load"
                                            (namestring (merge-pathnames "scripts/load.lisp" (asdf:system-source-directory "cl-linux")))
                                            "--load" script)
-                                     :pty t :wait nil :environment (cons "TERM=xterm-test"
+                                     :pty pty :input (if pty t :stream) :output (if pty t :stream) :error :output
+                                     :wait nil :environment (cons "TERM=xterm-test"
                                                         (remove-if (lambda (e) (and (>= (length e) 5) (string= "TERM=" e :end2 5)))
                                                                    (sb-ext:posix-environ))))))
-          (and (sb-ext:process-pty p) (sb-ext:process-alive-p p) p))
+          (and (or (not pty) (sb-ext:process-pty p)) (sb-ext:process-alive-p p) p))
       (error () nil))))
 
 (defun pty-done (p)
@@ -2142,7 +2144,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (check "and the Lisp goes on" (eql 0 (pty-finish p))))
           (pty-done p)))))
 
-;;; ---- The network (not public yet: *network*) ----
+;;; ---- The network ----
 
 (defmacro losing-dhcp (n &body body)
   "Run body with the first n DHCP messages of the guest lost; how many there were."
@@ -2167,6 +2169,34 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
              (let ((r (output m "ping -c 1 -W 2 93.184.216.34; awk '/^Icmp:/ && !h { split($0, n); h = 1; next }
                                  /^Icmp:/ { for (i in n) if (n[i] == \"InDestUnreachs\") print \"unreachable\", $i }' /proc/net/snmp")))
                (and (search "0 packets received" r) (search (nl "unreachable 1") r)))))))
+
+(deftest test-run-console-does-not-wait-for-the-network "net"
+  ;; As when the kernel is new: its network takes far longer than the console's user waits
+  (flet ((console (wait key text &rest args)
+           "What the console said of its end, whether it had a network, whether a thread is left; and whether it wrote text."
+           (let ((p (pty-lisp `((setf *network-wait* ,wait)
+                                (sb-thread:make-thread (lambda () (sleep 100) (sb-ext:exit :code 1 :abort t))) ; a limit of the test's own
+                                (let* ((net nil) (start (now-seconds)))
+                                  (sb-int:encapsulate 'wait-for-network 'test (lambda (f m) (setf net (and *net* t)) (funcall f m)))
+                                  (let ((why (run-console :memory-bytes ,(* 128 1024 1024) :network '("a.test") ,@args)))
+                                    (format t "~&console-ended (~(~s~) ~d ~a ~a)~%" (first why) (round (- (now-seconds) start)) net
+                                            (and (find "console network" (sb-thread:list-all-threads) :key #'sb-thread:thread-name :test #'equal) t))
+                                    (finish-output)
+                                    (sb-ext:exit :code 0 :abort t))))
+                              :pty nil))
+                 (said nil))
+             (unwind-protect
+                  (progn
+                    (when key (write-char key (sb-ext:process-input p)) (finish-output (sb-ext:process-input p)))
+                    (loop for line = (read-line (sb-ext:process-output p) nil) while line
+                          for at = (search "console-ended " line)
+                          do (when (and text (search text line)) (setf said t))
+                          when at return (append (read-from-string line nil nil :start (+ at 14)) (list said))))
+               (pty-done p)))))
+    (let ((time (console "sleep 100" nil nil :timeout 3)) (key (console "sleep 100" (code-char 29) nil :timeout 60)) (failed (console "echo no-lease-today >&2; exit 1" nil "no-lease-today" :timeout 8)))
+      (check (format nil "the time limit counts: ~s" time) (and (eq (first time) :timeout) (<= 3 (second time) 20) (equal (cddr time) '(t nil nil))))
+      (check (format nil "Ctrl-] leaves: ~s" key) (and (eq (first key) :escape) (<= (second key) 20)))
+      (check (format nil "a network that fails is said, and the console goes on: ~s" failed) (and (eq (first failed) :timeout) (equal (cddr failed) '(t nil t)))))))
 
 (defvar *asked* nil "The names a test's resolver was asked for, on threads of the pool")
 (defvar *asked-lock* (sb-thread:make-mutex))
@@ -2306,6 +2336,22 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                                  r=$(head -c 1000 /dev/zero | (echo -n u; cat) | timeout 10 nc 93.184.216.34 80); killall nc; echo \"[$r]\"")))
           (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
 
+(defun only-example (d) (destination-matches-p d "www.example.com:80"))
+(deftest test-network-argument "net"
+  (with-loopback-server (port (lambda (s) (read-request s) (respond s (map 'octets #'char-code "welcome"))))
+    (let ((*resolve-host* *example*) (*net-route* (lambda (ip p) (declare (ignore ip p)) (values #x7f000001 port))))
+      (flet ((reached (network)
+               (with-machine (m :network network :memory-bytes (* 128 1024 1024))
+                 (list (machine-run m '("sh" "-c" "ls /sys/class/net | tr '\\n' ' '") :output :string)
+                       (loop for url in '("http://www.example.com/" "http://www.example.com:81/" "http://inside.example.com/")
+                             collect (string= "welcome" (machine-run m (list "sh" "-c" (format nil "wget -T 20 -qO- ~a 2>/dev/null; true" url)) :output :string)))))))
+        (check "none" (equal (reached nil) '("lo " (nil nil nil))))
+        (check "nothing" (equal (reached (make-network)) '("eth0 lo " (nil nil nil))))
+        (check "patterns with ports" (equal (reached '("www.example.com:80" "inside.example.com")) '("eth0 lo " (t nil nil))))
+        (check "a function's name" (equal (reached 'only-example) '("eth0 lo " (t nil nil))))
+        (check "anything but internal networks" (equal (reached t) '("eth0 lo " (t t nil))))
+        (check "those, too" (equal (reached (make-network :allow t :private '("inside.example.com"))) '("eth0 lo " (t t t))))))))
+
 (deftest test-guest-datagrams "net"
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)) (open t) (fds nil) (sizes nil))
     (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0)
@@ -2363,11 +2409,11 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 
 (deftest test-bad-network-boots-nothing "net"
   (let ((before *current-machine*))
-    (check "a bad pattern" (let ((*network* '("*."))) (typep (failure (new-machine)) 'linux-error)))
+    (check "a bad pattern" (typep (failure (new-machine :network '("*."))) 'linux-error))
     (check "no thread to be had"
            (let ((*network* (make-network)))
              (sb-int:encapsulate 'net-start 'test (lambda (f net) (declare (ignore f net)) (error "no thread")))
-             (unwind-protect (let ((e (failure (new-machine)))) (and (typep e 'linux-error) (search "linux: network: no thread" (princ-to-string e))))
+             (unwind-protect (let ((e (failure (new-machine :network *network*)))) (and (typep e 'linux-error) (search "linux: network: no thread" (princ-to-string e))))
                (sb-int:unencapsulate 'net-start 'test))))
     (check "no machine is left that seems to run" (and (eq before *current-machine*) (null *net*))))
   (with-test-machine (m) (check "the next one starts" (string= (output m "echo ok") (nl "ok")))))

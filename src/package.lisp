@@ -14,6 +14,9 @@
    #:fs-symlink #:fs-link #:fs-chmod #:fs-chtimes #:fs-error
    #:file-info #:make-file-info #:file-info-name #:file-info-type #:file-info-mode #:file-info-size
    #:file-info-mtime #:file-info-ino
+   ;; What the guest may reach outside
+   #:make-network #:network #:network-permits-p #:destination-matches-p #:make-destination #:destination
+   #:destination-protocol #:destination-names #:destination-address #:destination-port
    ;; Host programs
    #:make-program #:program #:program-path #:program-run #:+default-max-host-programs+
    #:process #:process-args #:process-env #:process-pid #:process-parent-pid #:process-uid #:process-gid

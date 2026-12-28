@@ -267,9 +267,6 @@
   (sb-thread:with-mutex ((machine-closers-lock m))
     (setf (machine-closers m) (remove fn (machine-closers m)))))
 
-(defvar *network* nil
-  "The network new-machine gives the machine (as-network), nil for none. Not public yet: the guest can look names up and
-   connect over TCP and UDP.")
 (defvar *current-machine* nil "The machine started now (most recently)")
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
 
@@ -290,8 +287,10 @@
 (defun check-live (m) (when (machine-result m) (error (stopped-condition m))))
 
 
+(defvar *wait-for-network* t "Whether new-machine waits for the guest's network; run-console does so itself, beside the terminal")
+
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses mounts programs max-host-programs console (wasm (default-wasm)) cache jit)
+                      randomize-addresses mounts programs max-host-programs network console (wasm (default-wasm)) cache jit)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
    are program defaults (go-linux's ProcessConfig), exec-timeout (seconds), max-exec-output-bytes and
@@ -302,8 +301,12 @@
    translated kernel is kept: by default a directory named after wasm's contents (default-cache). jit true offers
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
    their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
-   the guest's code translated to the host's machine code instead."
-  (let* ((network (as-network *network*))
+   the guest's code translated to the host's machine code instead.
+   network is what the guest may reach outside, by name lookups, TCP and UDP: nil (it has no network device), t (anything
+   but internal networks), a list of patterns (destination-matches-p), a predicate of a destination, or what make-network
+   returns, which can also permit internal networks. With it, this waits for the guest to boot and configure its
+   network: a fraction of a second, but about a minute when the kernel is run for the first time."
+  (let* ((network (as-network network))
          (mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
@@ -315,7 +318,7 @@
            (handler-bind ((error (lambda (e)
                                    (unless (typep e 'linux-error)
                                      (error 'linux-error :message (format nil "linux: ~a" e) :cause e)))))
-             (when (machine-net m) (wait-for-network m))
+             (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
              (mount-all m mounts)
              (install-programs m programs max-host-programs)
              (setf ok t))
