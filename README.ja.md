@@ -43,6 +43,7 @@
 
 - [ガイド](docs/guide.md): 上の機能の使い方と例
 - [JIT](docs/jit.md): どれを選ぶか、どのくらい速いか
+- [2 つの Lisp と 1 つの階乗](examples/two-lisps/README.md): 例。ゲストで別の Lisp を動かす
 - [開発](docs/development.md): ソースの構成、テスト、ベンチマーク
 
 ## 必要なもの
