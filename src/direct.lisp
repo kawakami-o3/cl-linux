@@ -49,8 +49,7 @@
   next)                                 ; the page mapped at another address: the block of the same place there
 (defstruct (code-page (:conc-name cp-))
   (blocks (make-array 1024 :initial-element nil) :type simple-vector) ; by the instruction in the page
-  (list '() :type list)
-  (count 0 :type fixnum)                ; the list's length
+  (count 0 :type fixnum)                ; how many there are
   (copy (make-array 512 :element-type 'u64) :type (simple-array u64 (512))) ; what they were translated from
   (checked 0 :type fixnum))             ; the count of flushes the page was last compared at
 
@@ -280,23 +279,21 @@
   (let ((copy (cp-copy p)))
     (dotimes (i 512 t) (unless (= (aref copy i) (r64 (+ lin (* 8 i)))) (return nil)))))
 
-(defun current-page (lin vpn)
-  "The page's record, if it has translations and holds what they were made from. Compared once after each flush; then
-   dispatch gets all its blocks at this virtual page back."
+(defun current-page (lin)
+  "The page's record, if it has translations and holds what they were made from. Compared once after each flush. Dispatch
+   gets back only the block that is looked up: all of a page's would push out of the jump cache many that are in use."
   (let ((p (page-at lin)))
     (cond ((null p) nil)
           ((= (cp-checked p) **flushes**) p)
           ((not (same-as-translated-p p lin)) (drop-page lin) nil)
-          (t (setf (cp-checked p) **flushes**)
-             (dolist (b (cp-list p)) (when (and (plusp (cb-n b)) (= (ash (cb-pc b) -12) vpn)) (cache-block b)))
-             p))))
+          (t (setf (cp-checked p) **flushes**) p))))
 
 (defun lookup-block (cpu pc)
   "The block at pc, translated when it is wanted often enough; nil: kwemu runs what is there, or faults."
   (declare (type index cpu) (type u64 pc))
   (let ((lin (and (zerop (logand pc 3)) (fetch-page cpu pc))))
     (when lin
-      (let* ((p (current-page lin (ash pc -12))) (i (ash (logand pc 4095) -2))
+      (let* ((p (current-page lin)) (i (ash (logand pc 4095) -2))
              (b (and p (loop for b = (svref (cp-blocks p) i) then (cb-next b) while b
                              when (= (cb-pc b) pc) return b))))
         (cond (b (when (plusp (cb-n b)) (cache-block b)) b)
@@ -334,7 +331,6 @@
         (when (plusp n) (take-links pc))
         (count-direct :blocks)
         (setf (svref (cp-blocks p) i) b)
-        (push b (cp-list p))
         (incf (cp-count p))
         (when (plusp n) (cache-block b))
         b))))

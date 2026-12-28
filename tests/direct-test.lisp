@@ -556,6 +556,23 @@
   (go-at (+ +code-va+ #x2000))
   (check "a page's write entry in the second way goes when it is first translated" (= (reg 7) 2)))
 
+;; After a flush, a block that is not wanted again takes no room there
+(clean)
+(reset-code)
+(code 0 (mov 1 1) +svc+)
+(code #x40 (mov 1 2) +svc+)
+(flet ((there-p (pc)
+         (let ((tag (logxor pc (st64 +misc-epoch+))) (i (jump-index pc)))
+           (or (= tag (st64 (+ +jump+ (* 16 i)))) (= tag (st64 (+ +jump+ (* 16 (logxor i (ash 1 (1- +jump-bits+)))))))))))
+  (loop repeat 6 do (go-at +code-va+) (go-at (+ +code-va+ #x40)))
+  (let ((before (and (there-p +code-va+) (there-p (+ +code-va+ #x40)))))
+    (flush-page +code-va+)
+    (go-at +code-va+)
+    (check "a flush brings back to the jump cache only what runs again"
+           (and before (= (reg 1) 1) (there-p +code-va+) (not (there-p (+ +code-va+ #x40)))))
+    (go-at (+ +code-va+ #x40))
+    (check "and the rest when it runs" (and (= (reg 1) 2) (there-p (+ +code-va+ #x40))))))
+
 (clean)
 (code 0 #x91000421 #xd61f0040 0 #x91000421 +svc+) ; ADD x1, x1, #1; BR x2: the second block is found by dispatch
 (setf (reg 2) (+ +code-va+ 12))
@@ -750,7 +767,7 @@
                                  (setf ready t)
                                  (loop (dolist (p (list (page-at +code-lin+) (page-at (+ +code-lin+ 4096))))
                                          (new-epoch)
-                                         (dolist (b (cp-list p)) (cache-block b)))
+                                         (loop for first across (cp-blocks p) do (loop for b = first then (cb-next b) while b do (cache-block b))))
                                        (setf (pc) +code-va+)
                                        (run #'direct-run 400))))
                (incf thrown))
