@@ -21,6 +21,14 @@
   "Run body with m bound to a new machine (new-machine's arguments), and close the machine however body is left."
   `(closing (,m (new-machine ,@new-machine-args) machine-close) ,@body))
 
+(defmacro with-snapshot ((s m &rest machine-snapshot-args) &body body)
+  "Run body with s bound to a snapshot of machine m (machine-snapshot), and close the snapshot however body is left."
+  `(closing (,s (machine-snapshot ,m ,@machine-snapshot-args) snapshot-close) ,@body))
+
+(defmacro with-restored-machine ((m snapshot &rest restore-machine-args) &body body)
+  "Run body with m bound to a machine restored from snapshot (restore-machine), and close the machine however body is left."
+  `(closing (,m (restore-machine ,snapshot ,@restore-machine-args) machine-close) ,@body))
+
 (defmacro with-host-dir ((d path) &body body)
   "Run body with d bound to the host directory path (a string or a pathname) opened by open-host-dir, and close it
    however body is left."
