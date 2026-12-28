@@ -7,8 +7,12 @@
 (in-package :cl-linux)
 
 (defconstant +connect-timeout+ 30 "Seconds for the remote to answer; the time a predicate takes is not in it")
+(defconstant +max-directing+ 32 "Calls of the user's connect function at once. The guest repeats what is beyond, after a second")
+(defconstant +max-serving+ 128
+  "Functions of the user that are a connection's other end, at once. They may go on after the guest has given up its connection")
 (defconstant +stuck-timeout+ 300
-  "Seconds a remote may take nothing of what is left for it once the guest has ended: nobody waits for that connection any more")
+  "Seconds a remote may take nothing of what is left for it once the guest has ended, as nobody waits for that connection any more;
+   and that a guest may go on sending to a function that has ended, and take nothing of what that said")
 (defconstant +keepalive-time+ 60 "Seconds of silence after which the host's kernel asks whether the remote is still there")
 (defconstant +read-size+ (* 64 1024))
 (defconstant +read-share+ (* 256 1024) "Bytes read from one remote before the others get their turn")
@@ -129,11 +133,18 @@
   (tcp nil :read-only t)
   (state :asking)                       ; whether the guest may; then :connecting, :open, :ended
   (fd nil)
-  (deadline nil)                        ; while connecting; then, once the guest has ended, while the remote takes nothing
+  (served nil)                          ; if the socket is one of a pair, whose other is a function's of the user
+  (deadline nil)                        ; while connecting; then while one side has ended, and the other gets no further
   (shut nil)                            ; the remote was told that the guest has ended
   ;; The socket failed. The guest still gets what had come before that, and only then the reset
   (broken nil)                          ; the remote takes nothing more
   (drained nil))                        ; and there is nothing more to read of it
+
+(defstruct served
+  "What a connection's end over a pair of sockets does not tell, unlike a reset: set before that side closes its socket."
+  (cut nil)                             ; the guest did not get to its end
+  (outcome nil)                         ; how it ended for the function: :end, if the guest has to get all it said, or :failed
+  (writing nil))                        ; a write of the function has begun, and did not end if it is not under way
 
 (defun link-close (l complete)
   "The connection has ended. Unless the remote has all that the guest sent, and knows that it is all, it gets a reset: it would
@@ -141,7 +152,10 @@
   (setf (link-state l) :ended (link-deadline l) nil)
   (let ((fd (shiftf (link-fd l) nil)))
     (when fd
-      (unless complete (set-socket-option fd sockint::sol-socket +so-linger+ 1 0))
+      (unless complete
+        (if (link-served l)
+            (setf (served-cut (link-served l)) t)
+            (set-socket-option fd sockint::sol-socket +so-linger+ 1 0)))
       (end-socket fd))))
 
 (defmacro guarding ((net l) &body body)
@@ -185,30 +199,43 @@
           (net-own-time net) (net-now net)))
   (net-own net))
 
+(defun still-elsewhere-p (net ip own-p)
+  "Whether ip, judged as the host's own or not, still is as it was: the host may have got it while the user's code took its time."
+  (or own-p (handler-case (not (member ip (host-addresses))) (error (e) (net-fault net e) nil))))
+
+(defun net-direct (net d own-p then)
+  "As net-judge, for a connection the rules permit: where it is to go."
+  (let ((rules (net-rules net)) (ip (destination-ip d)))
+    (cond ((null (network-connect rules)) (funcall then :allow own-p t))
+          ((>= (net-directing net) +max-directing+) (funcall then :busy own-p nil))
+          (t (incf (net-directing net))
+             (net-ask-pool net (lambda () (network-target rules d))
+                           (lambda (target failed)
+                             (decf (net-directing net))
+                             (if (and target (not failed) (or (not (eq target t)) (still-elsewhere-p net ip own-p)))
+                                 (funcall then :allow own-p target)
+                                 (funcall then :deny own-p nil))))))
+    nil))
+
 (defun net-judge (net protocol ip port then)
   "Whether the guest may get to port at ip over protocol: call then, once, with :allow, :deny, or :busy if it takes the user's
    predicate and that is asked too much already; at once, or later on this thread. If the host's own addresses are not to be had,
-   it is :deny. The second argument is whether ip was judged as one of those."
+   it is :deny. The second argument is whether ip was judged as one of those; the third, with :allow, where the connection is to
+   go (network-target)."
   (let* ((rules (net-rules net)) (own (own-addresses net)) (own-p (and (listp own) (member ip own) t))
          (d (make-destination :protocol protocol :names (address-names (net-resolved net) ip) :address ip :port port)))
     (ecase (if (eq own :unknown) :deny (network-verdict rules d own))
-      (:deny (funcall then :deny own-p))
-      (:allow (funcall then :allow own-p))
+      (:deny (funcall then :deny own-p nil))
+      (:allow (net-direct net d own-p then))
       (:ask
-       (cond ((>= (net-asking net) +max-asking+) (funcall then :busy own-p))
+       (cond ((>= (net-asking net) +max-asking+) (funcall then :busy own-p nil))
              (t (incf (net-asking net))
                 (net-ask-pool net (lambda () (network-permits-p rules d own))
                               (lambda (yes failed)
                                 (decf (net-asking net))
-                                (funcall then
-                                         (if (and yes (not failed)
-                                                  ;; The host may have got the address while the predicate took its time
-                                                  (or own-p
-                                                      (handler-case (not (member ip (host-addresses)))
-                                                        (error (e) (net-fault net e) nil))))
-                                             :allow
-                                             :deny)
-                                         own-p)))))))
+                                (if (and yes (not failed) (still-elsewhere-p net ip own-p))
+                                    (net-direct net d own-p then)
+                                    (funcall then :deny own-p nil))))))))
     nil))
 
 (defun link-judge (net l)
@@ -217,22 +244,35 @@
     (if (zerop (tcp-port c))
         (link-abort net l)
         (net-judge net :tcp (tcp-ip c) (tcp-port c)
-                   (lambda (verdict own)
+                   (lambda (verdict own target)
                      (declare (ignore own))
                      (when (eq (link-state l) :asking) ; the guest may have given up
                        (guarding (net l)
                          (ecase verdict
-                           (:allow (link-connect net l))
+                           (:allow (link-connect net l target))
                            (:deny (link-abort net l))
                            (:busy (tcp-forget c)))))))))) ; the guest sends its SYN again
 
-(defun link-connect (net l)
-  (let ((ip (tcp-ip (link-tcp l))) (port (tcp-port (link-tcp l))))
-    (when (net-route net) (multiple-value-setq (ip port) (funcall (net-route net) ip port)))
-    (let ((fd (open-connection ip port)))
-      (cond (fd (setf (link-fd l) fd (link-state l) :connecting
-                      (link-deadline l) (+ (net-now net) +connect-timeout+)))
-            (t (link-abort net l))))))
+(defun target-address (net target ip port)
+  "The address and port to connect to for the guest's ip and port."
+  (cond ((consp target) (values (car target) (cdr target)))
+        ((net-route net) (funcall (net-route net) ip port))
+        (t (values ip port))))
+
+(defun link-connect (net l target)
+  (if (or (eq target t) (consp target) (< (net-serving net) +max-serving+))
+      (link-start net l target)
+      (tcp-forget (link-tcp l))))       ; as if it were busy
+
+(defun link-start (net l target)
+  (let* ((c (link-tcp l))
+         (fd (if (or (eq target t) (consp target))
+                 (multiple-value-call #'open-connection (target-address net target (tcp-ip c) (tcp-port c)))
+                 (serve-connection net target (setf (link-served l) (make-served))
+                                   (format nil "tcp ~a:~d" (ipv4-string (tcp-ip c)) (tcp-port c))))))
+    (cond (fd (setf (link-fd l) fd (link-state l) :connecting
+                    (link-deadline l) (+ (net-now net) +connect-timeout+)))
+          (t (link-abort net l)))))
 
 (defun link-connected (net l)
   "The attempt to connect has ended."
@@ -240,6 +280,10 @@
          (setf (link-state l) :open (link-deadline l) nil)
          (net-deliver net (tcp-connected (link-tcp l))))
         (t (link-abort net l))))
+
+(defun link-heard-p (l)
+  "Whether l's function has returned, or closed its stream: what it said is all, and it wants nothing more."
+  (and (link-served l) (eq (served-outcome (link-served l)) :end)))
 
 (defun link-write (net l)
   "Give the remote what it takes of the guest's bytes, and then the guest's end."
@@ -251,7 +295,11 @@
               (let ((n (socket-write (link-fd l) buf start end)))
                 (case n
                   (:again (return))
-                  (:failed (link-fail net l) (return))
+                  (:failed
+                   (unless (link-heard-p l) (link-fail net l) (return))
+                   ;; No reset for a guest that says more than a function wants to know: it would lose what that said
+                   (unless (link-deadline l) (setf (link-deadline l) (+ (net-now net) +stuck-timeout+)))
+                   (net-deliver net (tcp-written c (- end start))))
                   (t (setf (link-deadline l) nil)
                      (net-deliver net (tcp-written c n)))))))
       (cond ((or (link-broken l) (not (eq (link-state l) :open))))
@@ -279,12 +327,14 @@
                (let ((n (socket-read (link-fd l) buf size)))
                  (case n
                    (:again (return))
-                   (:failed (link-fail net l t))
-                   (0 (if (link-broken l)
-                          (link-fail net l t) ; no end of what it had to say
-                          (net-deliver net (tcp-end c)))
+                   ((:failed 0)
+                    ;; After a failure it is no end of what the remote had to say. Linux tells of one when a function did not read all
+                    (if (and (not (link-broken l)) (if (link-served l) (link-heard-p l) (eql n 0)))
+                        (net-deliver net (tcp-end c))
+                        (link-fail net l t))
                     (return))
-                   (t (let ((before (ring-capacity ring)))
+                   (t (when (and (link-deadline l) (link-heard-p l)) (setf (link-deadline l) (+ (net-now net) +stuck-timeout+)))
+                      (let ((before (ring-capacity ring)))
                         (net-deliver net (tcp-send c buf 0 n))
                         (incf (net-to-guest-bytes net) (max 0 (- (ring-capacity ring) before))))
                       (decf left n)

@@ -66,6 +66,8 @@
   (faults 0)                            ; frames, and answers of other threads, whose handling failed
   (lookups (make-hash-table :test 'equal)) ; the lookups under way by name (dns.lisp)
   (asking 0) (resolving 0)              ; how many wait for the user's predicate, and for the host's resolver
+  (directing 0)                         ; calls of its connect function under way
+  (serving 0 :type sb-ext:word)         ; functions of the user's that are a connection's other end; also counted down by their threads
   (resolved (make-resolved))            ; the names of the addresses the guest was given
   (tcps (make-hash-table))              ; the guest's connections (nettcp.lisp)
   (iss (random (ash 1 32) (make-random-state t))) ; the first number of the last one: here, of none

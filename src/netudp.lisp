@@ -83,11 +83,11 @@
 (defun flow-judge (net flow)
   "Open flow if the guest may, and send what waits."
   (net-judge net :udp (flow-ip flow) (flow-remote-port flow)
-             (lambda (verdict own)
+             (lambda (verdict own target)
                (when (eq (flow-state flow) :asking) ; the network may have stopped
                  (guarding-flow (net flow)
                    (ecase verdict
-                     (:allow (setf (flow-own flow) own (flow-own-time flow) (net-now net)) (flow-open net flow))
+                     (:allow (setf (flow-own flow) own (flow-own-time flow) (net-now net)) (flow-open net flow target))
                      (:deny (flow-refuse net flow +icmp-prohibited+) (flow-end net flow))
                      (:busy (flow-end net flow))))))))
 
@@ -97,9 +97,8 @@
     (when (>= (length open) +max-flows+)
       (flow-end net (reduce (lambda (a b) (if (< (flow-use a) (flow-use b)) a b)) open)))))
 
-(defun flow-open (net flow)
-  (let ((ip (flow-ip flow)) (port (flow-remote-port flow)))
-    (when (net-route net) (multiple-value-setq (ip port) (funcall (net-route net) ip port)))
+(defun flow-open (net flow target)
+  (multiple-value-bind (ip port) (target-address net target (flow-ip flow) (flow-remote-port flow))
     (flows-make-room net)
     (setf (flow-fd flow) (open-socket sockint::sock-dgram ip port))
     (cond ((flow-fd flow)
