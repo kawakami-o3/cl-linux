@@ -22,6 +22,7 @@
 | `src/nettcp.lisp` | The guest's TCP connections, as a state machine without sockets (go-linux's `internal/netstack`) |
 | `src/netudp.lisp` | The guest's UDP flows, on sockets of the host (go-linux's `internal/netstack`) |
 | `src/netsock.lisp` | What carries those connections on sockets of the host (go-linux's `internal/egress`, `internal/netstack`) |
+| `src/snapshot.lisp` `snapfile.lisp` | Snapshots of a running machine, and their files (go-linux's `snapshot.go`) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `docs/` | The guide, the JITs, and this file |

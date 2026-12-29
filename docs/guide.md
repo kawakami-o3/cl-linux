@@ -351,6 +351,30 @@ there: much sooner than one that boots, and with whatever was set up already.
 - A snapshot holds all of the guest's memory, secrets included.
 - It is not kept in a core saved with `save-lisp-and-die`. A machine with a writable disk cannot be saved.
 
+### Snapshots as files
+
+```lisp
+(cl-linux:write-snapshot ready "ready.snapshot")
+
+;; In this Lisp process or another
+(cl-linux:with-snapshot-file (s "ready.snapshot")
+  (cl-linux:with-restored-machine (m s) ...))
+```
+
+- `write-snapshot` writes to a path or a stream of octets, and `read-snapshot`, which `with-snapshot-file` uses, reads from one.
+  The file is not compressed: it is as large as what the guest had in use.
+- A path that is a string is taken literally: `~` and `*` mean nothing. A relative one starts from
+  `*default-pathname-defaults*`.
+- A file that exists is not written over unless `:if-exists :supersede` is given, and one is there under its name only once it is
+  whole. Superseding makes a new file, which the old one's other hard links do not see; a symbolic link is followed.
+- While a snapshot is written, restoring from it and closing it wait.
+- **The file holds all of the guest's memory, secrets included.** Only its user may read it. With a stream, or a copy, that is up to
+  you.
+- **Read only files that you wrote or trust.** Damage such as a file cut short is found, but not changed memory, with which a
+  machine may never answer: a `:timeout` for its first program tells. One made on purpose could get out of the guest.
+- If the process is killed while it writes, a file `.cl-linux-*` is left in the directory: delete it.
+- The kernel has to be the same file as the saved machine's, and the image too, which the snapshot does not contain.
+
 ## What is not there yet
 
-Host directories on Linux hosts, OCI images, and snapshots as files.
+Host directories on Linux hosts, and OCI images.

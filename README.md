@@ -33,10 +33,10 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - Lisp streams to the guest's servers, and their ports published on the host
 - The guest's own connections to the outside, as far as you allow them: by name, address and port, or by a Lisp function
 - A shell of the guest, or the kernel's console, on your terminal
-- Snapshots: a running machine saved with its programs, and restored in a fraction of the time a boot takes
+- Snapshots: a running machine saved with its programs, and restored in a fraction of the time a boot takes, by another process too
 - Optional JITs for the guest's programs: `:jit t`, or `:jit :direct` (experimental, macOS on arm64)
 
-Not yet: host directories on Linux hosts, OCI images, snapshots as files.
+Not yet: host directories on Linux hosts, OCI images.
 
 ## Documentation
 

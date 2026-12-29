@@ -1027,7 +1027,8 @@
   machine process waiter exited (closed nil))
 
 (defun random-hex (n)
-  (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8))
+  ;; Not a type that the defaults may have: there is no /dev/urandom.lisp
+  (with-open-file (in (make-pathname :type :unspecific :defaults "/dev/urandom") :element-type '(unsigned-byte 8))
     (let ((b (make-array n :element-type '(unsigned-byte 8))))
       (read-sequence b in)
       (format nil "~(~{~2,'0x~}~)" (coerce b 'list)))))
