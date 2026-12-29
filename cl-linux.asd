@@ -34,5 +34,6 @@
                (:file "connect")
                (:file "netserve")
                (:file "snapshot") (:file "snapfile")
+               (:file "erofs") (:file "rootfs")
                (:file "api")
                (:file "console")))

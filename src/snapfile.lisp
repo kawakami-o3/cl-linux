@@ -232,8 +232,6 @@
                                                          :programs programs :runs (nreverse runs))))
             (unless snapshot (free-area area))))))))
 
-(defun from-latin-1 (octets) (map 'string #'code-char octets))
-
 (defun read-snapshot (source)
   "The snapshot that write-snapshot wrote to source, a file's path or an input stream of octets (of which no more than the
    snapshot is read), for restore-machine; snapshot-close gives its memory back. Read only what you wrote yourself or got from

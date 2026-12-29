@@ -23,6 +23,7 @@
 | `src/netudp.lisp` | The guest's UDP flows, on sockets of the host (go-linux's `internal/netstack`) |
 | `src/netsock.lisp` | What carries those connections on sockets of the host (go-linux's `internal/egress`, `internal/netstack`) |
 | `src/snapshot.lisp` `snapfile.lisp` | Snapshots of a running machine, and their files (go-linux's `snapshot.go`) |
+| `src/erofs.lisp` `rootfs.lisp` | Images made of the layers of containers; nothing uses them yet (go-linux's `internal/erofs`, `internal/rootfs`) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `docs/` | The guide, the JITs, and this file |
@@ -63,6 +64,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `p9-test.lisp` `hostfs-test.lisp` | The file server and host directories |
 | `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
 | `netrule-test.lisp` | Rules for where a guest may connect to |
+| `image-test.lisp` | Archives read as they come, and images made of layers (no kernel) |
 | `dns-test.lisp` | The network's thread and the DNS server (no kernel; looks up nothing but localhost) |
 | `nettcp-test.lisp` | The guest's TCP connections, against a guest that loses frames (no kernel, no sockets) |
 | `netudp-test.lisp` | The guest's UDP flows on sockets of the host (no kernel; loopback alone) |
