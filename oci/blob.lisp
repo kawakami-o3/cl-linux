@@ -129,19 +129,23 @@
                  (setf name (or (clean-name (p9-readlink directory path) (directory-of name)) (p9-fail :enoent))))))
         finally (p9-fail :eloop)))
 
-;;; Where files are looked for: a table of index-archive, or a host-dir.
-(defun call-with-file (fn files name)
-  "Call fn with the content of the file name. An errno (not-exist, for one) if there is none."
+;;; Where files are looked for: a table of index-archive, a host-dir, or a registry.
+(defgeneric call-with-file (fn files name)
+  (:documentation "Call fn with the content of the file name. An errno (not-exist, for one) if there is none."))
+
+(defmethod call-with-file (fn (files hash-table) name)
   (let ((name (or (clean-name name) (p9-fail :enoent))))
-    (if (hash-table-p files)
-        (loop repeat +max-file-links+
-              do (let ((found (gethash name files)))
-                   (cond ((null found) (p9-fail :enoent))
-                         ((content-p found) (return (funcall fn found)))
-                         (t (setf name found))))
-              finally (p9-fail :eloop))
-        (with-descriptor (fd (open-in-directory files name))
-          (funcall fn (make-content fd 0 (sb-posix:stat-size (sb-posix:fstat fd))))))))
+    (loop repeat +max-file-links+
+          do (let ((found (gethash name files)))
+               (cond ((null found) (p9-fail :enoent))
+                     ((content-p found) (return (funcall fn found)))
+                     (t (setf name found))))
+          finally (p9-fail :eloop))))
+
+(defmethod call-with-file (fn (files cl-linux::host-dir) name)
+  (let ((name (or (clean-name name) (p9-fail :enoent))))
+    (with-descriptor (fd (open-in-directory files name))
+      (funcall fn (make-content fd 0 (sb-posix:stat-size (sb-posix:fstat fd)))))))
 
 (defun identity-of (content)
   "What is equal for two contents that are the same part of the same file, whatever links led there."

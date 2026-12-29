@@ -40,11 +40,19 @@
 
 (defun blob-name (hex) (format nil "blobs/sha256/~a" hex))
 
-(defun blob-document (files digest)
+(defgeneric document-octets (files hex manifest-p)
+  (:documentation "The octets that should have the SHA-256 hex. A registry keeps manifests and indexes elsewhere than other documents.")
+  (:method (files hex manifest-p) (declare (ignore manifest-p)) (file-octets files (blob-name hex))))
+
+(defgeneric note-size (files hex size)
+  (:documentation "The manifest says that the layer hex has size octets, or nil.")
+  (:method (files hex size) (declare (ignore files hex size)) nil))
+
+(defun blob-document (files digest manifest-p)
   "The document that digest names, which has to be the content of it."
   (let ((name (blob-name (parse-digest digest))))
     (saying ("~a" name)
-      (let ((octets (file-octets files name)))
+      (let ((octets (document-octets files (parse-digest digest) manifest-p)))
         (unless (string= (sha-256 octets) (parse-digest digest)) (error "it is not the content of its digest"))
         (parse-document octets)))))
 
@@ -75,6 +83,7 @@
       (error "it has ~d layers, and its configuration ~d" (length layers) (length ids)))
     (loop for (name . digest) in layers for id = (pop ids) collect (list name digest (and id (parse-digest id))))))
 
+(defvar *max-documents* +max-parts+)
 (defvar *documents-left* nil "How many manifests and indexes may still be read: they can name one another many times")
 
 (defvar *configurations* nil "Those that were read, by their digests: thousands of manifests may name the same one, of megabytes")
@@ -82,21 +91,27 @@
 (defun configuration-of (files digest)
   (let ((known (or (gethash digest *configurations*)
                    (setf (gethash digest *configurations*)
-                         (handler-case (check-configuration (blob-document files digest)) (no-variant (e) e))))))
+                         (handler-case (check-configuration (blob-document files digest nil)) (no-variant (e) e))))))
     (if (typep known 'condition) (error known) known)))
+
+(defvar *have* nil "A function that says of an image's key whether the image is there already. No more than the key is found then.")
 
 (defun follow-digest (files digest depth)
   "The image that digest names: a manifest, or an index to look on in."
-  (when (minusp (decf *documents-left*)) (error "it has more than ~d manifests in all" +max-parts+))
-  (let ((m (checked (blob-document files digest) :object "the manifest")))
+  (when (minusp (decf *documents-left*)) (error "it has more than ~d manifests in all" *max-documents*))
+  (let ((m (checked (blob-document files digest t) :object "the manifest")))
     (if (field m "manifests" :array)
         (follow-index files m (1+ depth))
-        (let ((config (configuration-of files (field (field m "config" :object) "digest" :string))))
-          (make-found (parse-digest digest) config
-                      (with-diff-ids (loop for layer in (few (objects (field m "layers" :array) "layers") "layers")
-                                           for hex = (parse-digest (field layer "digest" :string))
-                                           collect (cons (blob-name hex) hex))
-                        config))))))
+        (let ((key (parse-digest digest)))
+          (if (and *have* (funcall *have* key))
+              (make-found key nil nil)
+              (let ((config (configuration-of files (field (field m "config" :object) "digest" :string))))
+                (make-found key config
+                            (with-diff-ids (loop for layer in (few (objects (field m "layers" :array) "layers") "layers")
+                                                 for hex = (parse-digest (field layer "digest" :string))
+                                                 do (note-size files hex (field layer "size" :integer))
+                                                 collect (cons (blob-name hex) hex))
+                              config))))))))
 
 (defun follow-index (files index depth)
   "The image to take of an index: the one that it says is for a machine's system and processor. docker save does not say what images are
@@ -113,17 +128,22 @@
           ((null (rest unnamed)) (follow-digest files (first unnamed) depth))
           (t (let ((images '()) (missing nil))
                (dolist (digest unnamed)
-                 (handler-case (pushnew (follow-digest files digest depth) images :key #'found-key :test #'string=)
+                 (handler-case
+                     (let ((image (follow-digest files digest depth)))
+                       (pushnew image images :key #'found-key :test #'string=)
+                       ;; At once: each holds its configuration
+                       (when (rest images) (error "it has more than one image for linux/arm64: name one of them alone")))
                    (no-variant ())
                    ;; An archive may name variants that it does not have
                    (linux-error (e) (if (cl-linux:error-is e :not-exist) (setf missing e) (error e)))))
-               (cond ((rest images) (error "it has ~d images for linux/arm64: save one of them alone" (length images)))
-                     (images (first images))
+               (cond (images (first images))
                      (missing (error missing))
                      (t (no-variant ""))))))))
 
-(defun find-in-layout (files index)
-  (let ((*documents-left* +max-parts+) (*configurations* (make-hash-table :test 'equal))) (follow-index files index 0)))
+(defun call-with-documents (fn)
+  (let ((*documents-left* *max-documents*) (*configurations* (make-hash-table :test 'equal))) (funcall fn)))
+
+(defun find-in-layout (files index) (call-with-documents (lambda () (follow-index files index 0))))
 
 (defun find-in-docker-archive (files)
   (let ((images (few (objects (checked (document files "manifest.json") :array "manifest.json") "manifest.json") "images"))

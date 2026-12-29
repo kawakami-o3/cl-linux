@@ -313,22 +313,27 @@ Both options may be repeated. `--allow-private` is `--allow` for internal addres
 
 ## Containers' images
 
-The system `cl-linux/oci` takes an image that `docker save`, `podman save` or another tool wrote. The image's programs run in the machine,
+The system `cl-linux/oci` takes an image from a registry, or one that `docker save`, `podman save` or another tool wrote. The image's programs run in the machine,
 in a root of the image's files; neither Docker nor a virtual machine is needed.
 
 ```lisp
 (asdf:load-system "cl-linux/oci")
 
-;; docker save --platform linux/arm64 redis:7-alpine -o redis.tar
-(cl-linux:with-machine (m :image (cl-linux/oci:load-image "redis.tar"))
+;; Or, after docker save --platform linux/arm64 redis:7-alpine -o redis.tar: (cl-linux/oci:load-image "redis.tar")
+(cl-linux:with-machine (m :image (cl-linux/oci:pull-image "redis:7-alpine"))
   (cl-linux:cmd-start (cl-linux:machine-entrypoint m))          ; the image's own program
   (cl-linux:machine-wait-for m "tcp" "127.0.0.1:6379" :timeout 60)
   (cl-linux:machine-run m '("redis-cli" "ping") :output :string))
 ```
 
 - Images have to be for linux/arm64. Of an image for several processors that variant is taken; `cl-linux/oci:no-variant` if there is none.
-- `load-image` takes a tar archive (not a compressed one) or, on macOS, the directory of an OCI image layout. It converts the image once and
-  keeps the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). To free the space, delete files there.
+- `pull-image` reads names as `docker pull` does and needs the program `curl`. The image has to be public: there is no way to give a password. The
+  registry is asked each time which image the name means; layers are fetched only if the cache does not have the image. Registries are talked to
+  over TLS, but for one on `localhost`.
+- `load-image` takes a tar archive (not a compressed one) or, on macOS, the directory of an OCI image layout.
+- Both convert an image once and keep the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). `list-images` tells what is
+  there, `cached-image` opens an image without asking the registry, and `remove-image` removes one: by its name, or by its id as `list-images` has it.
+  Machines that run on it go on.
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
 - Layers compressed with zstd need the system `cl-linux/oci-zstd` too, and its library
@@ -411,4 +416,4 @@ there: much sooner than one that boots, and with whatever was set up already.
 
 ## What is not there yet
 
-Host directories on Linux hosts, and pulling containers' images from registries.
+Host directories on Linux hosts.
