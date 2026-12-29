@@ -41,14 +41,14 @@
 
 ;;; Containers' images from archives. A system of its own: cl-linux itself needs no libraries.
 (defsystem "cl-linux/oci"
-  :description "Containers' images (docker save's archives) for cl-linux"
+  :description "Containers' images, of registries and docker save's archives, for cl-linux"
   :author "Hayato Mikami"
   :license "MIT OR Apache-2.0"
   :version "0.1.0"
   :depends-on ("cl-linux" "ironclad/digest/sha256" "com.inuoe.jzon" "semz.decompress")
   :pathname "oci/"
   :serial t
-  :components ((:file "package") (:file "json") (:file "blob") (:file "archive") (:file "cache")))
+  :components ((:file "package") (:file "json") (:file "blob") (:file "archive") (:file "cache") (:file "reference") (:file "http") (:file "registry")))
 
 ;;; Layers compressed with zstd. zstd-pure is not in Quicklisp: https://github.com/modus-lisp/zstd-pure
 (defsystem "cl-linux/oci-zstd"

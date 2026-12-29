@@ -28,7 +28,7 @@
 | `src/container.lisp` | Running programs in containers' images (go-linux's `container.go`) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
-| `oci/` | The systems `cl-linux/oci` and `cl-linux/oci-zstd`: images from archives, and the cache of converted ones (go-linux's `oci`) |
+| `oci/` | The systems `cl-linux/oci` and `cl-linux/oci-zstd`: images from archives and registries, and the cache of converted ones (go-linux's `oci`) |
 | `docs/` | The guide, the JITs, and this file |
 | `tests/` | Tests (the same checks as go-linux's tests of the same names) |
 | `bench/` | Benchmarks |
@@ -68,7 +68,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
 | `netrule-test.lisp` | Rules for where a guest may connect to |
 | `image-test.lisp` | Archives read as they come, and images made of layers (no kernel) |
-| `oci-test.lisp` | Images from archives and layouts. Needs the libraries of `cl-linux/oci`: load that system before it. It runs machines too, but for `OCI_TEST=unit` |
+| `oci-test.lisp` | Images from archives, layouts and a registry of the test's own (it needs the program `curl`). Needs the libraries of `cl-linux/oci`: load that system before it. It runs machines too, but for `OCI_TEST=unit` |
 | `dns-test.lisp` | The network's thread and the DNS server (no kernel; looks up nothing but localhost) |
 | `nettcp-test.lisp` | The guest's TCP connections, against a guest that loses frames (no kernel, no sockets) |
 | `netudp-test.lisp` | The guest's UDP flows on sockets of the host (no kernel; loopback alone) |
