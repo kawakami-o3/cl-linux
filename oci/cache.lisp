@@ -240,7 +240,9 @@
       (multiple-value-bind (key record) (find-name directory name 12)
         (saying ("linux: image: ~a" name)
           (let ((all (remove key (records directory) :key #'named-image :test #'string/=)))
-            (dolist (r (if record (list record) all)) (remove-file (named-path r)))
+            (dolist (r (if record (list record) all))
+              ;; Unless it has been pulled again since, as another image
+              (let ((now (read-record (named-path r)))) (when (and now (string= key (named-image now))) (remove-file (named-path r)))))
             (when (or (null record) (null (remove (named-path record) all :key #'named-path :test #'string=)))
               (remove-file (cached-file directory key))))))
       t)))

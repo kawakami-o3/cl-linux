@@ -88,8 +88,8 @@
                   fields)
             (setf i (min i n))))))))
 
-(defun fetch-token (headers)
-  "The token for everyone, of the service that a registry's answer with headers names."
+(defun fetch-token (headers registry)
+  "The token for everyone, of the service that an answer with headers from the URL registry names."
   (let* ((bearer "bearer ")
          (fields (loop for (name . value) in headers
                        when (and (string= name "www-authenticate") (uiop:string-prefix-p bearer (string-downcase value)))
@@ -100,6 +100,9 @@
                                  (loop for name in '("service" "scope") for value = (header fields name)
                                        when (and value (string/= value "")) collect (format nil "~a=~a" name (url-encoded value))))))
          (answer (saying ("the registry's token service")
+                   ;; Or one elsewhere could have programs of this computer asked, and would be given what they answer
+                   (unless (or (string= (url-scheme url) "https") (string= (url-scheme registry) "http"))
+                     (error "~a would be talked to without TLS" (url-host url)))
                    (checked (parse-document (call-with-retries (lambda () (request #'read-document url t
                                                                                           ;; A 404 of its own does not say that an image is not there
                                                                                           :refused (lambda (status headers)
@@ -117,7 +120,7 @@
        (request fn url document-p :accept accept :token (lambda () (registry-token r))
                                   :refused (lambda (status headers)
                                              (when (or (/= status 401) renewed) (fail-for-status status))
-                                             (setf renewed t (registry-token r) (fetch-token headers))))))))
+                                             (setf renewed t (registry-token r) (fetch-token headers url))))))))
 
 ;;; ---- Documents and layers ----
 
@@ -162,8 +165,10 @@
                      (let* ((octets (fetch-document r "manifests" tag)) (hex (sha-256 octets)))
                        (setf (gethash hex (registry-documents r)) octets)
                        (format nil "sha256:~a" hex)))))
-    (let ((*max-documents* +max-registry-documents+) (*have* have))
-      (call-with-documents (lambda () (follow-digest r digest 0))))))
+    (let ((*have* have)) (find-by-digest r digest))))
+
+(defun find-by-digest (r digest)
+  (let ((*max-documents* +max-registry-documents+)) (call-with-documents (lambda () (follow-digest r digest 0)))))
 
 (defun pull-image (name &key cache-directory)
   "The image called name in a registry (\"alpine:3.22\", \"ghcr.io/owner/name:tag\", \"registry.example.com:5000/name@sha256:...\") as a file that
@@ -173,6 +178,7 @@
     (let* ((reference (parse-reference name)) (directory (cache-directory cache-directory)) (registry (make-registry reference directory))
            (found (find-in-registry registry (lambda (key) (converted-p (cached-file directory key) key))))
            (key (found-key found)))
-      (flet ((whole () (if (found-config found) found (setf found (find-in-registry registry (constantly nil))))))
+      ;; Not by the name again: it may mean another image by now
+      (flet ((whole () (if (found-config found) found (setf found (find-by-digest registry (format nil "sha256:~a" key))))))
         (prog1 (use-cached directory key (lambda (file) (convert registry (whole) file :supersede)))
           (remember directory reference name key))))))

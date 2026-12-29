@@ -329,7 +329,7 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - Images have to be for linux/arm64. Of an image for several processors that variant is taken; `cl-linux/oci:no-variant` if there is none.
 - `pull-image` reads names as `docker pull` does and needs the program `curl`. The image has to be public: there is no way to give a password. The
   registry is asked each time which image the name means; layers are fetched only if the cache does not have the image. Registries are talked to
-  over TLS, but for one on `localhost`.
+  over TLS, but for one on this computer (`localhost`, `127.0.0.1`).
 - `load-image` takes a tar archive (not a compressed one) or, on macOS, the directory of an OCI image layout.
 - Both convert an image once and keep the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). `list-images` tells what is
   there, `cached-image` opens an image without asking the registry, and `remove-image` removes one: by its name, or by its id as `list-images` has it.

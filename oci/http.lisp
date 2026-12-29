@@ -64,7 +64,7 @@
 (defun curl-settings (url headers document-p)
   "curl's configuration for a request. It is given on the standard input: other users can see a program's arguments."
   (with-output-to-string (o)
-    (flet ((setting (name &optional value) (format o "~a~@[ = ~s~]~%" name value)))
+    (flet ((setting (name &optional value) (format o "~a~@[ = \"~a\"~]~%" name value)))
       (setting "url" (url-text url))
       (setting "proto" (format nil "=~a" (url-scheme url)))
       (when (local-host-p (url-host url)) (setting "noproxy" "*"))
@@ -75,13 +75,18 @@
       (dolist (name '("silent" "show-error" "globoff" "include" "suppress-connect-headers")) (setting name))
       (format o "connect-timeout = 30~%speed-time = 60~%speed-limit = ~d~%~@[max-time = ~d~%~]" (if document-p 1 1024) (and document-p +document-seconds+)))))
 
+(defun without-users (text)
+  "text without the name and password that a URL in it, a proxy's, may have."
+  (let* ((start (search "://" text)) (end (position #\@ text :from-end t)))
+    (if (and start end (< start end)) (format nil "~a://...~a" (subseq text 0 start) (subseq text end)) text)))
+
 (defun check-ended (process)
   "An error unless curl has ended well."
   (sb-ext:process-wait process)
   (let ((code (sb-ext:process-exit-code process)))
     (unless (and (eq :exited (sb-ext:process-status process)) (eql 0 code))
       (let* ((line (or (ignore-errors (read-line (sb-ext:process-error process) nil)) ""))
-             (said (remove-if-not #'graphic-char-p (subseq line 0 (min 300 (length line))))))
+             (said (let ((s (without-users (remove-if-not #'graphic-char-p line)))) (subseq s 0 (min 300 (length s))))))
         (cond ((not (eq :exited (sb-ext:process-status process))) (error "curl was killed"))
               ((member code *passing-codes*) (passing-failure "~a" said))
               ((member code '(2 26)) (error "curl does not take its settings: it may be too old. ~a" said))
@@ -125,11 +130,13 @@
                           (let ((to (read-sequence buffer stream :start start :end end)))
                             (when (< to end) (check-ended process))
                             to))))))
+      ;; Another interrupt has to wait until all is closed; it is not long, as curl is killed
       (when process
-        (when (sb-ext:process-alive-p process) (ignore-errors (sb-ext:process-kill process 9)))
-        (sb-ext:process-wait process)
-        (ignore-errors (close (sb-ext:process-input process) :abort t))
-        (ignore-errors (sb-ext:process-close process))))))
+        (sb-sys:without-interrupts
+          (when (sb-ext:process-alive-p process) (ignore-errors (sb-ext:process-kill process 9)))
+          (sb-ext:process-wait process)
+          (ignore-errors (close (sb-ext:process-input process) :abort t))
+          (ignore-errors (sb-ext:process-close process)))))))
 
 (defvar *transport* 'call-with-curl
   "What makes a request, with GET: a function of a function, a url, an alist of headers, and whether a document is wanted (not a layer). It calls

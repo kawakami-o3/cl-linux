@@ -1,5 +1,5 @@
 ;;;; Tests of cl-linux/oci: images from archives and directories (the cases of go-linux's oci/load_test.go and load_errors_test.go,
-;;;; and more). Needs the libraries of cl-linux/oci, the program gzip, and for the layers in zstd's format zstd-pure.
+;;;; and more). Needs the libraries of cl-linux/oci, the programs gzip and curl, and for the layers in zstd's format zstd-pure.
 ;;;;   sbcl --non-interactive --load scripts/load.lisp --eval '(asdf:load-system "cl-linux/oci")' --load tests/oci-test.lisp
 ;;;; OCI_TEST=unit leaves out what runs machines.
 (in-package :cl-linux)
@@ -443,12 +443,12 @@
       (check-no-pull "a missing configuration" "does not have it" (from-repository (without all (format nil "blobs/~a" (digest config)))) :not-exist)
       (check-no-pull "a missing layer" "layer 1 of 1" (from-repository (without all (format nil "blobs/~a" (digest layer)))) :not-exist)
       (check-no-pull "a manifest that is too large" "larger than an image's documents" (from-repository (tagged all large)))
-      (check-no-pull "a manifest that is not JSON" "linux: image: " (from-repository (tagged all not-json)))
+      (check-no-pull "a manifest that is not JSON" "Unexpected token" (from-repository (tagged all not-json)))
       (check-no-pull "an index without a variant for the machine" "it has linux/amd64" (from-repository (tagged all (index (descriptor manifest "linux/amd64")))) 'cl-linux/oci:no-variant)
       (check-no-pull "a variant by another digest" "is not a SHA-256 digest" (from-repository (tagged all (index (descriptor "md5:abc" "linux/arm64")))))
       (check-no-pull "a configuration by another digest" "is not a SHA-256 digest" (from-repository (tagged all (json (object "config" (descriptor "md5:abc") "layers" #())))))
       (check-no-pull "a configuration that is too large" "larger than an image's documents" (from-repository (cons (blob large) (tagged all (manifest large layer)))))
-      (check-no-pull "a configuration that is not JSON" "blobs/sha256" (from-repository (cons (blob not-json) (tagged all (manifest not-json layer)))))
+      (check-no-pull "a configuration that is not JSON" "Unexpected token" (from-repository (cons (blob not-json) (tagged all (manifest not-json layer)))))
       (check-no-pull "a configuration for another processor" "it is for linux/amd64" (from-repository (cons (blob amd) (tagged all (manifest amd layer)))) 'cl-linux/oci:no-variant)
       (check-no-pull "a layer that is another" "not the content of its digest"
                      (from-repository (cons (cons (car (blob layer)) (let ((c (copy-seq (gzipped (content-layer "pulleD"))))) (assert (= (length c) (length layer))) c)) all)))
@@ -485,19 +485,23 @@
                        (failing 9 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 (format nil "HTTP/1.1 200 X~%")) s) (loop repeat 100000 do (write-sequence (utf8 (format nil "A: bbbbbbbbbb~%")) s))))))
         (check-no-pull "a body without an end" "larger than an image's documents"
                        (failing 9 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 (format nil "HTTP/1.1 200 X~%~%")) s) (loop (write-sequence large s)))) "/v1"))
-        (check-no-pull "what is not HTTP" "linux: image: " (failing 9 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 "hello") s)))))
+        (check-no-pull "what is not HTTP" "HTTP/0.9" (failing 9 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 "hello") s)))))
         (check "answers before the answer" (with-server (host (failing 1 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 (format nil "HTTP/1.1 103 X~%Link: x~%~%")) s) (respond s 200 '() (cdr (first all))))) "/v1")) (pull host)))
         ;; Interrupts leave neither processes nor descriptors
-        (check "interrupts leave no descriptors"
+        (check "interrupts leave neither descriptors nor processes"
                (with-server (host (failing 1000000 (lambda (p) (declare (ignore p)) (lambda (s) (write-sequence (utf8 (format nil "HTTP/1.1 200 X~%Content-Length: 1000~%~%abc")) s) (finish-output s) (sleep 0.3))) (format nil "/blobs/~a" (digest layer))))
                  (let ((cache (new-cache)) (reference (cl-linux/oci::parse-reference (format nil "~a/team/app:v1" host))))
                    (sb-posix:mkdir cache #o700)
-                   (let ((registry (cl-linux/oci::make-registry reference cache)) (name (format nil "blobs/sha256/~a" (subseq (digest layer) 7))) (before nil) (after nil))
+                   (let ((registry (cl-linux/oci::make-registry reference cache)) (name (format nil "blobs/sha256/~a" (subseq (digest layer) 7))) (before (fds)) (after nil))
                      (cl-linux/oci::note-size registry (subseq (digest layer) 7) 1000)
-                     (dotimes (i 12) (handler-case (sb-ext:with-timeout (+ 0.01 (random 0.15)) (cl-linux/oci::call-with-file #'identity registry name)) (sb-ext:timeout () nil))
-                       (when (= i 0) (sleep 0.5) (setf before (fds))))
-                     (sleep 0.5) (setf after (fds))
-                     (or (<= after before) (progn (format t "~&~d -> ~d~%" before after) nil)))))))
+                     (dotimes (i 12)
+                       ;; Two at a time: the second may come while the first is cleaned up after
+                       (let ((at (+ 0.01 (random 0.15))))
+                         (handler-case (sb-ext:with-timeout (+ at 0.004) (handler-case (sb-ext:with-timeout at (cl-linux/oci::call-with-file #'identity registry name)) (sb-ext:timeout () nil)))
+                           (sb-ext:timeout () nil))))
+                     ;; The server's own connections go too
+                     (sleep 0.6) (setf after (fds))
+                     (or (and (<= after before) (null sb-impl::*active-processes*)) (progn (format t "~&~d -> ~d~%" before after) nil)))))))
       ;; Redirections
       (flet ((to (location &optional (status 307)) (let ((f (from-repository all))) (lambda (path headers) (if (search "/blobs/" path) (values status (list (cons "Location" (funcall location path))) "") (funcall f path headers))))))
         (with-server (other (let ((f (from-repository all))) (lambda (path headers) (funcall f (subseq path 0 (position #\? path)) headers))))
@@ -534,7 +538,7 @@
       (check-no-pull "a token service of another scheme" "not one of https" (behind "Bearer realm=\"ftp://~a/token\"" #'token))
       (check-no-pull "a token service without TLS" "without TLS" (behind "Bearer realm=\"http://example.invalid/token\"" #'token))
       (check-no-pull "a token service that is not there" "token service" (behind "Bearer realm=\"http://127.0.0.1:1/token\"" #'token))
-      (check-no-pull "a token service answering no JSON" "token service" (behind usual (says "not JSON")))
+      (check-no-pull "a token service answering no JSON" "token service: Unexpected token" (behind usual (says "not JSON")))
       (check-no-pull "a token service giving no token" "gave no token" (behind usual (says "{}")))
       (check-no-pull "a token that is more" "no proper token" (behind usual (says "{\"token\":\"a\\\"\\nurl = \\\"x\"}")))
       (check-no-pull "a token service that knows nothing" "it answered 404" (behind usual (lambda (n) (declare (ignore n)) (values 404 '() ""))) nil :not-exist)
@@ -572,6 +576,33 @@
   (check "with the token for the registry only" (every (lambda (a) (or (search "registry-1" (first a)) (null (second a)))) asked))
   (check "spellings are one in the cache" (= 1 (length (cl-linux/oci:cache-entry-names (first (cl-linux/oci:list-images :cache-directory cache))))))
   (check "from TLS to none" (handler-case (progn (cl-linux/oci:pull-image "down.example/a" :cache-directory cache) nil) (linux-error (e) (search "where there is no TLS" (princ-to-string e))))))
+
+;;; A registry elsewhere names a token service on this computer
+(let* ((asked '())
+       (cl-linux/oci::*transport*
+         (lambda (fn url headers document-p)
+           (declare (ignore document-p headers))
+           (push (cl-linux/oci::url-host url) asked)
+           (funcall fn 401 '(("www-authenticate" . "Bearer realm=\"http://127.0.0.1:9/admin\"")) (constantly 0)))))
+  (check "a registry elsewhere has nobody here asked"
+         (handler-case (progn (cl-linux/oci:pull-image "evil.example/a" :cache-directory (new-cache)) nil)
+           (linux-error (e) (and (search "without TLS" (princ-to-string e)) (equal asked '("evil.example")))))))
+
+;;; The file goes as it is about to be used, and the tag means another image by then
+(let* ((one (repository (plain "one"))) (two (repository (plain "two"))) (cache (new-cache)) (moved nil))
+  (with-server (host (lambda (path headers) (funcall (from-repository (if (and moved (search "/v1" path)) two (append one two))) path headers)))
+    (let ((path (image-file-path (pull host cache))))
+      (sb-int:encapsulate 'cl-linux/oci::converted-p 'see
+                          (lambda (f &rest args) (prog1 (apply f args) (unless moved (setf moved t) (sb-posix:unlink path)))))
+      (let ((image (unwind-protect (pull host cache) (sb-int:unencapsulate 'cl-linux/oci::converted-p 'see))))
+        (check "a tag that moves meanwhile" (and moved (equal path (image-file-path image)) (equal '("one") (cmd-of image))))))))
+
+(let ((before (sb-posix:getenv "https_proxy")))
+  (sb-posix:setenv "https_proxy" "foo://user:hunter2@127.0.0.1:1" 1)
+  (check "a proxy's password is not told"
+         (unwind-protect (handler-case (progn (cl-linux/oci:pull-image "example.invalid/a" :cache-directory (new-cache)) nil) (linux-error (e) (not (search "hunter2" (princ-to-string e)))))
+           (if before (sb-posix:setenv "https_proxy" before 1) (sb-posix:unsetenv "https_proxy")))))
+(check "settings are the same however Lisp prints" (let ((*print-readably* t)) (search "url = \"https://h/x\"" (cl-linux/oci::curl-settings (cl-linux/oci::parse-url "https://h/x") '() t))))
 
 ;;; ---- The cache's names ----
 (defun entries-of (cache) (cl-linux/oci:list-images :cache-directory cache))
