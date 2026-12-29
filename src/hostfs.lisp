@@ -127,7 +127,7 @@
   #-darwin (declare (ignore path))
   #-darwin (lerror "linux: host directories are supported on macOS only")
   #+darwin
-  (let* ((name (handler-case (namestring (truename (uiop:ensure-directory-pathname path)))
+  (let* ((name (handler-case (sb-ext:native-namestring (truename (uiop:ensure-directory-pathname path)))
                  (file-error () (p9-fail :enoent))))
          (fd (sys (with-c-names ((p name))
                     (%openat -2 p (logior sb-posix:o-rdonly sb-posix:o-directory +o-cloexec+) 0)))))

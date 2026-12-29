@@ -32,7 +32,7 @@ machine runs at a time in a process.
 | Option | Meaning |
 |---|---|
 | `:memory-bytes` | The guest's memory (256 MiB) |
-| `:image` | A disk image to run: an erofs or ext4 distribution. Without it, the guest is the kernel's own small userland |
+| `:image` | A disk image to run: an erofs or ext4 distribution, or [a container's image](#containers-images). Without it, the guest is the kernel's own small userland |
 | `:env` `:work-dir` `:user` | The programs' defaults |
 | `:exec-timeout` `:max-exec-output-bytes` | Limits on a program's time (seconds) and output |
 | `:mounts` | [Mounts](#mounts) |
@@ -311,6 +311,40 @@ Both options may be repeated. `--allow-private` is `--allow` for internal addres
 - `run-console` boots the kernel on this terminal; `Ctrl-]` leaves.
 - `machine-console-input` types on a machine's console.
 
+## Containers' images
+
+The system `cl-linux/oci` takes an image that `docker save`, `podman save` or another tool wrote. The image's programs run in the machine,
+in a root of the image's files; neither Docker nor a virtual machine is needed.
+
+```lisp
+(asdf:load-system "cl-linux/oci")
+
+;; docker save --platform linux/arm64 redis:7-alpine -o redis.tar
+(cl-linux:with-machine (m :image (cl-linux/oci:load-image "redis.tar"))
+  (cl-linux:cmd-start (cl-linux:machine-entrypoint m))          ; the image's own program
+  (cl-linux:machine-wait-for m "tcp" "127.0.0.1:6379" :timeout 60)
+  (cl-linux:machine-run m '("redis-cli" "ping") :output :string))
+```
+
+- Images have to be for linux/arm64. Of an image for several processors that variant is taken; `cl-linux/oci:no-variant` if there is none.
+- `load-image` takes a tar archive (not a compressed one) or, on macOS, the directory of an OCI image layout. It converts the image once and
+  keeps the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). To free the space, delete files there.
+- `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
+  `:image "redis.img"`.
+- Layers compressed with zstd need the system `cl-linux/oci-zstd` too, and its library
+  [zstd-pure](https://github.com/modus-lisp/zstd-pure), which is not in Quicklisp. It holds a layer in memory several times over: SBCL's
+  usual heap of 1 GB is enough for some 150 MB.
+
+What is different on such a machine:
+
+- Programs get the image's environment, directory and user (root, if it names none); the machine's options and those of a `cmd` go before
+  them. A program that is not there ends with the code 127, a user that is not there with 126.
+- `machine-entrypoint` is the image's program with its default arguments, or with those given. `cmd-stop` sends the signal that the image names.
+- `machine-wait-healthy` waits until the image's health check succeeds. `machine-kill-image-programs` ends all of the image's programs.
+- Paths of copies, mounts, host programs and `machine-fs` are the image's. Changes to its files are kept in the machine's memory and are gone
+  with it, unless a [snapshot](#snapshots) keeps them.
+- `image-file-config` tells what the image says of its programs. Its ports are not published by themselves: `machine-publish` does it.
+
 ## Snapshots
 
 `machine-snapshot` saves a running machine with all its programs, and `restore-machine` starts a machine that goes on from
@@ -377,4 +411,4 @@ there: much sooner than one that boots, and with whatever was set up already.
 
 ## What is not there yet
 
-Host directories on Linux hosts, and OCI images.
+Host directories on Linux hosts, and pulling containers' images from registries.
