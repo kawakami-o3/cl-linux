@@ -64,7 +64,7 @@
    ;; tar
    #:tar-read #:tar-write #:tar-error #:tar-entry #:make-tar-entry
    #:te-name #:te-typeflag #:te-mode #:te-uid #:te-gid #:te-size #:te-mtime #:te-linkname
-   #:te-uname #:te-gname #:te-devmajor #:te-devminor #:te-content
+   #:te-uname #:te-gname #:te-devmajor #:te-devminor #:te-content #:te-mtime-ns #:te-xattrs
    #:tar-file #:tar-dir #:tar-symlink #:tar-hardlink
    ;; The Lisp-shaped layer
    #:with-machine #:with-host-dir #:with-machine-fs #:with-guest-file #:with-open-guest-file #:machine-run

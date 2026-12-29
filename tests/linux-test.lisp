@@ -2804,6 +2804,74 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (sb-ext:run-program sb-ext:*runtime-pathname* (list "--core" (namestring sb-ext:*core-pathname*) "--noinform" "--no-userinit" "--non-interactive" "--load" script)
                           :output out :error out))))
 
+(deftest test-guest-reads-an-image "erofs"
+  ;; go-linux's erofs_test.go: want has a line for each file, what the guest's tools say of it
+  (let* ((path (format nil "~a/image.erofs" (temp-dir "erofs"))) (mtime 1700000000) (want nil) (size nil)
+         (root (make-node :mode #o40755 :mtime mtime :entries (make-hash-table :test 'equal))))
+    (labels ((octets-with (n) (let ((v (make-array n :element-type '(unsigned-byte 8)))) (dotimes (i n v) (setf (aref v i) (ldb (byte 8 0) (+ (* i 7) n))))))
+             (md5 (octets) (hex-digest (sb-md5:md5sum-sequence octets)))
+             (dir (parts)
+               (let ((d root))
+                 (dolist (part parts d)
+                   (setf d (car (or (gethash part (nd-entries d))
+                                    (setf (gethash part (nd-entries d)) (list (make-node :mode #o40755 :mtime mtime :entries (make-hash-table :test 'equal))))))))))
+             (put (path n fmt &rest args)
+               (let ((parts (member-parts path)))
+                 (setf (nd-mtime n) mtime (gethash (first (last parts)) (nd-entries (dir (butlast parts)))) (list n))
+                 (push (format nil "~a ~?" (from-utf8 (to-latin-1 path)) fmt args) want)
+                 n)))
+      (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+        (with-erofs-writer (w out (temp-dir "rests"))
+          (flet ((file (path content &key (mode #o644) (uid 0) (gid 0) xattrs)
+                   (let ((octets (if (stringp content) (to-latin-1 content) content)))
+                     (put path (store-content w (make-node :mode (logior #o100000 mode) :uid uid :gid gid :xattrs (kept-xattrs xattrs)) (octets-source octets) (length octets))
+                          "~(~x~) ~d:~d ~d ~a" (logior #o100000 mode) uid gid (length octets) (md5 octets)))))
+            (dolist (n '(0 1 4031 4032 4033 4095 4096 4097 8192 100000 1048576)) (file (format nil "/sizes/~d" n) (octets-with n)))
+            (dolist (n '(0 100 3900 3990 4000 4032 8086 8096))
+              (file (format nil "/attributes/~d" n) (octets-with n)
+                    :xattrs (list (cons "user.note" (utf8 "a note")) (cons "security.capability" (coerce '(1 0 0 2 0 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 'octets)) (cons "other.dropped" (utf8 "x")))))
+            (file "/modes/setuid" "x" :mode #o4755 :uid 1000 :gid 100)
+            (file "/modes/private" "secret" :mode #o600 :uid 70000 :gid 80000)
+            (setf (nd-mode (dir '("modes" "sticky"))) #o41777)
+            (dotimes (i 400) (file (format nil "/many/~3,'0d-~a" i (make-string 40 :initial-element #\n)) (format nil "file ~d" i)))
+            (dolist (name (list "!bang" "-dash" ".hidden" "..dots" "slashless" "~tilde" "UPPER" "lower" (from-latin-1 (utf8 (coerce '(#\名 #\前) 'string)))))
+              (file (format nil "/names/~a" name) name))
+            (let ((twice (file "/links/first" "shared")))
+              (setf (gethash "second" (nd-entries (dir '("links" "elsewhere")))) (list twice))
+              (push (format nil "/links/elsewhere/second ~(~x~) 0:0 6 ~a" #o100644 (md5 (utf8 "shared"))) want))
+            (loop for (name target) in `(("short" "../sizes/1") ("dangling" "/nowhere") ("long" ,(format nil "~{~a~}end" (loop repeat 2040 collect "d/"))))
+                  do (put (format nil "/symlinks/~a" name) (make-node :mode #o120777 :target target) "a1ff 0:0 ~d ~a" (length target) (md5 (utf8 target))))
+            (put "/special/null" (make-node :mode #o20666 :major 1 :minor 3) "21b6 0:0 0 1,3")
+            (put "/special/disk" (make-node :mode #o60660 :gid 6 :major 259 :minor 70000) "61b0 0:6 0 103,11170")
+            (put "/special/fifo" (make-node :mode #o10644) "11a4 0:0 0 fifo")
+            (put "/special/socket" (make-node :mode #o140755) "c1ed 0:0 0 socket")
+            (dir '("empty"))
+            (file "/a/b/c/d/e/f/deep" "deep")
+            (setf size (finish-erofs w root :label "test-image" :uuid (octets-with 16))))))
+      (check "the image's size" (= size (sb-posix:stat-size (sb-posix:stat path))))
+      (with-test-machine (m :image path :user "root")
+        (let* ((lines (uiop:split-string (string-right-trim '(#\Newline) (output m "mkdir /image && mount -t erofs -o ro /dev/wda /image && cd /image || exit 1
+find . -mindepth 1 | while IFS= read -r f; do
+	p=${f#.}
+	if [ -L \"$f\" ]; then echo \"$p $(stat -c '%f %u:%g %s' \"$f\") $(readlink -n \"$f\" | md5sum | cut -d' ' -f1)\"
+	elif [ -f \"$f\" ]; then echo \"$p $(stat -c '%f %u:%g %s' \"$f\") $(md5sum < \"$f\" | cut -d' ' -f1)\"
+	elif [ -c \"$f\" ] || [ -b \"$f\" ]; then echo \"$p $(stat -c '%f %u:%g %s %t,%T' \"$f\")\"
+	elif [ -p \"$f\" ]; then echo \"$p $(stat -c '%f %u:%g %s' \"$f\") fifo\"
+	elif [ -S \"$f\" ]; then echo \"$p $(stat -c '%f %u:%g %s' \"$f\") socket\"
+	fi
+done
+echo summary: $(stat -c '%h' . many links/first links/elsewhere/second empty) $(stat -c '%Y' sizes/1) $(stat -c '%f' modes/sticky) $(ls -a many | wc -l) $(cat links/elsewhere/second) $(ls empty | wc -l) $(cat a/b/c/d/e/f/deep) $(cd a/b/c/d/e/f/.. && pwd)"))
+                                          :separator '(#\Newline)))
+               (summary (first (last lines))) (got (butlast lines)))
+          (check "what the guest makes of the image" (null (set-exclusive-or got want :test #'string=)))
+          (check "counts of links, a time, a mode, names" (string= summary "summary: 12 2 2 2 2 1700000000 43ff 402 shared 0 deep /image/a/b/c/d/e"))
+          (dolist (n '(0 3990 8096))
+            (let ((e (first (tar-read (machine-copy-from m (format nil "/image/attributes/~d" n))))))
+              (check (format nil "extended attributes beside ~d octets" n)
+                     (equalp (sort (te-xattrs e) #'string< :key #'car)
+                             (list (cons "security.capability" (coerce '(1 0 0 2 0 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 'octets)) (cons "user.note" (utf8 "a note")))))))
+          (check "nothing is said against it" (string= (output m "dmesg | grep -i 'erofs.*\\(err\\|corrupt\\|bogus\\)' || echo quiet") (nl "quiet"))))))))
+
 (deftest test-snapshot-files "snapfile"
   (let* ((dir (temp-dir "files")) (file (format nil "~a/a [1]*.snap" dir))
          (jit (and (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") :direct)) (written nil))

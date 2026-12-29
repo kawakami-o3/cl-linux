@@ -1,7 +1,7 @@
 ;;;; Reading and writing tar archives (POSIX ustar and PAX; GNU long names L/K are also read).
 ;;;; Used by CopyTo / CopyFrom (which, like docker cp, pass tar to and from the guest) and their tests.
-;;;; Archives are handled as byte vectors: tar-read turns bytes into a list of entries, tar-write a list of
-;;;; entries into bytes.
+;;;; tar-read turns an archive given as octets into a list of entries, and tar-write a list of entries into octets.
+;;;; map-tar goes over an archive of any size as it is read: the layers of a container's image.
 (in-package :cl-linux)
 
 (defconstant +tar-block+ 512)
@@ -12,10 +12,11 @@
   (name "" :type string)
   (typeflag #\0)
   (mode 0) (uid 0) (gid 0)
-  (size 0) (mtime 0)
+  (size 0) (mtime 0) (mtime-ns 0)
   (linkname "" :type string)
   (uname "" :type string) (gname "" :type string)
   (devmajor 0) (devminor 0)
+  (xattrs nil)           ; extended attributes: an alist of names and octets
   (content nil))
 
 (define-condition tar-error (error)
@@ -27,19 +28,23 @@
 (defun from-utf8 (bytes &optional (start 0) (end (length bytes)))
   (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?) :start start :end end))
 
+(defun from-latin-1 (octets) (map 'string #'code-char octets))
+
 ;;; ---- Reading ----
 
 (defun tar-field-string (b start len)
   (let ((end (or (position 0 b :start start :end (+ start len)) (+ start len))))
     (from-utf8 b start end)))
 
-(defun tar-field-number (b start len)
-  "Octal (terminated by space and NUL), or base-256 (GNU) if the top bit is set."
+(defun tar-field-number (b start len &key signed)
+  "Octal (terminated by space and NUL), or base-256 (GNU) if the top bit is set, which may be negative if signed."
   (let ((first (aref b start)))
     (if (logbitp 7 first)
         (let ((n (logand first #x7f)))
-          (when (logbitp 6 first) (tar-fail "negative number in header"))
           (loop for i from (1+ start) below (+ start len) do (setf n (logior (ash n 8) (aref b i))))
+          (when (logbitp 6 first)
+            (unless signed (tar-fail "negative number in header"))
+            (decf n (ash 1 (1- (* 8 len)))))
           n)
         (let ((n 0) (seen nil))
           (loop for i from start below (+ start len)
@@ -54,87 +59,150 @@
     (dotimes (i +tar-block+ sum)
       (incf sum (if (<= 148 i 155) 32 (aref b (+ start i)))))))
 
-(defun parse-pax (b start end)
-  "Turn PAX records (a sequence of \"length key=value\\n\") into an alist."
-  (let ((out nil) (i start))
-    (loop while (< i end)
-          do (let* ((sp (or (position 32 b :start i :end end) (tar-fail "bad pax record")))
-                    (len (parse-integer (from-utf8 b i sp)))
-                    (rec-end (+ i len))
-                    (eq (position 61 b :start (1+ sp) :end rec-end)))
-               (when (or (< len 1) (> rec-end end) (null eq) (/= (aref b (1- rec-end)) 10))
-                 (tar-fail "bad pax record"))
-               (push (cons (from-utf8 b (1+ sp) eq) (from-utf8 b (1+ eq) (1- rec-end))) out)
-               (setf i rec-end)))
+(defun digits (s &optional (start 0) (end (length s)))
+  "The number that s, digits and nothing else, says; nil otherwise."
+  (and (< start end (+ start 40)) (loop for i from start below end always (char<= #\0 (char s i) #\9))
+       (parse-integer s :start start :end end)))
+
+(defun parse-pax (b)
+  "Turn PAX records (a sequence of \"length key=value\\n\") into an alist of keys and the octets of their values."
+  (let ((out nil) (i 0) (end (length b)))
+    (flet ((bad () (tar-fail "bad pax record")))
+      (loop while (< i end)
+            do (let* ((sp (or (position 32 b :start i :end (min end (+ i 20))) (bad)))
+                      (len (or (digits (from-latin-1 (subseq b i sp))) (bad)))
+                      (rec-end (+ i len)))
+                 (unless (< (1+ sp) rec-end (1+ end)) (bad))
+                 (let ((eq (position 61 b :start (1+ sp) :end rec-end)))
+                   (when (or (null eq) (= eq (1+ sp)) (/= (aref b (1- rec-end)) 10)) (bad))
+                   (push (cons (from-utf8 b (1+ sp) eq) (subseq b (1+ eq) (1- rec-end))) out)
+                   (setf i rec-end)))))
     (nreverse out)))
 
-(defun pax-integer (s)
-  "A PAX number (mtime may have a fraction; truncate to whole seconds)."
-  (let ((dot (position #\. s)))
-    (parse-integer s :end dot)))
+(defun pax-integer (octets) (or (digits (from-latin-1 octets)) (tar-fail "bad number in a pax record")))
+
+(defun pax-time (octets)
+  "A PAX time, which may be negative and have a fraction: whole seconds, rounded down, and the nanoseconds since."
+  (let* ((s (from-latin-1 octets)) (minus (and (plusp (length s)) (char= (char s 0) #\-))) (start (if minus 1 0))
+         (dot (or (position #\. s) (length s)))
+         (seconds (or (digits s start dot) (tar-fail "bad time in a pax record")))
+         (fraction (subseq s (min (length s) (1+ dot)) (min (length s) (+ dot 10))))
+         (ns (cond ((string= fraction "") 0)
+                   ((digits fraction) (* (digits fraction) (expt 10 (- 9 (length fraction)))))
+                   (t (tar-fail "bad time in a pax record")))))
+    (cond ((not minus) (values seconds ns))
+          ((zerop ns) (values (- seconds) 0))
+          (t (values (- -1 seconds) (- 1000000000 ns))))))
+
+(defconstant +max-tar-extra+ (* 1024 1024) "How long what describes an entry (a PAX header, a long name) may be")
+(defparameter *xattr-record* "SCHILY.xattr.")
+
+(defun apply-pax (e records decode)
+  (loop for (k . v) in records
+        do (flet ((is (name) (string= k name)))
+             (cond ((and (> (length k) (length *xattr-record*)) (string= *xattr-record* k :end2 (length *xattr-record*)))
+                    (push (cons (subseq k (length *xattr-record*)) v) (te-xattrs e)))
+                   ((and (>= (length k) 10) (string= "GNU.sparse" k :end2 10)) (tar-fail "~a is a sparse file" (te-name e)))
+                   ;; An empty value takes the record back: the header's own holds
+                   ((zerop (length v)))
+                   ((is "path") (setf (te-name e) (funcall decode v)))
+                   ((is "linkpath") (setf (te-linkname e) (funcall decode v)))
+                   ((is "size") (setf (te-size e) (pax-integer v)))
+                   ((is "uid") (setf (te-uid e) (pax-integer v)))
+                   ((is "gid") (setf (te-gid e) (pax-integer v)))
+                   ((is "mtime") (setf (values (te-mtime e) (te-mtime-ns e)) (pax-time v)))
+                   ((is "uname") (setf (te-uname e) (from-utf8 v)))
+                   ((is "gname") (setf (te-gname e) (from-utf8 v)))))))
+
+(defun header-entry (b decode)
+  "The entry that the header block b describes by itself."
+  (flet ((text (start len) (funcall decode (subseq b start (or (position 0 b :start start :end (+ start len)) (+ start len)))))
+         (number (start len) (tar-field-number b start len)))
+    (let* ((ustar (string= (tar-field-string b 257 5) "ustar"))
+           (name (text 0 100)) (prefix (if (and ustar (= (aref b 263) 48)) (text 345 155) "")))
+      (make-tar-entry :name (if (plusp (length prefix)) (concatenate 'string prefix "/" name) name)
+                      :typeflag (code-char (aref b 156))
+                      :mode (number 100 8) :uid (number 108 8) :gid (number 116 8) :size (number 124 12)
+                      :mtime (tar-field-number b 136 12 :signed t) :linkname (text 157 100)
+                      :uname (if ustar (tar-field-string b 265 32) "") :gname (if ustar (tar-field-string b 297 32) "")
+                      :devmajor (if ustar (number 329 8) 0) :devminor (if ustar (number 337 8) 0)))))
+
+(defun map-tar (fn source &key (decode #'from-utf8))
+  "Call fn for each entry of an archive with the entry (without its content) and a function that reads the content: called with
+   a buffer, start and end, it fills that part as far as the content goes and returns the position it came to. What fn
+   leaves unread is passed over. source reads the archive in the same way (as read-sequence does, without the stream).
+   decode makes the strings of names and link targets from octets. A global PAX header, which would go for all the
+   entries after it, is passed over, as go-linux (Go's archive/tar) does."
+  (let ((block (make-array +tar-block+ :element-type '(unsigned-byte 8))) (pax nil) (long-name nil) (long-link nil) (scratch nil))
+    (labels ((fill-up (buffer start end)
+               (unless (= end (funcall source buffer start end)) (tar-fail "truncated archive")))
+             (skip (n)
+               (when (plusp n)
+                 (unless scratch (setf scratch (make-array 65536 :element-type '(unsigned-byte 8))))
+                 (loop while (plusp n) do (let ((k (min n (length scratch)))) (fill-up scratch 0 k) (decf n k)))))
+             (padding (size) (mod (- size) +tar-block+))
+             (extra (size)
+               (when (> size +max-tar-extra+) (tar-fail "a header of ~d bytes" size))
+               (let ((v (make-array size :element-type '(unsigned-byte 8))))
+                 (fill-up v 0 size)
+                 (skip (padding size))
+                 v))
+             (text (octets) (funcall decode (subseq octets 0 (or (position 0 octets) (length octets))))))
+      (loop
+        (let ((n (funcall source block 0 +tar-block+)))
+          (cond ((zerop n) (return))
+                ((< n +tar-block+) (tar-fail "truncated archive"))
+                ((every #'zerop block) (return))))
+        (unless (= (tar-field-number block 148 8) (tar-checksum block 0)) (tar-fail "bad header checksum"))
+        (let* ((e (header-entry block decode)) (flag (te-typeflag e)) (size (te-size e)))
+          (case flag
+            (#\x (setf pax (append pax (parse-pax (extra size)))))
+            (#\g (extra size))
+            (#\L (setf long-name (text (extra size))))
+            (#\K (setf long-link (text (extra size))))
+            (#\S (tar-fail "~a is a sparse file" (te-name e)))
+            (t
+             (when long-name (setf (te-name e) long-name))
+             (when long-link (setf (te-linkname e) long-link))
+             (apply-pax e pax decode)
+             (setf pax nil long-name nil long-link nil)
+             (when (char= flag (code-char 0))
+               ;; Of before there were types: a directory is told by its name
+               (setf (te-typeflag e) (if (and (plusp (length (te-name e))) (char= #\/ (char (te-name e) (1- (length (te-name e)))))) #\5 #\0)))
+             ;; Only files have contents (the size of links and directories is ignored, as in Go)
+             (when (member (te-typeflag e) '(#\1 #\2 #\3 #\4 #\5 #\6)) (setf (te-size e) 0))
+             (let* ((size (te-size e)) (left size))
+               (funcall fn e (lambda (buffer start end)
+                               (let ((end (min end (+ start left))))
+                                 (fill-up buffer start end)
+                                 (decf left (- end start))
+                                 end)))
+               (skip (+ left (padding size)))))))))))
+
+(defun octets-source (octets)
+  "A source for map-tar that reads octets."
+  (declare (type octets octets))
+  (let ((at 0))
+    (lambda (buffer start end)
+      (let ((n (min (- end start) (- (length octets) at))))
+        (replace buffer octets :start1 start :end1 (+ start n) :start2 at)
+        (incf at n)
+        (+ start n)))))
+
+(defun stream-source (stream) (lambda (buffer start end) (read-sequence buffer stream :start start :end end)))
 
 (defun tar-read (bytes &key (content t))
   "Turn an archive given as bytes into a list of tar-entry. If content is true, also store the
    contents in te-content."
   (declare (type octets bytes))
-  (let ((pos 0) (out nil) (pax nil) (long-name nil) (long-link nil) (global nil))
-    (flet ((body (size)
-             (when (> (+ pos size) (length bytes)) (tar-fail "truncated archive"))
-             (prog1 (subseq bytes pos (+ pos size))
-               (incf pos (* +tar-block+ (ceiling size +tar-block+))))))
-      (loop
-        (when (> (+ pos +tar-block+) (length bytes))
-          (if (= pos (length bytes)) (return) (tar-fail "truncated archive")))
-        (when (every #'zerop (subseq bytes pos (+ pos +tar-block+)))
-          (return))
-        (let* ((h pos)
-               (sum (tar-field-number bytes (+ h 148) 8)))
-          (unless (= sum (tar-checksum bytes h)) (tar-fail "bad header checksum at ~d" h))
-          (incf pos +tar-block+)
-          (let* ((flag (code-char (aref bytes (+ h 156))))
-                 (size (tar-field-number bytes (+ h 124) 12))
-                 (ustar (and (= (aref bytes (+ h 257)) 117) ; "ustar"
-                             (string= (tar-field-string bytes (+ h 257) 5) "ustar"))))
-            (case flag
-              (#\x (let ((p (body size))) (setf pax (append pax (parse-pax p 0 (length p))))))
-              (#\g (let ((p (body size))) (setf global (append global (parse-pax p 0 (length p))))))
-              (#\L (let ((p (body size))) (setf long-name (tar-field-string p 0 (length p)))))
-              (#\K (let ((p (body size))) (setf long-link (tar-field-string p 0 (length p)))))
-              (t
-               (let* ((name (tar-field-string bytes h 100))
-                      (prefix (if ustar (tar-field-string bytes (+ h 345) 155) ""))
-                      (e (make-tar-entry
-                          :name (if (and (plusp (length prefix)) (= (aref bytes (+ h 263)) 48))
-                                    (concatenate 'string prefix "/" name)
-                                    name)
-                          :typeflag (if (char= flag (code-char 0)) #\0 flag)
-                          :mode (tar-field-number bytes (+ h 100) 8)
-                          :uid (tar-field-number bytes (+ h 108) 8)
-                          :gid (tar-field-number bytes (+ h 116) 8)
-                          :size size
-                          :mtime (tar-field-number bytes (+ h 136) 12)
-                          :linkname (tar-field-string bytes (+ h 157) 100)
-                          :uname (if ustar (tar-field-string bytes (+ h 265) 32) "")
-                          :gname (if ustar (tar-field-string bytes (+ h 297) 32) "")
-                          :devmajor (if ustar (tar-field-number bytes (+ h 329) 8) 0)
-                          :devminor (if ustar (tar-field-number bytes (+ h 337) 8) 0))))
-                 (when long-name (setf (te-name e) long-name))
-                 (when long-link (setf (te-linkname e) long-link))
-                 (loop for (k . v) in (append global pax)
-                       do (cond ((string= k "path") (setf (te-name e) v))
-                                ((string= k "linkpath") (setf (te-linkname e) v))
-                                ((string= k "size") (setf (te-size e) (pax-integer v)))
-                                ((string= k "uid") (setf (te-uid e) (pax-integer v)))
-                                ((string= k "gid") (setf (te-gid e) (pax-integer v)))
-                                ((string= k "mtime") (setf (te-mtime e) (pax-integer v)))
-                                ((string= k "uname") (setf (te-uname e) v))
-                                ((string= k "gname") (setf (te-gname e) v))))
-                 (setf pax nil long-name nil long-link nil)
-                 ;; only regular files have contents (size of links and directories is ignored, as in Go)
-                 (let ((n (if (member (te-typeflag e) '(#\1 #\2 #\3 #\4 #\5 #\6)) 0 (te-size e))))
-                   (setf (te-size e) n)
-                   (let ((c (body n))) (when content (setf (te-content e) c))))
-                 (push e out))))))))
+  (let ((out nil))
+    (map-tar (lambda (e read)
+               (when content
+                 (when (> (te-size e) (length bytes)) (tar-fail "truncated archive"))
+                 (setf (te-content e) (make-array (te-size e) :element-type '(unsigned-byte 8)))
+                 (funcall read (te-content e) 0 (te-size e)))
+               (push e out))
+             (octets-source bytes))
     (nreverse out)))
 
 ;;; ---- Writing ----
@@ -163,13 +231,14 @@
                      do (return (values (from-utf8 o 0 i) (from-utf8 o (1+ i)))))))))
 
 (defun pax-record (key value)
-  (let* ((body (format nil " ~a=~a~%" key value))
-         (blen (length (utf8 body)))
+  "The octets of a record; value is octets, or what is printed as text."
+  (let* ((body (concatenate 'octets (utf8 (format nil " ~a=" key)) (if (typep value 'octets) value (utf8 (princ-to-string value))) #(10)))
+         (blen (length body))
          (len (+ blen (length (princ-to-string blen)))))
     ;; if the number of digits of the length grows, the length itself changes
     (when (/= (length (princ-to-string len)) (length (princ-to-string blen)))
       (setf len (+ blen (length (princ-to-string len)))))
-    (format nil "~d~a" len body)))
+    (concatenate 'octets (utf8 (princ-to-string len)) body)))
 
 (defun header-block (e name prefix linkname size flag)
   (let ((b (make-array +tar-block+ :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -210,11 +279,15 @@
         (unless (octal-fits size 12) (push (pax-record "size" size) records))
         (unless (octal-fits (te-uid e) 8) (push (pax-record "uid" (te-uid e)) records))
         (unless (octal-fits (te-gid e) 8) (push (pax-record "gid" (te-gid e)) records))
-        (unless (octal-fits (te-mtime e) 12) (push (pax-record "mtime" (te-mtime e)) records))
+        (cond ((plusp (te-mtime-ns e))
+               (multiple-value-bind (s ns) (if (minusp (te-mtime e)) (values (1+ (te-mtime e)) (- 1000000000 (te-mtime-ns e))) (values (te-mtime e) (te-mtime-ns e)))
+                 (push (pax-record "mtime" (format nil "~:[~;-~]~d.~9,'0d" (minusp (te-mtime e)) (abs s) ns)) records)))
+              ((not (octal-fits (te-mtime e) 12)) (push (pax-record "mtime" (te-mtime e)) records)))
         (when (> (length (utf8 (te-uname e))) 32) (push (pax-record "uname" (te-uname e)) records))
         (when (> (length (utf8 (te-gname e))) 32) (push (pax-record "gname" (te-gname e)) records))
+        (loop for (name . value) in (te-xattrs e) do (push (pax-record (concatenate 'string *xattr-record* name) value) records))
         (when records
-          (let* ((body (utf8 (apply #'concatenate 'string (nreverse records))))
+          (let* ((body (apply #'concatenate 'octets (nreverse records)))
                  (pe (make-tar-entry :name "" :mode #o644)))
             (append-octets out (header-block pe "PaxHeader" "" "" (length body) #\x))
             (append-padded out body)))
