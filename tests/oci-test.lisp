@@ -27,6 +27,8 @@
   (with-open-file (out (native-file path) :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede) (write-sequence (octets-in octets) out))
   path)
 (defun new-file (octets) (write-octets (new-path) octets))
+(defun repeated (text n)
+  (let ((s (make-string (* n (length text))))) (dotimes (i n s) (replace s text :start1 (* i (length text))))))
 (defun gzipped (octets)
   (let ((path (new-file octets))) (sb-ext:run-program "/usr/bin/gzip" (list "-n" path)) (file-octets (format nil "~a.gz" path))))
 
@@ -118,7 +120,15 @@
     (check-refused "indexes nested too deeply" "too deeply" (as-archive (nested 12))))
   (progn
     (check-refused "more than a thousand images" "more than 1000 manifests"
-                   (as-archive (list (cons "index.json" (json (object "manifests" (make-array 1001 :initial-element (descriptor m1))))))))))
+                   (as-archive (list (cons "index.json" (json (object "manifests" (make-array 1001 :initial-element (descriptor m1))))))))
+    ;; Two indexes with 600 manifests each, all of one large configuration, which is read once
+    (let* ((large (configuration :architecture "amd64" :config (object "x" (make-string 900000 :initial-element #\a))))
+           (manifests (loop for i below 1200 collect (json (object "config" (descriptor large) "layers" #() "n" i))))
+           (one (apply #'index (mapcar #'descriptor (subseq manifests 0 600)))) (two (apply #'index (mapcar #'descriptor (subseq manifests 600))))
+           (start (get-internal-real-time)))
+      (check-refused "more than a thousand in several indexes" "manifests in all"
+                     (as-archive (list* (cons "index.json" (index (descriptor one) (descriptor two))) (apply #'blobs large one two manifests))))
+      (check "the time that takes" (< (- (get-internal-real-time) start) (* 15 internal-time-units-per-second))))))
 
 (let* ((c (configuration)) (l (content-layer "x")) (ok (layout c l)) (m (manifest c l)))
   (flet ((without (n) (remove (car (first (blobs n))) ok :key #'car :test #'string=))
@@ -154,8 +164,12 @@
 
 ;;; ---- Documents ----
 (flet ((with-index (text) (as-archive (list (cons "index.json" (octets-in text))))))
-  (dolist (text '("not JSON" "" "[" "{\"manifests\":[" "{\"manifests\":[]} x" "[]" "{}" "null" "{\"manifests\":{}}" "{\"manifests\":[1]}"))
-    (check-refused (format nil "the index ~s" text) "linux: image: " (with-index text)))
+  (loop for (text said) in '(("not JSON" "index.json: ") ("" "index.json: ") ("[" "index.json: ") ("{\"manifests\":[" "index.json: ") ("{\"manifests\":[]} x" "index.json: ")
+                             ("[]" "the index is not an object") ("{}" "names no image") ("null" "names no image") ("{\"manifests\":{}}" "manifests is not an array")
+                             ("{\"manifests\":[1]}" "manifests is not an object") ("{\"manifests\":[null]}" "manifests has null in it")
+                             ("{\"manifests\":[{\"platform\":{}}]}" "it has unknown/unknown"))
+        do (check-refused (format nil "the index ~s" text) said (with-index text)))
+  (check-refused "values that would fill the heap" "more than 200000 values" (with-index (format nil "[{}~a]" (repeated ",{\"a\":{}}" 800000))))
   (check "the time a document takes"
          (let ((start (get-internal-real-time)))
            (dolist (text (list "{\"a\":1e999999999}" "[1E+99999999]" "{\"a\":-1e-999999999}" (format nil "[~a]" (make-string 4000000 :initial-element #\9))
@@ -239,10 +253,15 @@
 
 ;;; ---- What is no image ----
 (check-refused "a missing file" "nowhere" (new-path "nowhere") :not-exist)
-(check-refused "a text" "linux: image: " (new-file "no archive, but a text that is long enough"))
+(check-refused "a text" "tar: truncated archive" (new-file "no archive, but a text that is long enough"))
 (check-refused "an empty file" "neither an OCI image layout" (new-file ""))
 (check-refused "an archive of something else" "neither an OCI image layout" (as-archive '(("x" . "y"))))
 (check-refused "an archive that is cut" "truncated" (new-file (let ((v (file-octets (as-archive (plain))))) (subseq v 0 (- (length v) 3000)))))
+(let ((start (get-internal-real-time)) (long (repeated "a/" 2000)))
+  (flet ((named (n length) (as-archive (loop for i below n collect (cons (format nil "~a~d" (subseq long 0 length) i) "")))))
+    (check-refused "long names that differ at their ends" "neither an OCI image layout" (named 3000 4000))
+    (check-refused "names too long together" "names of the archive's files are too long" (named 4300 4000))
+    (check "the time they take" (< (- (get-internal-real-time) start) (* 20 internal-time-units-per-second)))))
 (let ((v (tar-write (list (tar-file "x" "y" #o644)))))
   ;; A size that is far more than there is, in the form for large numbers, with the header's checksum
   (fill v 0 :start 124 :end 136) (setf (aref v 124) #x80 (aref v 126) 1)
@@ -309,6 +328,12 @@
     (check "convert-image" (and (equal '("plain") (cmd-of made)) (string= (image-file-path made) (format nil "~a/made.img" directory))))
     (check "a file that is there stays" (handler-case (progn (cl-linux/oci:convert-image "image, *.tar" "made.img") nil) (linux-error (e) (search "exists" (princ-to-string e)))))
     (check "or is replaced" (cl-linux/oci:convert-image "image, *.tar" "made.img" :if-exists :supersede))
+    (check "no directory for it" (handler-case (progn (cl-linux/oci:convert-image "image, *.tar" "no/made.img") nil) (linux-error (e) (search "there is no directory" (princ-to-string e)))))
+    (let ((before (sb-ext:posix-getenv "XDG_CACHE_HOME")))
+      (unwind-protect
+           (progn (sb-posix:setenv "XDG_CACHE_HOME" (format nil "~a/xdg [z]*" directory) 1)
+                  (check "the usual directory" (eql 0 (search (format nil "~a/xdg [z]*/cl-linux/images/" directory) (image-file-path (cl-linux/oci:load-image "image, *.tar"))))))
+        (if before (sb-posix:setenv "XDG_CACHE_HOME" before 1) (sb-posix:unsetenv "XDG_CACHE_HOME"))))
     (check "a pathname" (cl-linux/oci:load-image (native-file (format nil "~a/image, *.tar" directory)) :cache-directory (new-cache)))))
 
 ;;; ---- Machines ----

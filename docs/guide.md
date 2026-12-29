@@ -332,8 +332,8 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
 - Layers compressed with zstd need the system `cl-linux/oci-zstd` too, and its library
-  [zstd-pure](https://github.com/modus-lisp/zstd-pure), which is not in Quicklisp. It holds a layer in memory about four times over: SBCL's
-  usual heap of 1 GB is enough for some 200 MB.
+  [zstd-pure](https://github.com/modus-lisp/zstd-pure), which is not in Quicklisp. It holds a layer in memory several times over: SBCL's
+  usual heap of 1 GB is enough for some 150 MB.
 
 What is different on such a machine:
 

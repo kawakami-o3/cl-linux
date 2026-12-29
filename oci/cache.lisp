@@ -64,14 +64,24 @@
    the directory of an OCI image layout. Returns it as open-image-file does. cl-linux alone can run machines on it: new-machine's
    :image. if-exists: :error or :supersede."
   (check-type if-exists (member :error :supersede))
-  (call-with-image (lambda (files found) (convert files found destination if-exists)) source)
-  (open-image-file (native-path destination)))
+  (let* ((native (native-path destination)) (directory (subseq native 0 (1+ (position #\/ native :from-end t)))))
+    (call-with-image (lambda (files found)
+                       (unless (ignore-errors (sb-posix:stat directory)) (error "there is no directory ~a to write to" directory))
+                       (convert files found native if-exists))
+                     source)
+    (open-image-file native)))
 
 ;;; ---- The cache ----
 
 (defun cache-directory (given)
   "The directory for converted images, made if it is missing; for this user alone."
-  (let ((native (string-right-trim "/" (native-path (or given (uiop:xdg-cache-home "cl-linux" "images/"))))))
+  (let* ((base (sb-ext:posix-getenv "XDG_CACHE_HOME"))
+         ;; Not by uiop:xdg-cache-home, which takes a [ in it for a pattern. The variable counts only if it is absolute
+         (native (string-right-trim "/" (native-path (or given
+                                                         (format nil "~a/cl-linux/images"
+                                                                 (if (and base (plusp (length base)) (char= #\/ (char base 0)))
+                                                                     (string-right-trim "/" base)
+                                                                     (format nil "~a.cache" (sb-ext:native-namestring (user-homedir-pathname))))))))))
     (ensure-directories-exist (sb-ext:parse-native-namestring native nil *default-pathname-defaults* :as-directory t) :mode #o700)
     native))
 
@@ -83,9 +93,9 @@
   "Whether file is there, whole, and the image that key names."
   (handler-case
       (and (image-file-config file)
-           (let ((fd (sb-posix:open file sb-posix:o-rdonly)) (uuid (make-array 16 :element-type '(unsigned-byte 8))))
-             (unwind-protect (and (= 16 (read-at fd uuid 0 16 (+ +erofs-super-at+ 48))) (equalp uuid (image-uuid key)))
-               (sb-posix:close fd))))
+           (let ((uuid (make-array 16 :element-type '(unsigned-byte 8))))
+             (with-descriptor (fd (sb-posix:open file sb-posix:o-rdonly))
+               (and (= 16 (read-at fd uuid 0 16 (+ +erofs-super-at+ 48))) (equalp uuid (image-uuid key))))))
     (error () nil)))
 
 (defconstant +left-over+ 86400 "Seconds after which a file that is being written is taken for one whose process has ended")
@@ -116,14 +126,15 @@
    archive that docker save, podman save or another tool wrote, or the directory of an OCI image layout. The image is converted once: the
    file is kept in cache-directory (cl-linux/images in the user's cache directory). Of several variants the one for linux/arm64 is
    taken; no-variant if there is none."
-  (let ((file nil))
-    (call-with-image
-     (lambda (files found)
-       (let ((directory (cache-directory cache-directory)))
-         (setf file (cached-file directory (found-key found)))
+  (call-with-image
+   (lambda (files found)
+     (let* ((directory (cache-directory cache-directory)) (file (cached-file directory (found-key found))))
+       (flet ((convert-again ()
+                (ignore-errors (remove-left-overs directory))
+                (convert files found file :supersede)))
          ;; One that cannot be read is made again
-         (unless (converted-p file (found-key found))
-           (ignore-errors (remove-left-overs directory))
-           (convert files found file :supersede))))
-     source)
-    (open-image-file file)))
+         (unless (converted-p file (found-key found)) (convert-again))
+         ;; Someone may have removed it since
+         (handler-case (open-image-file file)
+           (linux-error () (convert-again) (open-image-file file))))))
+   source))

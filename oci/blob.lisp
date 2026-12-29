@@ -64,13 +64,24 @@
 (defconstant +max-file-links+ 40)
 (defconstant +max-file-name+ 4096)
 
-(defun clean-name (name &optional directory)
-  "The parts of a path from the archive's root (or from directory, a list of parts), or nil if it leads out of it."
-  (let ((parts (if (and (plusp (length name)) (char= #\/ (char name 0))) '() (reverse directory))))
-    (dolist (part (member-parts name) (reverse parts))
+(defconstant +max-all-names+ (* 16 1024 1024) "How many characters the names of an archive's files, and of what links lead to, may have together")
+
+(defun clean-name (name &optional (directory ""))
+  "The path name, from directory (a clean one) if it is relative, without its . and .. and doubled slashes; nil if it leads out of the root,
+   or is the root. A string, not a list: SBCL's hash of a list is of its first elements alone."
+  (let ((parts (if (and (plusp (length name)) (char= #\/ (char name 0))) '() (reverse (member-parts directory)))))
+    (dolist (part (member-parts name) (and parts (format nil "~{~a~^/~}" (reverse parts))))
       (if (string= part "..")
           (if parts (pop parts) (return nil))
           (push part parts)))))
+
+(defun directory-of (name) (subseq name 0 (or (position #\/ name :from-end t) 0)))
+
+(defmacro with-descriptor ((fd open) &body body)
+  "Run body with the descriptor that open returns, and close it however body, or an interrupt, ends it."
+  `(let ((,fd nil))
+     (unwind-protect (progn (sb-sys:without-interrupts (setf ,fd ,open)) ,@body)
+       (when ,fd (close-fd ,fd)))))
 
 (defun compression (head)
   "What the first octets of a file say that it is compressed with."
@@ -84,20 +95,21 @@
     (subseq v 0 (read-at (content-fd content) v 0 (min 4 (content-size content)) (content-start content)))))
 
 (defun index-archive (fd size)
-  "A table of the files of the tar archive fd by the parts of their names: a content, or for a link the parts of its target. Contents are
+  "A table of the files of the tar archive fd by their clean names: a content, or for a link the clean name of its target. Contents are
    passed over, not read."
-  (let ((table (make-hash-table :test 'equal)) (at 0) (pass-to 0) (count 0) (compressed (compression (content-head (make-content fd 0 size)))))
+  (let ((table (make-hash-table :test 'equal)) (at 0) (pass-to 0) (count 0) (names 0) (compressed (compression (content-head (make-content fd 0 size)))))
     (when compressed (error "the archive is compressed with ~(~a~): decompress it first" compressed))
     (map-tar (lambda (e read)
                (declare (ignore read))
                (when (> (incf count) +max-archive-files+) (error "the archive has more than ~d files" +max-archive-files+))
                (when (> (te-size e) (- size at)) (error "the archive is truncated"))
+               (when (> (incf names (+ (length (te-name e)) (length (te-linkname e)))) +max-all-names+) (error "the names of the archive's files are too long"))
                (let ((name (and (<= (max (length (te-name e)) (length (te-linkname e))) +max-file-name+) (clean-name (te-name e)))))
                  (when name
                    (case (te-typeflag e)
                      ((#\0 #\7) (setf (gethash name table) (make-content fd at (te-size e))))
                      (#\1 (setf (gethash name table) (clean-name (te-linkname e))))
-                     (#\2 (setf (gethash name table) (clean-name (te-linkname e) (butlast name)))))))
+                     (#\2 (setf (gethash name table) (clean-name (te-linkname e) (directory-of name)))))))
                (setf pass-to (+ at (te-size e))))
              (lambda (buffer start end)
                (let ((to (if (< at pass-to)
@@ -107,30 +119,33 @@
                  to)))
     table))
 
-(defun open-in-directory (directory parts)
+(defun open-in-directory (directory name)
   "A descriptor for the file. Links are followed inside directory, as in an archive: one that is the file itself, not of a directory on the way."
   (loop repeat +max-file-links+
-        do (let ((path (format nil "~{/~a~}" parts)))
+        do (let ((path (format nil "/~a" name)))
              (handler-case (return (host-file-fd (p9-open directory path t nil nil nil)))
                (cl-linux:errno (e)
                  (unless (cl-linux:error-is e :eloop) (error e))
-                 (setf parts (or (clean-name (p9-readlink directory path) (butlast parts)) (p9-fail :enoent))))))
+                 (setf name (or (clean-name (p9-readlink directory path) (directory-of name)) (p9-fail :enoent))))))
         finally (p9-fail :eloop)))
 
 ;;; Where files are looked for: a table of index-archive, or a host-dir.
 (defun call-with-file (fn files name)
   "Call fn with the content of the file name. An errno (not-exist, for one) if there is none."
-  (let ((parts (or (clean-name name) (p9-fail :enoent))))
+  (let ((name (or (clean-name name) (p9-fail :enoent))))
     (if (hash-table-p files)
         (loop repeat +max-file-links+
-              do (let ((found (gethash parts files)))
+              do (let ((found (gethash name files)))
                    (cond ((null found) (p9-fail :enoent))
                          ((content-p found) (return (funcall fn found)))
-                         (t (setf parts found))))
+                         (t (setf name found))))
               finally (p9-fail :eloop))
-        (let ((fd (open-in-directory files parts)))
-          (unwind-protect (funcall fn (make-content fd 0 (sb-posix:stat-size (sb-posix:fstat fd))))
-            (close-fd fd))))))
+        (with-descriptor (fd (open-in-directory files name))
+          (funcall fn (make-content fd 0 (sb-posix:stat-size (sb-posix:fstat fd))))))))
+
+(defun identity-of (content)
+  "What is equal for two contents that are the same part of the same file, whatever links led there."
+  (let ((st (sb-posix:fstat (content-fd content)))) (list (sb-posix:stat-ino st) (content-start content) (content-size content))))
 
 (defmacro with-file ((content files name) &body body)
   `(call-with-file (lambda (,content) ,@body) ,files ,name))
@@ -139,13 +154,14 @@
   (let* ((native (native-path source))
          (mode (handler-case (sb-posix:stat-mode (sb-posix:stat native)) (sb-posix:syscall-error (e) (host-fail (sb-posix:syscall-errno e))))))
     (cond ((sb-posix:s-isdir mode)
-           (let ((d (open-host-dir (sb-ext:parse-native-namestring native nil *default-pathname-defaults* :as-directory t))))
-             (unwind-protect (funcall fn d) (host-dir-close d))))
-          ((sb-posix:s-isreg mode)
-           (let ((fd nil))
+           (let ((d nil))
              (unwind-protect
                   (progn
-                    (sb-sys:without-interrupts (setf fd (sb-posix:open native (logior sb-posix:o-rdonly sb-posix:o-nonblock))))
-                    (funcall fn (index-archive fd (sb-posix:stat-size (sb-posix:fstat fd)))))
-               (when fd (sb-posix:close fd)))))
+                    (sb-sys:without-interrupts
+                      (setf d (open-host-dir (sb-ext:parse-native-namestring native nil *default-pathname-defaults* :as-directory t))))
+                    (funcall fn d))
+               (when d (host-dir-close d)))))
+          ((sb-posix:s-isreg mode)
+           (with-descriptor (fd (sb-posix:open native (logior sb-posix:o-rdonly sb-posix:o-nonblock)))
+             (funcall fn (index-archive fd (sb-posix:stat-size (sb-posix:fstat fd))))))
           (t (error "it is neither a file nor a directory")))))

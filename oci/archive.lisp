@@ -19,9 +19,15 @@
      ;; A heap that has no room for what a layer claims to hold is no error of Lisp's
      ((or error storage-condition) (e) (say-again e (format nil ,fmt ,@args)))))
 
+(defun plain-text (e)
+  "What e says, without what cl-linux's functions put before it."
+  (let ((s (princ-to-string e)))
+    (dolist (prefix '("linux: write the image: " "linux: image: ") s)
+      (when (eql 0 (search prefix s)) (setf s (subseq s (length prefix)))))))
+
 (defun say-again (e what)
   (error (if (typep e 'no-variant) 'no-variant 'linux-error)
-         :message (format nil "~a: ~a" what (let ((s (princ-to-string e))) (if (eql 0 (search "linux: image: " s)) (subseq s 14) s)))
+         :message (format nil "~a: ~a" what (plain-text e))
          ;; The first cause, not one of the errors that only say more of it
          :cause (or (and (eq (type-of e) 'linux-error) (cl-linux:linux-error-cause e)) e)))
 
@@ -50,10 +56,12 @@
 
 (defun for-machine-p (os architecture) (and (equal os "linux") (equal architecture "arm64")))
 
+(defun platform-name (os architecture) (format nil "~a/~a" (or os "unknown") (or architecture "unknown")))
+
 (defun check-configuration (config)
   (checked config :object "the configuration")
   (let ((os (field config "os" :string)) (architecture (field config "architecture" :string)))
-    (unless (for-machine-p os architecture) (no-variant ": it is for ~a/~a" os architecture)))
+    (unless (for-machine-p os architecture) (no-variant ": it is for ~a" (platform-name os architecture))))
   config)
 
 (defun few (list what)
@@ -69,13 +77,21 @@
 
 (defvar *documents-left* nil "How many manifests and indexes may still be read: they can name one another many times")
 
+(defvar *configurations* nil "Those that were read, by their digests: thousands of manifests may name the same one, of megabytes")
+
+(defun configuration-of (files digest)
+  (let ((known (or (gethash digest *configurations*)
+                   (setf (gethash digest *configurations*)
+                         (handler-case (check-configuration (blob-document files digest)) (no-variant (e) e))))))
+    (if (typep known 'condition) (error known) known)))
+
 (defun follow-digest (files digest depth)
   "The image that digest names: a manifest, or an index to look on in."
-  (when (minusp (decf *documents-left*)) (error "it has more than ~d manifests" +max-parts+))
+  (when (minusp (decf *documents-left*)) (error "it has more than ~d manifests in all" +max-parts+))
   (let ((m (checked (blob-document files digest) :object "the manifest")))
     (if (field m "manifests" :array)
         (follow-index files m (1+ depth))
-        (let ((config (check-configuration (blob-document files (field (field m "config" :object) "digest" :string)))))
+        (let ((config (configuration-of files (field (field m "config" :object) "digest" :string))))
           (make-found (parse-digest digest) config
                       (with-diff-ids (loop for layer in (few (objects (field m "layers" :array) "layers") "layers")
                                            for hex = (parse-digest (field layer "digest" :string))
@@ -92,7 +108,7 @@
              (digest (field m "digest" :string)))
         (cond ((null platform) (pushnew digest unnamed :test #'equal))
               ((for-machine-p os architecture) (return-from follow-index (follow-digest files digest depth)))
-              (t (pushnew (format nil "~a/~a" os architecture) named :test #'string=)))))
+              (t (pushnew (platform-name os architecture) named :test #'string=)))))
     (cond ((null unnamed) (if named (no-variant ": it has ~{~a~^, ~}" (reverse named)) (error "the index names no image")))
           ((null (rest unnamed)) (follow-digest files (first unnamed) depth))
           (t (let ((images '()) (missing nil))
@@ -107,24 +123,27 @@
                      (t (no-variant ""))))))))
 
 (defun find-in-layout (files index)
-  (let ((*documents-left* +max-parts+)) (follow-index files index 0)))
+  (let ((*documents-left* +max-parts+) (*configurations* (make-hash-table :test 'equal))) (follow-index files index 0)))
 
 (defun find-in-docker-archive (files)
   (let ((images (few (objects (checked (document files "manifest.json") :array "manifest.json") "manifest.json") "images"))
         (other nil) (seen (make-hash-table :test 'equal)))
     (dolist (image images)
-      (let ((name (or (field image "Config" :string) (error "manifest.json names no configuration"))))
-        (unless (gethash name seen)
-          (setf (gethash name seen) t)
+      (let* ((name (or (field image "Config" :string) (error "manifest.json names no configuration")))
+             (identity (saying ("~a" name) (with-file (c files name) (identity-of c)))))
+        (unless (gethash identity seen)
+          (setf (gethash identity seen) t)
           (let* ((octets (saying ("~a" name) (file-octets files name)))
                  (config (handler-case (saying ("~a" name) (check-configuration (parse-document octets))) (no-variant (e) (setf other e) nil))))
             (when config
               ;; Files are named by paths here, not by their contents. What the image is called has to come from them
               (let* ((digests (make-hash-table :test 'equal))
                      (layers (loop for layer in (few (field image "Layers" :strings) "layers")
-                                   collect (cons layer (or (gethash layer digests)
-                                                           (setf (gethash layer digests)
-                                                                 (saying ("~a" layer) (with-file (c files layer) (read-digest (content-stream c))))))))))
+                                   collect (cons layer (saying ("~a" layer)
+                                                         (with-file (c files layer)
+                                                           (let ((identity (identity-of c)))
+                                                             (or (gethash identity digests)
+                                                                 (setf (gethash identity digests) (read-digest (content-stream c)))))))))))
                 (return-from find-in-docker-archive
                   (make-found (sha-256 (utf8 (format nil "docker archive~%~a~%~{~a~%~}" (sha-256 octets) (mapcar #'cdr layers))))
                               config (with-diff-ids layers config)))))))))
