@@ -228,7 +228,7 @@
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).
    nil on timeout."
-  (when (sb-thread:wait-on-semaphore (sp-done p) :timeout timeout)
+  (when (wait-semaphore (sp-done p) timeout)
     (sb-thread:signal-semaphore (sp-done p))
     t))
 

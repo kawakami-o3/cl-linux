@@ -27,6 +27,10 @@
 (defparameter *vs-close-timeout* 8 "Seconds to wait for the guest's reset after Close (Linux VSOCK_CLOSE_TIMEOUT)")
 (defparameter *vs-credit-retry* 0.5 "Interval (seconds) at which a writer without credit asks the guest again")
 
+(defun wait-semaphore (sem timeout)
+  "wait-on-semaphore for a timeout that may be 0, the time left at a deadline that has come: SBCL refuses that one."
+  (if (and timeout (<= timeout 0)) (sb-thread:try-semaphore sem) (sb-thread:wait-on-semaphore sem :timeout timeout)))
+
 (define-condition vsock-error (error)
   ((kind :initarg :kind :reader vsock-error-kind))
   (:report (lambda (c s) (format s "vsock: ~(~a~)" (vsock-error-kind c)))))
@@ -73,7 +77,7 @@
 
 (defun join (f &key timeout)
   "Wait for the future's values. If it does not finish within timeout seconds, return (values nil :timeout)."
-  (unless (sb-thread:wait-on-semaphore (future-sem f) :timeout timeout)
+  (unless (wait-semaphore (future-sem f) timeout)
     (return-from join (values nil :timeout)))
   (when (future-error f) (error (future-error f)))
   (values-list (future-values f)))

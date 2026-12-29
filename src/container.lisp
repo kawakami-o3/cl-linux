@@ -115,15 +115,25 @@ exec \"$helper\" 9p \"$name\" \"$at\" \"$@\"")
                "sh" +image-root+ path *mount-helper* export options)
         (list* *mount-helper* "9p" export path options))))
 
-(defun install-program-command (m path)
-  "The guest's command that makes the executable file path of its input. The file is replaced, whatever it is, but links to its directory are
-   followed."
+(defun detach-command (m path)
+  "The guest's command that takes away what is mounted at path."
+  (append (list "/run/kw-lower/bin/sh" "-c")
+          (if (machine-image-config m)
+              (list (concatenate 'string +place-in-root+ "place \"$1\" \"$2\"
+[ -n \"$at\" ] || exit 1
+set -- \"$1$at\"
+" +detach+)
+                    "sh" +image-root+ path)
+              (list +detach+ "sh" path))))
+
+(defun program-command (m script path)
+  "The guest's command that runs script with $1 the file path of a host program, which may be a link, but links to its directory are followed."
   (if (machine-image-config m)
       (list "sh" "-c" (concatenate 'string +place-in-root+ "place \"$1\" \"${2%/*}\"
 set -- \"$1$at/${2##*/}\"
-" +install-program+)
+" script)
             "sh" +image-root+ path)
-      (list "sh" "-c" +install-program+ "sh" path)))
+      (list "sh" "-c" script "sh" path)))
 
 (defun rooted-command (m args)
   "The command of a program that the machine runs for itself, as root: in m's image it has the image's root, but is no process of the
@@ -156,3 +166,69 @@ set -- \"$1$at/${2##*/}\"
     (apply #'machine-command m
            (or (append (image-config-entrypoint config) (or args (image-config-cmd config)))
                (lerror "linux: the machine's image names no program: give one (machine-command)")))))
+
+(defparameter *passed-on-signals* '(1 2 3 9 10 12 14 15 18 28)
+  "The signals that reach a program of an image: SIGKILL, and those the guest end's enter passes on (its passedOn)")
+
+(defun stop-signal (m)
+  "The signal that asks a program of m to end: SIGTERM unless m's image names another. SIGTERM too for one that would not reach the program."
+  (let ((named (and (machine-image-config m) (image-config-stop-signal (machine-image-config m)))))
+    (if (member named *passed-on-signals*) named +sigterm+)))
+
+(defun machine-kill-image-programs (m &key timeout)
+  "End every program that runs in m's container image with SIGKILL, as the end of a docker container's first process ends the others: those
+   of Cmds whose cmd-start returned before, and those that programs started and left behind. Host programs of the image end too; a
+   guest-fs does not. Nothing on a machine without such an image. deadline-exceeded if it is not done in timeout seconds."
+  (check-live m)
+  (when (machine-image-config m)
+    (let ((deadline (deadline-from timeout))
+          (started (sb-thread:with-mutex ((machine-image-programs-lock m)) (copy-list (machine-image-programs m)))))
+      (install-guest-end m deadline)
+      (prepare-guest m "kill the image's programs" (list +guest-kill-all+ +image-root+) :deadline deadline)
+      ;; The image's init may not have been asked yet for one that was just started: its stand-in is ended too
+      (dolist (p started)
+        (handler-case (session-signal p (signal-name +sigkill+))
+          (error (e)
+            ;; One that ends takes no signal; one that does not end is a failure
+            (unless (wait-done p (remaining deadline))
+              (error 'deadline-exceeded :message (format nil "linux: kill the image's programs: ~a" e) :cause e)))))))
+  nil)
+
+;;; ---- Health checks (go-linux's ready.go) ----
+
+(define-condition no-health-check (linux-error) ()
+  (:default-initargs :message "linux: the machine's image has no health check"))
+
+(defun health-command (m)
+  "The program of the health check that m's image names, with its arguments."
+  (let* ((test (and (machine-image-config m) (image-config-health-test (machine-image-config m)))) (form (first test)))
+    (cond ((or (null test) (string= form "NONE")) (error 'no-health-check))
+          ((and (string= form "CMD") (rest test)) (rest test))
+          ((and (string= form "CMD-SHELL") (= (length test) 2)) (list "/bin/sh" "-c" (second test)))
+          (t (lerror "linux: the image's health check is of no known form: ~s" test)))))
+
+(defun machine-wait-healthy (m &key timeout)
+  "Wait until the health check of m's container image succeeds: it is run again and again, as a program of the image, until it exits with
+   code 0. True then. Past timeout (seconds; without one the wait has no end), deadline-exceeded, whose cause is the last failure. The
+   times that the image names for docker's own checking are not kept to. no-health-check if the image has none, and a linux-error if the
+   check cannot be run: a program or a user that is not there (exit codes 127 and 126)."
+  (check-live m)
+  (let ((args (health-command m)) (deadline (deadline-from timeout)) (last nil))
+    (flet ((late (cause)
+             (error 'deadline-exceeded :cause cause
+                                       :message (format nil "linux: the image's health check has not succeeded yet~@[: ~a~]" cause))))
+      (loop
+        (let ((c (apply #'machine-command m args)) (said (make-obuf)) (room 1000))
+          (setf (cmd-stderr c) (let ((sink (obuf-sink said)))
+                                 (lambda (data start end)
+                                   (let ((n (min room (- end start)))) (decf room n) (funcall sink data start (+ start n))))))
+          (handler-case (progn (cmd-run c :timeout (remaining deadline)) (return t))
+            (exit-error (e)
+              (when (member (exit-error-code e) '(126 127))
+                (error 'linux-error :message (format nil "linux: the image's health check cannot be run: ~a"
+                                                     (string-right-trim '(#\Newline) (obuf-string said)))
+                                    :cause e))
+              (setf last e))
+            (deadline-exceeded (e) (if (past-p deadline) (late (or last e)) (error e)))))
+        (when (past-p deadline) (late last))
+        (sleep (min *ready-retry* (or (remaining deadline) *ready-retry*)))))))

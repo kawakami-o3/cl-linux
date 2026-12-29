@@ -830,7 +830,7 @@
 (defun detach-mounts (m paths deadline)
   "Detach what was mounted at paths in the machine that m was restored from: its files are served no more."
   (dolist (path (reverse paths))
-    (prepare-guest m (format nil "detach the saved mount ~a" path) (list "/run/kw-lower/bin/sh" "-c" +detach+ "sh" path)
+    (prepare-guest m (format nil "detach the saved mount ~a" path) (detach-command m path)
                    :deadline deadline :may-fail t)))
 
 (defun mount-all (m mounts &optional (deadline (deadline-from +prepare-timeout+)))

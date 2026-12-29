@@ -176,7 +176,6 @@
       (list (disk-size d) (hex-digest (sb-md5:md5sum-sequence head))))))
 
 (defun check-saveable ()
-  (when (some #'disk-config *disks*) (lerror "linux: a machine on a container's image cannot be saved yet"))
   (when (or (> (length *disks*) 1) (some #'disk-writable *disks*))
     (lerror "linux: a machine with a writable disk, or several, cannot be saved: the snapshot would not fit what is on them later")))
 
@@ -273,11 +272,13 @@
                                  snapshot)))
     (preparing-machine (m)
       (let ((deadline (deadline-from +prepare-timeout+)) (old (snapshot-programs snapshot)))
+        ;; An image's programs need it, and the one that was saved can be of another version
+        (when (machine-image-config m) (install-guest-end m deadline))
         (detach-mounts m (snapshot-mounts snapshot) deadline)
         ;; Twice: they can lie under one of the mounts, or in the file system it brings
         (remove-programs m old programs deadline)
         (when mounts
           (mount-all m mounts deadline)
           (remove-programs m old programs deadline))
-        (when (and old (null programs)) (remove-guest-end m deadline))
+        (when (and old (null programs) (null (machine-image-config m))) (remove-guest-end m deadline))
         (install-programs m programs max-host-programs deadline)))))

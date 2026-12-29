@@ -924,7 +924,7 @@
     (unless (assoc path programs :test #'string=)
       ;; A file: the guest may have put a pipe there, which nobody writes
       (prepare-guest m (format nil "remove the saved program ~a" path)
-                     (list "sh" "-c" "[ -f \"$1\" ] && cmp -s \"$1\" - && rm -f \"$1\"" "sh" path)
+                     (program-command m "[ -f \"$1\" ] && cmp -s \"$1\" - && rm -f \"$1\"" path)
                      :stdin (program-file path) :deadline deadline :may-fail t))))
 
 (defun remove-guest-end (m deadline)
@@ -946,7 +946,7 @@
     (serve-host-programs m)
     (loop for (path) in programs
           ;; The path is removed first: writing through a symbolic link there would replace the file it points to.
-          do (prepare-guest m (format nil "program ~a" path) (install-program-command m path)
+          do (prepare-guest m (format nil "program ~a" path) (program-command m +install-program+ path)
                             :stdin (program-file path) :deadline deadline))))
 
 (defun serve-host-programs (m)

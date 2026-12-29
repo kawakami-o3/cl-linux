@@ -12,7 +12,6 @@
   "Starts the guest's end in its role of taking the host's connections, apart from the session that starts it.")
 (defconstant +publish-dial-timeout+ 30 "Seconds the guest gets to take a published address's connection.")
 (defconstant +flow-idle+ 60 "Seconds a published udp address remembers a sender that sends and gets nothing.")
-(defparameter *ready-retry* 0.05 "Seconds machine-wait-for pauses between two tries.")
 
 (define-condition connection-closed (linux-error stream-error) ()
   (:documentation "A connection to the guest that has ended, written to (or read from, once closed)."))

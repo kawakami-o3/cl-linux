@@ -2948,8 +2948,7 @@ ls data emptied; readlink link; stat -c %h data/keep; cat secret 2>&1 || true"
       (setf c (machine-command m "sh" "-c" "echo \"$TERM\"") (cmd-terminal c) (make-terminal :term "vt100"))
       (check "of a kind" (string= (run-to-string c) (format nil "vt100~c~%" #\Return)))
       (setf c (machine-command m "sh" "-c" "echo \"$TERM\"") (cmd-terminal c) (make-terminal :term "vt100") (cmd-env c) '("TERM=mine"))
-      (check "or of the Cmd's" (string= (run-to-string c) (format nil "mine~c~%" #\Return))))
-    (check "a machine on an image cannot be saved yet" (search "cannot be saved yet" (princ-to-string (failure (machine-snapshot m)))))))
+      (check "or of the Cmd's" (string= (run-to-string c) (format nil "mine~c~%" #\Return))))))
 
 (deftest test-policy-and-command-override-an-images-configuration "container"
   (with-test-machine (m :image (test-image) :env '("SHARED=policy" "ADDED=by the policy") :work-dir "/data" :user "root")
@@ -3137,6 +3136,162 @@ readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] ||
         (check "a mount through a loop" (search "too many levels" why)))
       (let ((why (princ-to-string (failure (with-test-machine (m :image (small-image (tar-symlink "a" "/")) :mounts (list (make-mount :path "/a" :fs shared))))))))
         (check "a mount over the root" (search "cannot replace the root" why))))))
+
+(defun health-image (&rest test) (image-of (make-image-config :env '("PATH=/bin") :health-test test) (tools)))
+(defun killed-p (c) (let ((e (failure (cmd-wait c :timeout 60)))) (and (typep e 'exit-error) (= +sigkill+ (exit-error-signal e)))))
+(defun started (m &rest args) "A Cmd of m whose program has written its first line."
+  (let ((c (apply #'machine-command m args)) (out (make-obuf)))
+    (setf (cmd-stdout c) (obuf-sink out))
+    (cmd-start c)
+    (unless (wait-until (lambda () (find #\Newline (obuf-string out)))) (error "~s has not started" args))
+    c))
+
+(deftest test-images-configuration-of-its-program "lifecycle"
+  (with-test-machine (m :image (image-of (make-image-config :env '("PATH=/bin") :entrypoint '("/bin/sh" "-c" "trap 'echo stopped by INT > /tmp/stopped; exit 0' INT
+sleep 0.5; touch /tmp/ready; nc -lk -p 9000 -e echo served &
+while :; do sleep 0.1; done")
+                                                            :stop-signal +sigint+ :health-test '("CMD-SHELL" "test -e /tmp/ready") :health-interval 30 :health-retries 3)
+                                         (tools)))
+    (let ((program (machine-entrypoint m)))
+      (cmd-start program)
+      (check "the health check before the program is ready" (typep (failure (machine-wait-healthy m :timeout 0.1)) 'deadline-exceeded))
+      (check "and after" (eq t (machine-wait-healthy m :timeout 60)))
+      (machine-wait-for m "tcp" "127.0.0.1:9000" :timeout 60)
+      (check "its server" (let ((s (machine-dial m "tcp" "127.0.0.1:9000" :timeout 60))) (unwind-protect (string= (read-line s) "served") (close s))))
+      (check "stopped with the image's signal it ends itself" (null (cmd-stop program :timeout 60)))
+      (check-says "as it does then" m "cat /tmp/stopped" (nl "stopped by INT")))
+    (let ((e (failure (cmd-stop (started m "sh" "-c" "trap '' INT; echo started; while :; do sleep 0.1; done") :timeout 0.3))))
+      (check "one that takes no notice is killed" (and (typep e 'exit-error) (= +sigkill+ (exit-error-signal e)))))))
+
+;; A deadline that comes between two steps leaves no time for the next one, which is no other error
+(deftest test-deadlines-at-any-moment "stop"
+  (with-test-machine (m)
+    (let ((c (machine-command m "sleep" "1000")))
+      (cmd-start c)
+      (check "no time to stop" (let ((e (failure (cmd-stop c :timeout 0)))) (and (typep e 'exit-error) (member (exit-error-signal e) (list +sigterm+ +sigkill+))))))
+    (let ((c (machine-command m "sleep" "1000")))
+      (cmd-start c)
+      (check "no time to wait" (typep (failure (cmd-wait c :timeout 0)) 'deadline-exceeded)))
+    (check "any time at all"
+           (loop for i below 400
+                 for e = (failure (machine-exec m '("sleep" "1000") :timeout (/ (mod (* i 37) 400) 10000)))
+                 always (or (typep e 'deadline-exceeded) (progn (format t "~&got ~s: ~a~%" (type-of e) e) nil))))))
+
+(deftest test-stop-signals-reach-an-images-program "lifecycle"
+  (with-test-machine (m :image (small-image))
+    (let ((config (machine-image-config m)) (script "trap 'echo HUP; exit' HUP; trap 'echo INT; exit' INT; trap 'echo QUIT; exit' QUIT; trap 'echo USR1; exit' USR1; trap 'echo USR2; exit' USR2
+trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit' CONT; trap 'echo WINCH; exit' WINCH; echo ready; while :; do sleep 0.05; done"))
+      (loop for (named got) in '((1 "HUP") (2 "INT") (3 "QUIT") (10 "USR1") (12 "USR2") (14 "ALRM") (15 "TERM") (18 "CONT") (28 "WINCH") (nil "TERM") (6 "TERM") (37 "TERM"))
+            do (setf (image-config-stop-signal config) named)
+               (let ((c (machine-command m "sh" "-c" script)) (out (make-obuf)))
+                 (setf (cmd-stdout c) (obuf-sink out))
+                 (cmd-start c)
+                 (wait-until (lambda () (find #\Newline (obuf-string out))))
+                 (let ((e (failure (cmd-stop c :timeout 20))))
+                   (check (format nil "an image that names ~a" named) (and (null e) (string= (obuf-string out) (nl "ready" got)))))))
+      (setf (image-config-stop-signal config) +sigkill+)
+      (let ((e (failure (cmd-stop (started m "sh" "-c" "trap '' TERM; echo started; while :; do sleep 0.1; done")))))
+        (check "SIGKILL" (and (typep e 'exit-error) (= +sigkill+ (exit-error-signal e))))))))
+
+(deftest test-health-checks "lifecycle"
+  (with-test-machine (m :image (health-image "CMD" "/bin/sh" "-c" "test -e /tmp/ready"))
+    (let ((e (failure (machine-wait-healthy m :timeout 0)))) (check "a check that fails, without time" (typep e 'deadline-exceeded)))
+    (let ((e (failure (machine-wait-healthy m :timeout 1))))
+      (check "the last failure is the cause" (and (typep e 'deadline-exceeded) (typep (linux-error-cause e) 'exit-error))))
+    (sh m "touch /tmp/ready")
+    (check "one that succeeds" (eq t (machine-wait-healthy m)))
+    (machine-close m)
+    (check "of a closed machine" (typep (failure (machine-wait-healthy m)) 'machine-stopped))
+    (check "whose programs are not killed either" (typep (failure (machine-kill-image-programs m)) 'machine-stopped)))
+  (loop for (what said . test) in '(("no command" "no known form" "CMD-SHELL") ("two commands" "no known form" "CMD-SHELL" "a" "b") ("no program" "no known form" "CMD") ("another form" "no known form" "TCP" "80")
+                                    ("NONE" "has no health check" "NONE") ("none" "has no health check")
+                                    ("a program that is not there" "no-such-check: no such file" "CMD" "no-such-check") ("a command that is not there" "no-such-check: not found" "CMD-SHELL" "no-such-check"))
+        do (with-test-machine (m :image (apply #'health-image test))
+             (let ((e (failure (machine-wait-healthy m :timeout 60))))
+               (check (format nil "a check of ~a" what) (and (search said (princ-to-string e)) (not (typep e 'deadline-exceeded)) (eq (typep e 'no-health-check) (and (search "has no" said) t)))))))
+  (with-test-machine (m) (check "a machine without an image" (typep (failure (machine-wait-healthy m)) 'no-health-check))))
+
+(deftest test-kill-image-programs "lifecycle"
+  (with-test-machine (m :image (test-image) :programs (list (make-program :path "/bin/hosted" :run (lambda (p) (say p "started~%") (guest-file-read-all (process-stdin p)) 0))))
+    (let ((long (machine-command m "sleep" "1000")) (hosted (machine-command m "hosted")) (out (make-obuf)))
+      (setf (cmd-stdin hosted) (make-bpipe) (cmd-stdout hosted) (obuf-sink out))
+      (cmd-start long) (cmd-start hosted)
+      (check "a host program runs" (wait-until (lambda () (string= (obuf-string out) (nl "started")))))
+      (sh m "sleep 2000 > /dev/null 2>&1 &")
+      (with-fs (fs m)
+        (machine-kill-image-programs m)
+        (check "a file system from the host outlives it" (plusp (length (fs-open-file fs "etc/passwd")))))
+      (check "a Cmd's program is killed" (killed-p long))
+      (check "a host program" (killed-p hosted))
+      (check "one left behind" (not (search "sleep" (sh m "for p in /proc/[0-9]*; do cat $p/comm; done")))))
+    ;; Right after cmd-start, the image's first process may not have started it yet
+    (check "programs that were just started"
+           (loop repeat 10
+                 always (let ((cs (loop repeat 3 collect (cmd-start (machine-command m "sleep" "1000")))))
+                          (machine-kill-image-programs m :timeout 60)
+                          (every #'killed-p cs))))
+    (check "no ended program is kept" (progn (sh m "true") (<= (length (machine-image-programs m)) 1)))
+    (check "without time" (typep (failure (machine-kill-image-programs m :timeout 0)) 'deadline-exceeded))
+    (check-says "programs run after it as before" m "echo after" (nl "after")))
+  (with-test-machine (m)
+    (let ((c (started m "sh" "-c" "echo started; exec sleep 1000")))
+      (check "a machine without an image has none" (null (machine-kill-image-programs m)))
+      (check "its programs run on" (not (sp-finished (cmd-process c))))
+      (cmd-signal c +sigkill+))))
+
+(defun run-from-host (text) (lambda (p) (say p "~a ~d~%" text (process-uid p)) 0))
+
+(deftest test-snapshot-of-a-machine-on-an-image "lifecycle"
+  (with-saved (s m (:image (test-image) :user "root" :work-dir "/")
+                 (sh m "echo before the snapshot > /data/made; (while :; do sleep 0.05; touch /tmp/ticked; done) > /dev/null 2>&1 &")
+                 (prog1 (machine-snapshot m)
+                   (check-says "the saved machine runs on" m "cat /data/made; echo after > /data/made" (nl "before the snapshot"))))
+    (dolist (image (list (test-image) (open-image-file (test-image))))
+      (with-restored-test-machine (m s :image image :user "root" :work-dir "/")
+        (check-says "the image's root with the changes made" m "cat /data/made /data/keep; id -u; echo $GREETING" (nl "before the snapshot" "from the first layer" "0" "hello"))
+        (check-says "a program left behind goes on" m "rm -f /tmp/ticked; for i in $(/bin/busybox seq 200); do [ -e /tmp/ticked ] && break; sleep 0.05; done; [ -e /tmp/ticked ] && echo ticks" (nl "ticks"))
+        (machine-kill-image-programs m)
+        (check-says "until it is killed" m "rm -f /tmp/ticked; sleep 0.5; [ -e /tmp/ticked ] || echo quiet" (nl "quiet"))
+        (check "what the image says of its program" (string= (run-to-string (machine-entrypoint m)) (nl "default arguments")))
+        (with-fs (fs m) (check "its files from the host" (string= (from-utf8 (fs-open-file fs "data/made")) (nl "before the snapshot"))))))
+    (let ((path (format nil "~a/saved" (temp-dir "container-snapshot"))))
+      (write-snapshot s path)
+      (let ((read (read-snapshot path)))
+        (unwind-protect (with-restored-test-machine (m read :image (test-image)) (check-says "from a file" m "cat /data/made" (nl "before the snapshot")))
+          (snapshot-close read))))
+    (loop for (what said . args) in `(("another image" "another image" :image ,(small-image)) ("without its image" "has to be given"))
+          do (check what (search said (princ-to-string (failure (machine-close (apply #'restore-test-machine s args)))))))))
+
+(deftest test-restored-image-machine-has-its-own-mounts-and-programs "lifecycle"
+  ;; Through links that lead to paths the kernel's own file system has too
+  (let ((one (temp-dir "one")) (two (temp-dir "two"))
+        (image (small-image (tar-dir "run/" #o755) (tar-symlink "var/run" "/run") (tar-dir "usr/etc/" #o755) (tar-symlink "data" "/usr/etc")))
+        (mounts "/bin/busybox grep -c ' 9p ' /proc/mounts; ls /run/shared /run/shared/inner 2>&1; true"))
+    (host-file one "from-one" "1") (host-file two "from-two" "2")
+    (sb-posix:mkdir (format nil "~a/inner" one) #o755)
+    (with-test-host-dir (first-dir one)
+      (with-test-host-dir (second-dir two)
+        (with-saved (s m (:image image :mounts (list (make-mount :path "/var/run/shared" :fs first-dir) (make-mount :path "/var/run/shared/inner" :fs second-dir))
+                          :programs (list (make-program :path "/data/kept" :run (run-from-host "old")) (make-program :path "/data/gone" :run (run-from-host "old"))
+                                          (make-program :path "/data/changed" :run (run-from-host "old"))))
+                       (check-says "the saved machine" m "/usr/etc/kept; ls /run/shared; ls /run/shared/inner" (nl "old 0" "from-one" "inner" "from-two"))
+                       (sh m "rm /data/changed; echo mine > /data/changed")
+                       (machine-snapshot m))
+          (with-restored-test-machine (m s :image image)
+            (check-says "without mounts and programs" m (format nil "~a; ls /data" mounts) (nl "0" "ls: /run/shared/inner: No such file or directory" "/run/shared:" "changed"))
+            (check-says "a file the image's programs put there stays" m "cat /data/changed" (nl "mine"))
+            (check "a program and a copy after that" (progn (machine-copy-to m "/data" (tar-write (list (tar-file "copied" "c" #o644)))) (string= (sh m "cat /usr/etc/copied") "c"))))
+          (with-restored-test-machine (m s :image image :mounts (list (make-mount :path "/var/run/shared" :fs second-dir)) :programs (list (make-program :path "/data/kept" :run (run-from-host "new"))))
+            (check-says "with its own" m "/usr/etc/kept; ls /run/shared /data; /bin/busybox grep -c ' 9p ' /proc/mounts" (nl "new 0" "/data:" "changed" "kept" "" "/run/shared:" "from-two" "1"))
+            (run-system m '("sh" "-c" "[ ! -e /run/shared ] && [ ! -e /usr/etc ] && [ ! -e /etc/kept ]"))
+            ;; An image's program may make other links of the directories of what is to be taken away
+            (sh m "rm /data /var/run; /bin/busybox ln -s /dev /data; /bin/busybox ln -s / /var/run")
+            (let ((next (machine-snapshot m)))
+              (machine-close m)
+              (unwind-protect
+                   (with-restored-test-machine (m next :image image)
+                     (check-says "after links were changed" m "echo out > /dev/null; ls -d /dev/null /proc/self/comm /sys/kernel; echo runs" (nl "/dev/null" "/proc/self/comm" "/sys/kernel" "runs")))
+                (snapshot-close next)))))))))
 
 (deftest test-image-files-that-are-refused "container"
   (let* ((whole (octets-of-file (small-image))) (dir (temp-dir "refused")) (path (format nil "~a/an,image:rw" dir)) (size nil))
