@@ -27,9 +27,13 @@
 (defparameter *vs-close-timeout* 8 "Seconds to wait for the guest's reset after Close (Linux VSOCK_CLOSE_TIMEOUT)")
 (defparameter *vs-credit-retry* 0.5 "Interval (seconds) at which a writer without credit asks the guest again")
 
+(defconstant +longest-timeout+ (* 1000 86400) "Seconds: a thousand days. The timers of macOS take 100,000,000 at most.")
+
 (defun wait-semaphore (sem timeout)
-  "wait-on-semaphore for a timeout that may be 0, the time left at a deadline that has come: SBCL refuses that one."
-  (if (and timeout (<= timeout 0)) (sb-thread:try-semaphore sem) (sb-thread:wait-on-semaphore sem :timeout timeout)))
+  "wait-on-semaphore for any timeout: SBCL refuses 0, the time left at a deadline that has come, and very long ones."
+  (if (and timeout (<= timeout 0))
+      (sb-thread:try-semaphore sem)
+      (sb-thread:wait-on-semaphore sem :timeout (and timeout (min timeout +longest-timeout+)))))
 
 (define-condition vsock-error (error)
   ((kind :initarg :kind :reader vsock-error-kind))

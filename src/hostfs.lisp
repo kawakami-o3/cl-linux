@@ -821,17 +821,35 @@
                (lerror "linux: mount ~s: ~s is no file system (a host-dir, or an object with fs-* methods)" clean fs)))
         (push (list clean (p9-fs-of fs) (mount-read-only m)) out)))))
 
+(defparameter +detach-all+
+  "bin=/run/kw-lower/bin
+while :; do
+	at=
+	while read -r source path type rest; do
+		case $source,$type in kw9p:*,9p) at=$path;; esac
+	done < /proc/mounts
+	[ -n \"$at\" ] || exit 0
+	at=$(printf '%bx' \"$at\")
+	$bin/umount -l \"${at%x}\" || exit 1
+done"
+  "Takes away all file systems of the host, the last first, with what the guest has mounted over them. They are found in the kernel's list
+   and not by the paths they were given: links on the way there may lie in another of them, which does not answer any more, or have been
+   changed. With the tools of the kernel's own file system by their full names: looked for in PATH, the search ends with an error at a
+   saved mount that is there.")
+
 (defparameter +detach+
   "while /run/kw-lower/bin/umount -l \"$1\" 2>/dev/null; do :; done"
   "Takes away all that is mounted at $1: over a mount of the guest's own there, m's could not be made. (If nothing is, or it
-   cannot be, that is no failure.) With the tools of the kernel's own file system by their full names: looked for in PATH, the
-   search ends with an error at a saved mount that is there.")
+   cannot be, that is no failure.)")
 
-(defun detach-mounts (m paths deadline)
-  "Detach what was mounted at paths in the machine that m was restored from: its files are served no more."
+(defun detach-mounts (m paths mounts deadline)
+  "Detach what was mounted at paths in the machine that m was restored from: its files are served no more. What the guest itself has
+   mounted there since goes too where mounts, m's own, have one."
+  (when paths
+    (prepare-guest m "detach the saved mounts" (list "/run/kw-lower/bin/sh" "-c" +detach-all+) :deadline deadline :may-fail t))
   (dolist (path (reverse paths))
-    (prepare-guest m (format nil "detach the saved mount ~a" path) (detach-command m path)
-                   :deadline deadline :may-fail t)))
+    (when (find path mounts :key #'first :test #'string=)
+      (prepare-guest m (format nil "detach what is at ~a" path) (detach-command m path) :deadline deadline :may-fail t))))
 
 (defun mount-all (m mounts &optional (deadline (deadline-from +prepare-timeout+)))
   "Mount the machine's file systems in the booting guest: serve them on the 9p port and run the guest's mount helper

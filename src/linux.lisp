@@ -129,20 +129,23 @@
 
 ;;; ---- Deadlines ----
 
-(defun deadline-from (timeout) (and timeout (+ (now-seconds) timeout)))
+(defun deadline-from (timeout) (and timeout (+ (now-seconds) (min timeout +longest-timeout+))))
 (defun earlier (a b) (cond ((null a) b) ((null b) a) (t (min a b))))
 (defun remaining (deadline) (and deadline (max 0 (- deadline (now-seconds)))))
 (defun past-p (deadline) (and deadline (>= (now-seconds) deadline)))
 
 (defmacro with-deadline-action ((deadline fired) action &body body)
-  "Run action in another thread when deadline is reached (only during body). fired names a place that becomes
-   true then."
-  (let ((timer (gensym "TIMER")) (d (gensym "D")))
-    `(let* ((,d ,deadline) (,fired nil)
-            (,timer (when ,d (sb-ext:make-timer (lambda () (setf ,fired t) ,action) :thread t))))
-       (when ,timer (sb-ext:schedule-timer ,timer (remaining ,d)))
-       (unwind-protect (progn ,@body)
-         (when ,timer (sb-ext:unschedule-timer ,timer))))))
+  "Run body, and action in another thread if deadline is reached before body is done: one or the other. fired is true in body from
+   then on, and a body that returns nevertheless is too late: deadline-exceeded, as action has undone what it returns."
+  (let ((timer (gensym "TIMER")) (d (gensym "D")) (state (gensym "STATE")))
+    `(let* ((,d ,deadline) (,state (list nil)) ; whichever comes first: :fired or :done
+            (,timer (when ,d (sb-ext:make-timer (lambda () (unless (sb-ext:compare-and-swap (car ,state) nil :fired) ,action)) :thread t))))
+       (symbol-macrolet ((,fired (eq (car ,state) :fired)))
+         (when ,timer (sb-ext:schedule-timer ,timer (remaining ,d)))
+         (unwind-protect (multiple-value-prog1 (progn ,@body)
+                           (when (sb-ext:compare-and-swap (car ,state) nil :done) (error 'deadline-exceeded)))
+           (sb-ext:compare-and-swap (car ,state) nil :done)
+           (when ,timer (sb-ext:unschedule-timer ,timer)))))))
 
 ;;; ---- Byte pipes (Cmd's StdinPipe / StdoutPipe / StderrPipe) ----
 ;;; A replacement for Go's io.Pipe. The writer can buffer up to +pipe-capacity+; beyond that it waits for the
@@ -816,7 +819,7 @@ cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy
       (handler-case
           (run-system m (list "sh" "-c" +install-guest-end+ "sh" +guest-end+ +guest-end-rule+ (guest-end-registration))
                       :stdin (guest-end-bytes) :deadline deadline)
-        (machine-stopped (e) (error e))
+        ((or machine-stopped deadline-exceeded) (e) (error e))
         (error (e) (error 'linux-error :message (format nil "linux: install the guest's end: ~a" e) :cause e)))
       (setf (machine-guest-done m) t))))
 

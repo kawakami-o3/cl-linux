@@ -919,7 +919,8 @@
 
 (defun remove-programs (m paths programs deadline)
   "Take the programs at paths away, those of the machine that m was restored from, but for those programs, m's own, will
-   replace, and those where the guest has put something else since."
+   replace, and those where the guest has put something else since. One whose directory the path does not lead to any more, as a link was
+   changed or lay in a mount, stays: it runs nothing."
   (dolist (path paths)
     (unless (assoc path programs :test #'string=)
       ;; A file: the guest may have put a pipe there, which nobody writes

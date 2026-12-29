@@ -3148,13 +3148,14 @@ readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] ||
 
 (deftest test-images-configuration-of-its-program "lifecycle"
   (with-test-machine (m :image (image-of (make-image-config :env '("PATH=/bin") :entrypoint '("/bin/sh" "-c" "trap 'echo stopped by INT > /tmp/stopped; exit 0' INT
-sleep 0.5; touch /tmp/ready; nc -lk -p 9000 -e echo served &
+while [ ! -e /tmp/go ]; do sleep 0.05; done; touch /tmp/ready; nc -lk -p 9000 -e echo served &
 while :; do sleep 0.1; done")
                                                             :stop-signal +sigint+ :health-test '("CMD-SHELL" "test -e /tmp/ready") :health-interval 30 :health-retries 3)
                                          (tools)))
     (let ((program (machine-entrypoint m)))
       (cmd-start program)
       (check "the health check before the program is ready" (typep (failure (machine-wait-healthy m :timeout 0.1)) 'deadline-exceeded))
+      (sh m "touch /tmp/go")
       (check "and after" (eq t (machine-wait-healthy m :timeout 60)))
       (machine-wait-for m "tcp" "127.0.0.1:9000" :timeout 60)
       (check "its server" (let ((s (machine-dial m "tcp" "127.0.0.1:9000" :timeout 60))) (unwind-protect (string= (read-line s) "served") (close s))))
@@ -3172,6 +3173,13 @@ while :; do sleep 0.1; done")
     (let ((c (machine-command m "sleep" "1000")))
       (cmd-start c)
       (check "no time to wait" (typep (failure (cmd-wait c :timeout 0)) 'deadline-exceeded)))
+    (let ((c (machine-command m "sh" "-c" "exit 3")) (stop nil))
+      (cmd-start c)
+      (wait-done (cmd-process c) 60)
+      (let ((others (loop repeat 3 collect (sb-thread:make-thread (lambda () (loop until stop do (wait-done (cmd-process c) 1)))))))
+        (check "no time, but an end that others see too" (loop repeat 2000 always (typep (failure (cmd-wait c :timeout 0)) 'exit-error)))
+        (setf stop t) (mapc #'sb-thread:join-thread others)))
+    (check "more time than there is" (loop for tm in (list 1d18 (expt 10 30) 1d300) always (zerop (exec-result-exit-code (machine-exec m '("true") :timeout tm)))))
     (check "any time at all"
            (loop for i below 400
                  for e = (failure (machine-exec m '("sleep" "1000") :timeout (/ (mod (* i 37) 400) 10000)))
@@ -3209,7 +3217,11 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
         do (with-test-machine (m :image (apply #'health-image test))
              (let ((e (failure (machine-wait-healthy m :timeout 60))))
                (check (format nil "a check of ~a" what) (and (search said (princ-to-string e)) (not (typep e 'deadline-exceeded)) (eq (typep e 'no-health-check) (and (search "has no" said) t)))))))
-  (with-test-machine (m) (check "a machine without an image" (typep (failure (machine-wait-healthy m)) 'no-health-check))))
+  (with-test-machine (m) (check "a machine without an image" (typep (failure (machine-wait-healthy m)) 'no-health-check)))
+  (with-test-machine (m :image (health-image "CMD-SHELL" "exit 127"))
+    (check "a check that says so itself" (search "cannot be run: exit status 127" (princ-to-string (failure (machine-wait-healthy m :timeout 60))))))
+  (with-test-machine (m :image (health-image "CMD-SHELL" "[ -e /tmp/tried ] || { touch /tmp/tried; exec sleep 1000; }") :exec-timeout 1)
+    (check "a try that hangs is ended by the machine's limit" (eq t (machine-wait-healthy m :timeout 60)))))
 
 (deftest test-kill-image-programs "lifecycle"
   (with-test-machine (m :image (test-image) :programs (list (make-program :path "/bin/hosted" :run (lambda (p) (say p "started~%") (guest-file-read-all (process-stdin p)) 0))))
@@ -3230,6 +3242,11 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
                  always (let ((cs (loop repeat 3 collect (cmd-start (machine-command m "sleep" "1000")))))
                           (machine-kill-image-programs m :timeout 60)
                           (every #'killed-p cs))))
+    (check "nor is what they start left"
+           (loop repeat 15
+                 always (let ((cs (loop repeat 3 collect (cmd-start (machine-command m "sh" "-c" "sleep 4321 & sleep 4321 & sleep 4321 & wait")))))
+                          (machine-kill-image-programs m :timeout 60)
+                          (and (every #'killed-p cs) (not (search "sleep" (sh m "for p in /proc/[0-9]*; do cat $p/comm; done 2>/dev/null; true")))))))
     (check "no ended program is kept" (progn (sh m "true") (<= (length (machine-image-programs m)) 1)))
     (check "without time" (typep (failure (machine-kill-image-programs m :timeout 0)) 'deadline-exceeded))
     (check-says "programs run after it as before" m "echo after" (nl "after")))
@@ -3290,8 +3307,36 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
               (machine-close m)
               (unwind-protect
                    (with-restored-test-machine (m next :image image)
-                     (check-says "after links were changed" m "echo out > /dev/null; ls -d /dev/null /proc/self/comm /sys/kernel; echo runs" (nl "/dev/null" "/proc/self/comm" "/sys/kernel" "runs")))
+                     (check-says "after links were changed" m "/bin/busybox grep ' 9p ' /proc/mounts; echo out > /dev/null; ls -d /dev/null /proc/self/comm /sys/kernel; echo runs" (nl "/dev/null" "/proc/self/comm" "/sys/kernel" "runs")))
                 (snapshot-close next)))))))))
+
+;; Links in one mount that lead to another, and links that the guest has changed since
+(deftest test-restore-finds-all-mounts "lifecycle"
+  (let ((one (temp-dir "linking")) (two (temp-dir "linked")))
+    (sb-posix:symlink "/tmp" (format nil "~a/l" one)) (host-file two "from-two" "2")
+    (with-test-host-dir (first-dir one)
+      (with-test-host-dir (second-dir two)
+        (dolist (image (list nil (small-image (tar-file "etc/passwd" (nl "root:x:0:0:root:/:/bin/sh") #o644) (tar-dir "real/" #o755) (tar-dir "cache/" #o755) (tar-symlink "data" "/real"))))
+          (let ((mounts (list (make-mount :path "/a" :fs first-dir) (make-mount :path "/a/l/m" :fs second-dir) (make-mount :path "/data/m" :fs second-dir)))
+                (boot (and image (list :image image :user "root"))) (as (if image "in an image" "in the kernel's own files")))
+            (let ((s (let ((m (apply #'boot-machine :mounts mounts boot)))
+                       (unwind-protect
+                            (progn (output m "ls /tmp/m > /tmp/seen")
+                                   (when image
+                                     (output m "rm /data; /bin/busybox ln -s /cache /data; mkdir -p /cache/m; /bin/busybox mount -t tmpfs tmpfs /cache/m; echo own > /cache/m/file"))
+                                   (check (format nil "~a: the saved machine" as) (string= (output m "cat /tmp/seen") (nl "from-two")))
+                                   (machine-snapshot m))
+                         (machine-close m)))))
+              (unwind-protect
+                   (progn
+                     (let ((m (apply #'restore-test-machine s boot)))
+                       (unwind-protect (progn (check (format nil "~a: no mount is left" as) (string= (output m "while read -r a b c d; do [ $c != 9p ] || echo $b; done < /proc/mounts; ls /tmp/m") ""))
+                                              (when image (check "and the guest's own is not taken" (string= (output m "cat /cache/m/file") (nl "own")))))
+                         (machine-close m)))
+                     (let ((m (apply #'restore-test-machine s :mounts (butlast mounts) boot)))
+                       (unwind-protect (check (format nil "~a: the same mounts again" as) (string= (output m "ls /tmp/m") (nl "from-two")))
+                         (machine-close m))))
+                (snapshot-close s)))))))))
 
 (deftest test-image-files-that-are-refused "container"
   (let* ((whole (octets-of-file (small-image))) (dir (temp-dir "refused")) (path (format nil "~a/an,image:rw" dir)) (size nil))

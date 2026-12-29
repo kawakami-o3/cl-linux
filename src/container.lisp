@@ -175,23 +175,33 @@ set -- \"$1$at/${2##*/}\"
   (let ((named (and (machine-image-config m) (image-config-stop-signal (machine-image-config m)))))
     (if (member named *passed-on-signals*) named +sigterm+)))
 
+(defparameter +kill-image-programs+
+  "killall=$1 root=$2
+shift 2
+\"$killall\" \"$root\" || exit
+[ $# -gt 0 ] || exit 0
+enters() { name= && read -r name < \"/proc/$1/comm\" && [ \"$name\" = enter ]; } 2>/dev/null
+for p do if enters $p; then kill -9 $p; fi; done
+for p do while enters $p; do sleep 0.01; done; done
+exec \"$killall\" \"$root\""
+  "Ends all programs of the image whose root is $2. The rest are the processes that stand in for those Cmds started (enter): the image's
+   init may not have been asked for one of them yet. Without its stand-in it ends, but not what it has started by then: hence the second
+   time.")
+
 (defun machine-kill-image-programs (m &key timeout)
   "End every program that runs in m's container image with SIGKILL, as the end of a docker container's first process ends the others: those
    of Cmds whose cmd-start returned before, and those that programs started and left behind. Host programs of the image end too; a
-   guest-fs does not. Nothing on a machine without such an image. deadline-exceeded if it is not done in timeout seconds."
+   guest-fs does not. One that is started meanwhile may end or not. Nothing on a machine without such an image. deadline-exceeded if it is
+   not done in timeout seconds."
   (check-live m)
   (when (machine-image-config m)
     (let ((deadline (deadline-from timeout))
-          (started (sb-thread:with-mutex ((machine-image-programs-lock m)) (copy-list (machine-image-programs m)))))
+          (started (sb-thread:with-mutex ((machine-image-programs-lock m)) (remove-if #'sp-finished (machine-image-programs m)))))
       (install-guest-end m deadline)
-      (prepare-guest m "kill the image's programs" (list +guest-kill-all+ +image-root+) :deadline deadline)
-      ;; The image's init may not have been asked yet for one that was just started: its stand-in is ended too
-      (dolist (p started)
-        (handler-case (session-signal p (signal-name +sigkill+))
-          (error (e)
-            ;; One that ends takes no signal; one that does not end is a failure
-            (unless (wait-done p (remaining deadline))
-              (error 'deadline-exceeded :message (format nil "linux: kill the image's programs: ~a" e) :cause e)))))))
+      (prepare-guest m "kill the image's programs"
+                     (list* "sh" "-c" +kill-image-programs+ "sh" +guest-kill-all+ +image-root+
+                            (loop for p in started collect (princ-to-string (sp-pid p))))
+                     :deadline deadline)))
   nil)
 
 ;;; ---- Health checks (go-linux's ready.go) ----
@@ -210,8 +220,8 @@ set -- \"$1$at/${2##*/}\"
 (defun machine-wait-healthy (m &key timeout)
   "Wait until the health check of m's container image succeeds: it is run again and again, as a program of the image, until it exits with
    code 0. True then. Past timeout (seconds; without one the wait has no end), deadline-exceeded, whose cause is the last failure. The
-   times that the image names for docker's own checking are not kept to. no-health-check if the image has none, and a linux-error if the
-   check cannot be run: a program or a user that is not there (exit codes 127 and 126)."
+   times that the image names for docker's own checking are not kept to; the machine's exec-timeout ends one try. no-health-check if the image has none, and a linux-error if the
+   check cannot be run: a program or a user that is not there. Exit codes 127 and 126 say so, which a check should not use otherwise."
   (check-live m)
   (let ((args (health-command m)) (deadline (deadline-from timeout)) (last nil))
     (flet ((late (cause)
@@ -225,10 +235,10 @@ set -- \"$1$at/${2##*/}\"
           (handler-case (progn (cmd-run c :timeout (remaining deadline)) (return t))
             (exit-error (e)
               (when (member (exit-error-code e) '(126 127))
-                (error 'linux-error :message (format nil "linux: the image's health check cannot be run: ~a"
-                                                     (string-right-trim '(#\Newline) (obuf-string said)))
+                (error 'linux-error :message (format nil "linux: the image's health check cannot be run: ~a~@[: ~a~]" e
+                                                     (let ((why (string-right-trim '(#\Newline) (obuf-string said)))) (and (string/= why "") why)))
                                     :cause e))
               (setf last e))
-            (deadline-exceeded (e) (if (past-p deadline) (late (or last e)) (error e)))))
+            (deadline-exceeded (e) (if (past-p deadline) (late (or last e)) (setf last e)))))
         (when (past-p deadline) (late last))
         (sleep (min *ready-retry* (or (remaining deadline) *ready-retry*)))))))
