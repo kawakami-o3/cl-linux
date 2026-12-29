@@ -176,7 +176,6 @@
       (list (disk-size d) (hex-digest (sb-md5:md5sum-sequence head))))))
 
 (defun check-saveable ()
-  (when (some #'disk-config *disks*) (lerror "linux: a machine on a container's image cannot be saved yet"))
   (when (or (> (length *disks*) 1) (some #'disk-writable *disks*))
     (lerror "linux: a machine with a writable disk, or several, cannot be saved: the snapshot would not fit what is on them later")))
 
@@ -258,7 +257,7 @@
    can be restored from a snapshot, one after another: as with new-machine, another machine, the saved one too, has to be
    closed first. The options are new-machine's, and none is taken over from the saved machine: image has to be the
    one it had (its size and first 64 KiB are compared); memory-bytes can be left out; network can be given only if it had one, and
-   without it nothing is reached; jit need not be the same. With mounts or programs, or if the saved machine had some, this waits
+   without it nothing is reached; jit need not be the same. With mounts or programs, or if the saved machine had some, or on a container's image, this waits
    for the guest to take the saved machine's away and to have these. A host program that ran when the snapshot was taken ends with
    exit code 126 here."
   (check-type snapshot snapshot)
@@ -273,11 +272,13 @@
                                  snapshot)))
     (preparing-machine (m)
       (let ((deadline (deadline-from +prepare-timeout+)) (old (snapshot-programs snapshot)))
-        (detach-mounts m (snapshot-mounts snapshot) deadline)
+        ;; An image's programs need it, and the one that was saved can be of another version
+        (when (machine-image-config m) (install-guest-end m deadline))
+        (detach-mounts m (snapshot-mounts snapshot) mounts deadline)
         ;; Twice: they can lie under one of the mounts, or in the file system it brings
         (remove-programs m old programs deadline)
         (when mounts
           (mount-all m mounts deadline)
           (remove-programs m old programs deadline))
-        (when (and old (null programs)) (remove-guest-end m deadline))
+        (when (and old (null programs) (null (machine-image-config m))) (remove-guest-end m deadline))
         (install-programs m programs max-host-programs deadline)))))

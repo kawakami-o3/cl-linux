@@ -20,6 +20,7 @@
 (defun lerror (fmt &rest args) (error 'linux-error :message (apply #'format nil fmt args)))
 
 (define-condition machine-stopped (linux-error) ())
+(defparameter *ready-retry* 0.05 "Seconds that waits for a program of the guest pause between two tries.")
 (define-condition deadline-exceeded (linux-error) () (:default-initargs :message "context deadline exceeded"))
 
 (define-condition exit-error (linux-error)
@@ -128,20 +129,23 @@
 
 ;;; ---- Deadlines ----
 
-(defun deadline-from (timeout) (and timeout (+ (now-seconds) timeout)))
+(defun deadline-from (timeout) (and timeout (+ (now-seconds) (min timeout +longest-timeout+))))
 (defun earlier (a b) (cond ((null a) b) ((null b) a) (t (min a b))))
 (defun remaining (deadline) (and deadline (max 0 (- deadline (now-seconds)))))
 (defun past-p (deadline) (and deadline (>= (now-seconds) deadline)))
 
 (defmacro with-deadline-action ((deadline fired) action &body body)
-  "Run action in another thread when deadline is reached (only during body). fired names a place that becomes
-   true then."
-  (let ((timer (gensym "TIMER")) (d (gensym "D")))
-    `(let* ((,d ,deadline) (,fired nil)
-            (,timer (when ,d (sb-ext:make-timer (lambda () (setf ,fired t) ,action) :thread t))))
-       (when ,timer (sb-ext:schedule-timer ,timer (remaining ,d)))
-       (unwind-protect (progn ,@body)
-         (when ,timer (sb-ext:unschedule-timer ,timer))))))
+  "Run body, and action in another thread if deadline is reached before body is done: one or the other. fired is true in body from
+   then on, and a body that returns nevertheless is too late: deadline-exceeded, as action has undone what it returns."
+  (let ((timer (gensym "TIMER")) (d (gensym "D")) (state (gensym "STATE")))
+    `(let* ((,d ,deadline) (,state (list nil)) ; whichever comes first: :fired or :done
+            (,timer (when ,d (sb-ext:make-timer (lambda () (unless (sb-ext:compare-and-swap (car ,state) nil :fired) ,action)) :thread t))))
+       (symbol-macrolet ((,fired (eq (car ,state) :fired)))
+         (when ,timer (sb-ext:schedule-timer ,timer (remaining ,d)))
+         (unwind-protect (multiple-value-prog1 (progn ,@body)
+                           (when (sb-ext:compare-and-swap (car ,state) nil :done) (error 'deadline-exceeded)))
+           (sb-ext:compare-and-swap (car ,state) nil :done)
+           (when ,timer (sb-ext:unschedule-timer ,timer)))))))
 
 ;;; ---- Byte pipes (Cmd's StdinPipe / StdoutPipe / StderrPipe) ----
 ;;; A replacement for Go's io.Pipe. The writer can buffer up to +pipe-capacity+; beyond that it waits for the
@@ -243,6 +247,8 @@
 (defstruct (machine (:constructor %make-machine))
   env work-dir user exec-timeout max-output net
   image-config           ; of a machine on a container's image (container.lisp)
+  ;; The sessions of the programs Cmds started in the image, for machine-kill-image-programs; those that ended are let go now and then
+  (image-programs nil) (image-programs-lock (sb-thread:make-mutex :name "image's programs"))
   (ended nil)            ; how it ended after stopping (a copy of *result*)
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
@@ -550,7 +556,10 @@
   (let ((m (cmd-machine c)))
     (unless (cmd-args c) (lerror "linux: no program to run"))
     (when (machine-image-config m)
-      (return-from %cmd-start (cmd-start-session c (image-program m c) nil "/" "root" (session-terminal c) deadline)))
+      (cmd-start-session c (image-program m c) nil "/" "root" (session-terminal c) deadline)
+      (sb-thread:with-mutex ((machine-image-programs-lock m))
+        (setf (machine-image-programs m) (cons (cmd-process c) (delete-if #'sp-finished (machine-image-programs m)))))
+      (return-from %cmd-start c))
     (cmd-start-session c (cmd-args c) (append (machine-env m) (cmd-env c))
                        (or (cmd-dir c) (machine-work-dir m)) (or (cmd-user c) (machine-user m))
                        (session-terminal c) deadline)))
@@ -654,10 +663,10 @@
     nil))
 
 (defun cmd-stop (c &key timeout)
-  "Same as docker stop: send SIGTERM and wait for the end; SIGKILL when timeout is reached. Returns the same
-   as Wait."
+  "Same as docker stop: send SIGTERM, or the stop signal of the machine's container image, and wait for the end;
+   SIGKILL when timeout is reached. Returns the same as Wait."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
-  (cmd-signal c +sigterm+)
+  (cmd-signal c (stop-signal (cmd-machine c)))
   (unless (wait-done (cmd-process c) timeout)
     (cmd-signal c +sigkill+))
   (%cmd-wait c nil))
@@ -764,6 +773,7 @@ up || { rm -f /run/kw-net.msg; /usr/lib/kw/net background; up; } || { echo 'no D
 (defparameter +guest-copy+ "/usr/lib/go-linux/copy")
 (defparameter +guest-enter+ "/usr/lib/go-linux/enter")
 (defparameter +guest-init+ "/usr/lib/go-linux/init")
+(defparameter +guest-kill-all+ "/usr/lib/go-linux/killall")
 (defparameter +guest-magic+ (format nil "~cgo-linux-program~%" (code-char 127)))
 (defconstant +copy-errno-base+ 64)
 (defconstant +copy-without-errno+ 255)
@@ -809,7 +819,7 @@ cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy
       (handler-case
           (run-system m (list "sh" "-c" +install-guest-end+ "sh" +guest-end+ +guest-end-rule+ (guest-end-registration))
                       :stdin (guest-end-bytes) :deadline deadline)
-        (machine-stopped (e) (error e))
+        ((or machine-stopped deadline-exceeded) (e) (error e))
         (error (e) (error 'linux-error :message (format nil "linux: install the guest's end: ~a" e) :cause e)))
       (setf (machine-guest-done m) t))))
 

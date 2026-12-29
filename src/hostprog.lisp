@@ -919,12 +919,13 @@
 
 (defun remove-programs (m paths programs deadline)
   "Take the programs at paths away, those of the machine that m was restored from, but for those programs, m's own, will
-   replace, and those where the guest has put something else since."
+   replace, and those where the guest has put something else since. One whose directory the path does not lead to any more, as a link was
+   changed or lay in a mount, stays: it runs nothing."
   (dolist (path paths)
     (unless (assoc path programs :test #'string=)
       ;; A file: the guest may have put a pipe there, which nobody writes
       (prepare-guest m (format nil "remove the saved program ~a" path)
-                     (list "sh" "-c" "[ -f \"$1\" ] && cmp -s \"$1\" - && rm -f \"$1\"" "sh" path)
+                     (program-command m "[ -f \"$1\" ] && cmp -s \"$1\" - && rm -f \"$1\"" path)
                      :stdin (program-file path) :deadline deadline :may-fail t))))
 
 (defun remove-guest-end (m deadline)
@@ -946,7 +947,7 @@
     (serve-host-programs m)
     (loop for (path) in programs
           ;; The path is removed first: writing through a symbolic link there would replace the file it points to.
-          do (prepare-guest m (format nil "program ~a" path) (install-program-command m path)
+          do (prepare-guest m (format nil "program ~a" path) (program-command m +install-program+ path)
                             :stdin (program-file path) :deadline deadline))))
 
 (defun serve-host-programs (m)

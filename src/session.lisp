@@ -228,9 +228,11 @@
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).
    nil on timeout."
-  (when (sb-thread:wait-on-semaphore (sp-done p) :timeout timeout)
-    (sb-thread:signal-semaphore (sp-done p))
-    t))
+  ;; Looked at first: while another thread that waits has the semaphore, it seems not to be done
+  (or (sp-finished p)
+      (when (wait-semaphore (sp-done p) timeout)
+        (sb-thread:signal-semaphore (sp-done p))
+        t)))
 
 (defun session-wait (p &key timeout)
   "Wait for the program to end and return (:signaled boolean :code number). If the session broke, signal that

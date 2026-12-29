@@ -1032,7 +1032,7 @@
   (let ((first (make-task :id 0)))
     (spawn-task first (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned")))
     (if timeout
-        (sb-thread:wait-on-semaphore *done* :timeout timeout)
+        (wait-semaphore *done* timeout)
         (sb-thread:wait-on-semaphore *done*))
     *result*))
 ;;; ---- Observation ----
