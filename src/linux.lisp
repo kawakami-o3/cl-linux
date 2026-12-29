@@ -242,6 +242,7 @@
 
 (defstruct (machine (:constructor %make-machine))
   env work-dir user exec-timeout max-output net
+  image-config           ; of a machine on a container's image (container.lisp)
   (ended nil)            ; how it ended after stopping (a copy of *result*)
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
@@ -290,6 +291,9 @@
 
 (defvar *wait-for-network* t "Whether new-machine waits for the guest's network; run-console does so itself, beside the terminal")
 
+(defconstant +prepare-timeout+ 120
+  "Seconds the guest gets to boot and mount the machine's file systems (go-linux's prepareTimeout).")
+
 (defmacro preparing-machine ((m) &body body)
   "Run body, what the started machine m needs before its user has it, and return m. If it fails m is closed, and the
    condition is a linux-error. Not with *machine-lock* held, which closing takes. m is closed once the failure has unwound,
@@ -308,7 +312,10 @@
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
                       randomize-addresses mounts programs max-host-programs network console (wasm (default-wasm)) cache jit)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
-   same as go-linux's New). image is an image path or the result of open-image-file. env, work-dir and user
+   same as go-linux's New). image is an image path or the result of open-image-file. On a container's image programs run in the
+   image's root, which this waits for, as user, in the directory and with the environment that the image names, under env, work-dir
+   and user; paths of mounts, programs and files are the image's; a program or a user that is not there is exit code 127
+   or 126, with the reason on standard error. env, work-dir and user
    are program defaults (go-linux's ProcessConfig), exec-timeout (seconds), max-exec-output-bytes and
    max-host-programs (how many processes may run a host program at once; nil is 32) are Limits. programs is a
    list of make-program, put in place once the guest has booted and mounted the mounts. mounts is a list of
@@ -329,6 +336,8 @@
                                randomize-addresses console wasm cache jit network)))
     (preparing-machine (m)
       (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
+      ;; After the network, whose name servers it has, and before what lies in it
+      (enter-image m (deadline-from +prepare-timeout+))
       (mount-all m mounts)
       (install-programs m programs max-host-programs))))
 
@@ -351,8 +360,9 @@
         (lerror "linux: kernel: MemoryBytes ~d is below the kernel image size ~d" size min))
       (setf *ram-bytes* (* 65536 (ceiling size 65536))))
     (if image
-        (let ((path (if (image-file-p image) (image-file-path image) (namestring image))))
-          (handler-case (attach-disks path)
+        ;; An image-file is one file, whatever its name
+        (let ((disks (if (image-file-p image) (list (cons (image-file-path image) nil)) (namestring image))))
+          (handler-case (attach-disks disks)
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))
     (when snapshot (check-snapshot-fits snapshot))
@@ -364,7 +374,8 @@
     (when snapshot (place-snapshot snapshot))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
-                            :max-output max-exec-output-bytes :net *net*)))
+                            :max-output max-exec-output-bytes :net *net*
+                            :image-config (and (plusp (length *disks*)) (disk-config (aref *disks* 0))))))
       ;; First: if it cannot be started, there is no machine that would seem to run
       (when *net* (start-network m *net*))
       (setf *current-machine* m)
@@ -537,6 +548,8 @@
   (when (cmd-started c) (lerror "linux: Cmd already started"))
   (let ((m (cmd-machine c)))
     (unless (cmd-args c) (lerror "linux: no program to run"))
+    (when (machine-image-config m)
+      (return-from %cmd-start (cmd-start-session c (image-program m c) nil "/" "root" (session-terminal c) deadline)))
     (cmd-start-session c (cmd-args c) (append (machine-env m) (cmd-env c))
                        (or (cmd-dir c) (machine-work-dir m)) (or (cmd-user c) (machine-user m))
                        (session-terminal c) deadline)))
@@ -748,6 +761,8 @@ up || { rm -f /run/kw-net.msg; /usr/lib/kw/net background; up; } || { echo 'no D
 (defparameter +guest-end+ "/usr/lib/go-linux/hostprog")
 (defparameter +guest-end-rule+ "go-linux")
 (defparameter +guest-copy+ "/usr/lib/go-linux/copy")
+(defparameter +guest-enter+ "/usr/lib/go-linux/enter")
+(defparameter +guest-init+ "/usr/lib/go-linux/init")
 (defparameter +guest-magic+ (format nil "~cgo-linux-program~%" (code-char 127)))
 (defconstant +copy-errno-base+ 64)
 (defconstant +copy-without-errno+ 255)
@@ -820,7 +835,7 @@ cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy
   (let ((deadline (deadline-from timeout)))
     (install-guest-end m deadline)
     (let* ((stderr (make-obuf))
-           (args (list +guest-copy+ "" way name))
+           (args (list +guest-copy+ (machine-root m) way name))
            (c (%make-cmd :machine m :args args :stdin in :stdout out :stderr (obuf-sink stderr))))
       (cmd-start-session c args nil "/" "root" nil deadline)
       (handler-case (%cmd-wait c deadline)

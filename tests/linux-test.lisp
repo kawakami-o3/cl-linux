@@ -2872,6 +2872,278 @@ echo summary: $(stat -c '%h' . many links/first links/elsewhere/second empty) $(
                              (list (cons "security.capability" (coerce '(1 0 0 2 0 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 'octets)) (cons "user.note" (utf8 "a note")))))))
           (check "nothing is said against it" (string= (output m "dmesg | grep -i 'erofs.*\\(err\\|corrupt\\|bogus\\)' || echo quiet") (nl "quiet"))))))))
 
+;;; ---- container.lisp: machines on containers' images (go-linux's oci/machine_test.go and image_test.go) ----
+
+(defvar *busybox* nil)
+(defun busybox ()
+  "The kernel's own BusyBox, which needs no other file."
+  (or *busybox*
+      (setf *busybox* (with-test-machine (m) (te-content (first (tar-read (machine-copy-from m "/run/kw-lower/bin/busybox"))))))))
+
+(defun tools ()
+  (list* (tar-dir "bin/" #o755) (tar-file "bin/busybox" (busybox) #o755)
+         (loop for name in '("sh" "cat" "ls" "id" "env" "pwd" "echo" "stat" "readlink" "sleep" "true" "touch" "nc" "tr" "stty" "nslookup" "hostname"
+                             "mkdir" "rm" "wget" "sort")
+               collect (tar-symlink (format nil "bin/~a" name) "busybox"))))
+
+(defun owned (e uid gid) (setf (te-uid e) uid (te-gid e) gid) e)
+(defun xattrs (e &rest names-and-values) (setf (te-xattrs e) (loop for (n v) on names-and-values by #'cddr collect (cons n (if (stringp v) (utf8 v) v)))) e)
+
+(defun image-of (config &rest layers)
+  "The path of a new container's image of layers, lists of tar entries."
+  (let ((path (format nil "~a/image" (temp-dir "container"))) (n (length *temp-dirs*)))
+    (write-image-file path config (map 'octets (lambda (i) (ldb (byte 8 (* 8 (mod i 4))) n)) (loop for i below 16 collect i))
+                      (lambda (lay) (dolist (l layers) (funcall lay (octets-source (tar-write l))))))
+    path))
+
+(defvar *test-image* nil)
+(defun test-image ()
+  (or *test-image*
+      (setf *test-image*
+            (image-of (make-image-config :user "app" :env '("GREETING=hello" "PATH=/bin" "SHARED=image") :entrypoint '("/bin/sh" "-c")
+                                         :cmd '("echo default arguments") :directory "/work/made")
+                      (append (tools)
+                              (list (tar-dir "etc/" #o755)
+                                    (tar-file "etc/passwd" (nl "root:x:0:0:root:/root:/bin/sh" "app:x:1000:1000:app:/home/app:/bin/sh"
+                                                               "4242:x:7:7:named like a number:/:/bin/sh") #o644)
+                                    (tar-file "etc/group" (nl "root:x:0:" "app:x:1000:" "extra:x:2000:app,other" "staff:x:50:") #o644)
+                                    (owned (tar-dir "home/app/" #o750) 1000 1000)
+                                    (tar-file "data/keep" (nl "from the first layer") #o644) (tar-file "data/replaced" (nl "old") #o644)
+                                    (tar-file "data/removed" (nl "gone") #o644) (tar-file "data/dir/inside" (nl "x") #o644)
+                                    (tar-file "emptied/old1" (nl "x") #o644) (tar-file "emptied/sub/old2" (nl "x") #o644)
+                                    (tar-symlink "link" "data") (tar-hardlink "data/second-name" "data/keep")
+                                    (tar-file "secret" (nl "for root") #o600)))
+                      (list (tar-file "data/replaced" (nl "new") #o644) (tar-file "data/.wh.removed" "" #o644)
+                            (tar-file "link/added-through-link" (nl "y") #o644)
+                            (tar-dir "emptied/" #o755) (tar-file "emptied/new" (nl "z") #o644) (tar-file "emptied/.wh..wh..opq" "" #o644)
+                            (tar-file "data/dir/inside/deeper" (nl "now a directory") #o644))))))
+
+(defun small-image (&rest entries) (image-of (make-image-config :env '("PATH=/bin")) (append (tools) entries)))
+
+(defun check-says (what m script want)
+  (let ((got (sh m script))) (check what (or (string= got want) (progn (format t "~&got ~s~%want ~s~%" got want) nil)))))
+
+(deftest test-machine-runs-an-images-programs "container"
+  (let ((config (image-file-config (test-image))))
+    (check "what the image says"
+           (equal (list (image-config-entrypoint config) (image-config-cmd config) (image-config-user config) (image-config-directory config) (image-config-stop-signal config))
+                  '(("/bin/sh" "-c") ("echo default arguments") "app" "/work/made" nil))))
+  (with-test-machine (m :image (test-image))
+    (check-says "the image's user, groups, home, directory, made for it, and environment" m
+                "echo \"$(id -u):$(id -g) $(id -G) $HOME $(pwd) $GREETING $PATH\"; stat -c '%U %a' ."
+                (nl "1000:1000 1000 2000 /home/app /work/made hello /bin" "app 755"))
+    (check-says "the files of its layers, laid over each other" m
+                "cd /; cat data/keep data/replaced data/second-name data/added-through-link data/dir/inside/deeper
+ls data emptied; readlink link; stat -c %h data/keep; cat secret 2>&1 || true"
+                (nl "from the first layer" "new" "from the first layer" "y" "now a directory" "data:" "added-through-link" "dir" "keep" "replaced" "second-name" ""
+                    "emptied:" "new" "data" "2" "cat: can't open 'secret': Permission denied"))
+    (check-says "proc, sys, dev and tmp" m "cat /proc/self/comm; ls -d /sys/kernel /dev/null /tmp; stat -c %a /tmp; echo out > /dev/null"
+                (nl "cat" "/dev/null" "/sys/kernel" "/tmp" "1777"))
+    (check "its own program" (string= (run-to-string (machine-entrypoint m)) (nl "default arguments")))
+    (check "with other arguments" (string= (run-to-string (machine-entrypoint m "echo given $0 $SHARED")) (nl "given /bin/sh image")))
+    (check "machine-run" (string= (machine-run m '("cat") :input "through" :output :string) "through"))
+    (let ((c (machine-command m "sh" "-c" "[ -t 0 ] && [ -t 1 ] && echo \"$(stty size) $TERM\"")))
+      (setf (cmd-terminal c) (make-terminal :rows 40 :cols 132))
+      (check "a terminal" (string= (run-to-string c) (format nil "40 132 xterm-256color~c~%" #\Return)))
+      (setf c (machine-command m "sh" "-c" "echo \"$TERM\"") (cmd-terminal c) (make-terminal :term "vt100"))
+      (check "of a kind" (string= (run-to-string c) (format nil "vt100~c~%" #\Return)))
+      (setf c (machine-command m "sh" "-c" "echo \"$TERM\"") (cmd-terminal c) (make-terminal :term "vt100") (cmd-env c) '("TERM=mine"))
+      (check "or of the Cmd's" (string= (run-to-string c) (format nil "mine~c~%" #\Return))))
+    (check "a machine on an image cannot be saved yet" (search "cannot be saved yet" (princ-to-string (failure (machine-snapshot m)))))))
+
+(deftest test-policy-and-command-override-an-images-configuration "container"
+  (with-test-machine (m :image (test-image) :env '("SHARED=policy" "ADDED=by the policy") :work-dir "/data" :user "root")
+    (let ((show "echo \"$(id -u):$(id -g) $(id -G) $(pwd) $SHARED $ADDED $GREETING $HOME\""))
+      (check-says "under the policy" m show (nl "0:0 0 /data policy by the policy hello /root"))
+      (loop for (user want) in '(("app" "1000:1000 1000 2000 / command by the policy hello /home/app") ("app:staff" "1000:50 50 / command by the policy hello /home/app")
+                                 ("1000:2000" "1000:2000 2000 / command by the policy hello /home/app") ("4242" "7:7 7 / command by the policy hello /")
+                                 ("12345" "12345:0 0 / command by the policy hello /") ("12345:extra" "12345:2000 2000 / command by the policy hello /"))
+            do (let ((c (machine-command m "sh" "-c" show)))
+                 (setf (cmd-user c) user (cmd-dir c) "/" (cmd-env c) '("SHARED=command"))
+                 (check (format nil "as ~a" user) (string= (run-to-string c) (nl want))))))
+    (loop for (what user args code says) in '(("a user the image does not have" "nobody" ("id") 126 "the image has no user nobody")
+                                              ("a group the image does not have" "app:nogroup" ("id") 126 "the image has no group nogroup")
+                                              ("a program the image does not have" nil ("no-such-program") 127 "no-such-program: no such file or directory")
+                                              ("a file that is no program" nil ("/etc/passwd") 126 "/etc/passwd: permission denied"))
+          do (let ((c (apply #'machine-command m args)) (err (make-obuf)))
+               (setf (cmd-user c) user (cmd-stderr c) (obuf-sink err))
+               (let ((e (failure (cmd-run c)))) (check what (and (typep e 'exit-error) (= code (exit-error-code e)) (search says (obuf-string err)))))))
+    (check "a NUL in an argument" (error-is (failure (machine-exec m (list "echo" (format nil "a~cb" (code-char 0))))) :einval))
+    (check "arguments too long" (error-is (failure (machine-exec m (list "echo" (make-string 70000 :initial-element #\a)))) :e2big))))
+
+(deftest test-machines-of-one-image-keep-their-own-changes "container"
+  (with-test-machine (m :image (open-image-file (test-image)) :user "root" :work-dir "/")
+    (check-says "the machine that changes its files" m "echo changed > data/keep && rm data/replaced && mkdir made && echo x > made/file; cat data/keep; ls data made"
+                (nl "changed" "data:" "added-through-link" "dir" "keep" "second-name" "" "made:" "file")))
+  (with-test-machine (m :image (test-image) :user "root" :work-dir "/")
+    (check-says "another machine of the image" m "cat data/keep data/replaced; ls -d made 2>&1 || true"
+                (nl "from the first layer" "new" "ls: made: No such file or directory"))))
+
+(deftest test-image-without-shell-or-users "container"
+  (with-test-machine (m :image (image-of (make-image-config :entrypoint '("/busybox" "echo") :cmd '("from" "the" "image") :user "1234:5678")
+                                         (list (tar-file "busybox" (busybox) #o755))))
+    (check "the image's program" (string= (run-to-string (machine-entrypoint m)) (nl "from the image")))
+    (check "a program of the image"
+           (string= (exec-result-stdout (machine-exec m '("/busybox" "sh" "-c" "/busybox id -u; /busybox id -g; echo \"$HOME $PATH\"; /busybox pwd")))
+                    (nl "1234" "5678" "/ /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "/"))))
+  (with-test-machine (m :image (small-image))
+    (check "an image that names no program" (search "names no program" (princ-to-string (failure (machine-entrypoint m)))))
+    (check "but with arguments there is one" (string= (run-to-string (machine-entrypoint m "echo" "x")) (nl "x"))))
+  (with-test-machine (m)
+    (check "a machine without an image" (search "no container's image" (princ-to-string (failure (machine-entrypoint m "true")))))))
+
+(deftest test-images-processes-are-its-own "container"
+  (with-test-machine (m :image (test-image) :user "root")
+    (let* ((got (sh m "sleep 100 & i=0; until [ \"$(cat /proc/$!/comm)\" = sleep ]; do i=$((i+1)); [ $i -lt 5000 ] || exit 3; done
+for p in /proc/[0-9]*; do cat $p/comm; done | sort | tr '\\n' ' '; kill %1
+echo; kill -9 -1 2>/dev/null; echo survived"))
+           (lines (uiop:split-string got :separator '(#\Newline))) (names (remove "" (uiop:split-string (first lines)) :test #'string=)))
+      (check "an image's program sees the image's processes" (and (subsetp names '("init" "sh" "sleep" "cat" "sort" "tr") :test #'string=) (subsetp '("init" "sleep") names :test #'string=)))
+      (check "and signals no others" (equal (rest lines) '("survived" ""))))
+    (check-says "after that" m "echo still running programs" (nl "still running programs"))
+    (check "a program cut short" (typep (failure (machine-exec m '("sh" "-c" "sleep 1000") :timeout 0.5)) 'deadline-exceeded))
+    (dolist (sig '(15 10 12 1 9))
+      (check (format nil "a program that ended by ~a" (signal-string sig))
+             (= sig (exec-result-signal (machine-exec m (list "sh" "-c" (format nil "kill -~d $$" sig)))))))
+    (sh m "(sleep 0.2 &) ; true")
+    (sleep 1)
+    (check "no ended processes stay" (not (search "sleep" (sh m "for p in /proc/[0-9]*; do cat $p/comm; done"))))))
+
+(deftest test-images-program-is-killed-and-signalled "container"
+  (with-test-machine (m :image (test-image) :user "root")
+    (let ((c (machine-command m "sh" "-c" "trap \"\" HUP TERM INT; echo $$ > /tmp/stubborn; echo started; while :; do sleep 1; done")) (out (make-obuf)))
+      (setf (cmd-stdout c) (obuf-sink out))
+      (cmd-start c)
+      (check "a program starts" (wait-until (lambda () (string= (obuf-string out) (nl "started")))))
+      (cmd-signal c +sigterm+)
+      (check-says "a signal it ignores" m "sleep 0.3; kill -0 $(cat /tmp/stubborn) && echo runs" (nl "runs"))
+      (cmd-signal c +sigkill+)
+      (check "it is killed" (let ((e (failure (cmd-wait c :timeout 30)))) (and (typep e 'exit-error) (= +sigkill+ (exit-error-signal e)))))
+      (check "in the image too" (wait-until (lambda () (string= "" (sh m "kill -0 $(cat /tmp/stubborn) 2>/dev/null && echo runs; true"))))))
+    (check "a signal it handles" (result-is (machine-exec m '("sh" "-c" "trap 'echo asked to end; exit 3' TERM; kill -TERM $$; sleep 5")) (nl "asked to end") "" 3))))
+
+(deftest test-images-files-keep-their-attributes "container"
+  ;; CAP_NET_BIND_SERVICE, permitted and effective, in the kernel's form (vfs_cap_data, version 2)
+  (let ((capability (coerce '(1 0 0 2 0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 'octets)))
+    (with-test-machine (m :image (small-image (xattrs (tar-file "noted" "x" #o644) "user.note" "kept" "other.space" "x") (xattrs (tar-dir "labelled/" #o755) "trusted.label" "a directory's")
+                                              (xattrs (tar-file "caps/busybox" (busybox) #o755) "security.capability" capability)) :user "1000")
+      (flet ((attributes (name) (te-xattrs (first (tar-read (machine-copy-from m name))))))
+        (check "attributes" (equalp (list (attributes "/noted") (attributes "/labelled") (attributes "/caps/busybox"))
+                                    (list (list (cons "user.note" (utf8 "kept"))) (list (cons "trusted.label" (utf8 "a directory's"))) (list (cons "security.capability" capability)))))
+        (check "a capability of a file" (not (search "denied" (sh m "/bin/busybox timeout 1 /caps/busybox nc -l -p 80 2>&1; true"))))
+        (check "and without it" (search "denied" (sh m "/bin/busybox timeout 1 /bin/busybox nc -l -p 80 2>&1; true")))
+        (machine-copy-to m "/tmp/in" (tar-write (list (xattrs (tar-file "copied" "y" #o644) "trusted.origin" "the host"))))
+        (check "attributes of a file copied in" (equalp (attributes "/tmp/in/copied") (list (cons "trusted.origin" (utf8 "the host")))))))))
+
+(deftest test-image-without-a-network-finds-its-own-name-and-no-other "container"
+  (with-test-machine (m :image (test-image) :network nil)
+    (let ((t0 (get-internal-real-time)))
+      (check-says "names without a network" m
+                  "name=$(hostname); [ \"$name\" = \"$(cat /etc/hostname)\" ] && while read address known; do [ \"$known\" != \"$name\" ] || echo \"own name at $address\"; done < /etc/hosts
+nslookup nowhere.test > /dev/null 2>&1 || echo \"no such name\""
+                  (nl "own name at 127.0.0.1" "no such name"))
+      (check "at once" (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second))))))
+
+(deftest test-image-with-mounts-programs-and-network "container"
+  (let ((host (temp-dir "shared")))
+    (host-file host "from-host" (nl "the host's file"))
+    (with-loopback-server (port (lambda (s) (read-request s) (respond s (utf8 (nl "over the network")))))
+     (let ((*resolve-host* *example*))
+      (with-test-host-dir (shared host)
+        (with-test-machine (m :image (test-image) :mounts (list (make-mount :path "/data/shared" :fs shared) (make-mount :path "/made/for/it" :fs shared :read-only t))
+                              :programs (list (make-program :path "/bin/hosted"
+                                                            :run (lambda (p)
+                                                                   (let ((f (process-open p "/data/keep")))
+                                                                     (guest-file-write (process-stdout p) (guest-file-read-all f))
+                                                                     (guest-file-close f))
+                                                                   (say p "uid ~d in ~a~%" (process-uid p) (process-dir p))
+                                                                   0)))
+                              :network (make-network :allow '("www.example.com") :connect (lambda (d) (declare (ignore d)) (format nil "127.0.0.1:~d" port))))
+          (check-says "a mount, a host program and the network" m
+                      "cat /data/shared/from-host && echo \"from the image\" > /data/shared/from-guest
+hosted
+wget -T 20 -qO- http://www.example.com/
+[ -s /etc/resolv.conf ] && echo name servers; echo x 2>/dev/null > /made/for/it/y || cat /made/for/it/from-host"
+                      (nl "the host's file" "from the first layer" "uid 1000 in /work/made" "over the network" "name servers" "the host's file"))
+          (check "the file written to the mount" (string= (host-content (format nil "~a/from-guest" host)) (nl "from the image")))))))))
+
+(deftest test-publish-reaches-a-server-of-an-image "container"
+  (with-test-machine (m :image (test-image))
+    (let ((server (machine-entrypoint m "exec nc -lk -p 8080 -e sh -c 'read line; echo \"$(id -un) heard: $line\"'")))
+      (cmd-start server)
+      (machine-wait-for m "tcp" "127.0.0.1:8080" :timeout 60)
+      (with-published-port (p m "tcp" "127.0.0.1:0" "127.0.0.1:8080")
+        (check "the image's server" (equal (host-ask (published-port-port p) "over the published address") (nl "app heard: over the published address"))))
+      (cmd-signal server +sigkill+))))
+
+(deftest test-copy-in-an-image "container"
+  (with-test-machine (m :image (test-image))
+    (machine-copy-to m "/opt/made/here" (tar-write (list (tar-dir "conf/" #o750) (owned (tar-file "conf/app.ini" (nl "key = value") #o640) 1000 1000)
+                                                         (tar-file "conf/run.sh" (nl "#!/bin/sh" "echo ran") #o4755) (tar-symlink "conf/current" "app.ini")
+                                                         (tar-file "../../outside" (nl "stays inside") #o644))))
+    (check "files copied in"
+           (string= (output m "cd /opt/made/here && stat -c '%n %a %u:%g %h' conf conf/app.ini conf/run.sh outside
+readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] || echo absent")
+                    (nl "conf 750 0:0 2" "conf/app.ini 640 1000:1000 1" "conf/run.sh 4755 0:0 1" "outside 644 0:0 1" "app.ini" "key = value" "stays inside" "ran" "absent")))
+    (check "and out" (equal (mapcar #'te-name (tar-read (machine-copy-from m "/data/dir"))) '("dir/" "dir/inside/" "dir/inside/deeper")))))
+
+(deftest test-fs-of-an-image "container"
+  (with-test-machine (m :image (test-image))
+    (with-fs (fs m)
+      (check "a file" (string= (from-utf8 (fs-open-file fs "data/keep")) (nl "from the first layer")))
+      (fs-write-file fs "data/written" (utf8 "w") #o644)
+      (check-says "written" m "cat /data/written; ls -a / | tr '\\n' ' '" (format nil "w. .. bin data dev emptied etc home link proc secret sys tmp work "))
+      (let ((p (guest-fs-process fs)) (open '()))
+        (unwind-protect
+             (check "5000 open files" (progn (dotimes (i 5000 t) (push (process-open p "/etc/passwd") open))))
+          (dolist (f open) (guest-file-close f)))))))
+
+(deftest test-image-whose-links-lead-out "container"
+  ;; The kernel's own file system has these paths too, and must not be changed through them
+  (let ((host (temp-dir "links")) (run (lambda (p) (say p "hosted~%") 0)))
+    (host-file host "from-host" (nl "the host's file"))
+    (with-test-host-dir (shared host)
+      (with-test-machine (m :image (small-image (tar-symlink "data" "/etc") (tar-dir "run/" #o755) (tar-symlink "var/run" "/run") (tar-symlink "sys" "/usr") (tar-symlink "tmp" "/var/tmp")
+                                                (tar-dir "usr/etc/" #o755) (tar-file "usr/etc/passwd" (nl "root:x:0:0:root:/r:/bin/sh" "me:x:5:5::/m:/bin/sh") #o644) (tar-symlink "etc" "usr/etc")
+                                                (tar-symlink "usr/etc/hostname" "/etc/passwd") (tar-symlink "usr/etc/resolv.conf" "../run/nowhere/resolv.conf")
+                                                (tar-symlink "up" "../../../etc/./") (tar-symlink "bin/taken" "/bin/busybox"))
+                            :mounts (list (make-mount :path "/var/run/shared" :fs shared))
+                            :programs (list (make-program :path "/data/evil" :run run) (make-program :path "/up/upper" :run run) (make-program :path "/bin/taken" :run run)))
+        (check-says "programs and mounts are where the image's links lead" m
+                    "/usr/etc/evil; /etc/upper; taken; cat /run/shared/from-host; id -u me; echo still busybox | cat; stat -c %a /var/tmp; ls -d /sys/kernel; readlink /sys || echo no link"
+                    (nl "hosted" "hosted" "hosted" "the host's file" "5" "still busybox" "1777" "/sys/kernel" "no link"))
+        (check "the machine's files are its own" (string= (sh m "[ \"$(cat /etc/hostname)\" = \"$(hostname)\" ] && [ ! -L /etc/hostname ] && echo yes") (nl "yes")))
+        (run-system m '("sh" "-c" "[ ! -e /etc/evil ] && [ ! -e /etc/upper ] && [ ! -e /run/shared ] && grep -q root: /etc/passwd"))
+        (check "the kernel's own files are as they were" t))
+      (let ((why (princ-to-string (failure (with-test-machine (m :image (small-image (tar-symlink "a" "b") (tar-symlink "b" "a")) :mounts (list (make-mount :path "/a/x" :fs shared))))))))
+        (check "a mount through a loop" (search "too many levels" why)))
+      (let ((why (princ-to-string (failure (with-test-machine (m :image (small-image (tar-symlink "a" "/")) :mounts (list (make-mount :path "/a" :fs shared))))))))
+        (check "a mount over the root" (search "cannot replace the root" why))))))
+
+(deftest test-image-files-that-are-refused "container"
+  (let* ((whole (octets-of-file (small-image))) (dir (temp-dir "refused")) (path (format nil "~a/an,image:rw" dir)) (size nil))
+    (flet ((put (octets) (with-open-file (out (native-file path) :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede) (write-sequence octets out)))
+           (why (image) (princ-to-string (failure (with-test-machine (m :image image))))))
+      (put whole)
+      (with-test-machine (m :image (open-image-file path)) (check "an image-file of any name" (string= (sh m "echo ran") (nl "ran"))))
+      (with-open-file (in (native-file path) :element-type '(unsigned-byte 8)) (setf size (erofs-size (sb-sys:fd-stream-fd in))))
+      (check "the lines are behind the file system" (string= (from-utf8 (subseq whole size)) (nl "cl-linux image 1" "env PATH=/bin" "end")))
+      (loop for (what said . octets) in `(("without its lines" "ends early" . ,(subseq whole 0 size)) ("cut short" "ends early" . ,(subseq whole 0 (- size 4096)))
+                                          ("without the last line" "ends early" . ,(subseq whole 0 (- (length whole) 4)))
+                                          ("with more" "not as cl-linux writes it" . ,(concatenate 'octets whole (utf8 "x")))
+                                          ("of another version" "another version" . ,(let ((v (copy-seq whole))) (setf (aref v (+ size 15)) 50) v))
+                                          ("with something else" "not cl-linux's" . ,(let ((v (copy-seq whole))) (setf (aref v size) 0) v)))
+            do (put octets)
+               (check (format nil "an image ~a" what) (search said (why (open-image-file path))))
+               (check (format nil "nor is its configuration read: ~a" what) (search said (princ-to-string (failure (image-file-config (open-image-file path)))))))
+      (let ((good (small-image)))
+        (check "to be written" (search "neither written to" (why (format nil "~a:rw" good))))
+        (check "with another disk" (search "neither written to" (why (format nil "~a,~a" good (temp-file "disk" 4096)))))
+        (check "or behind another" (search "neither written to" (why (format nil "~a,~a" (temp-file "disk" 4096) good))))))
+    (check "a file that is no container's image" (null (image-file-config (temp-file "disk" 4096))))
+    (check "a missing file" (failure (image-file-config "/no/such/image")))))
+
+
 (deftest test-snapshot-files "snapfile"
   (let* ((dir (temp-dir "files")) (file (format nil "~a/a [1]*.snap" dir))
          (jit (and (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") :direct)) (written nil))

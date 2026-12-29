@@ -42,6 +42,11 @@
    #:guest-fs-close
    #:machine-stopped-p #:machine-exec #:machine-command
    #:machine-copy-to #:machine-copy-from #:open-image-file #:image-file
+   ;; Containers' images
+   #:machine-entrypoint #:image-file-config #:image-config #:image-config-entrypoint #:image-config-cmd #:image-config-env
+   #:image-config-directory #:image-config-user #:image-config-ports #:image-config-volumes #:image-config-stop-signal
+   #:image-config-health-test #:image-config-health-interval #:image-config-health-timeout #:image-config-health-start-period
+   #:image-config-health-retries
    #:exec-result #:exec-result-stdout #:exec-result-stderr #:exec-result-exit-code #:exec-result-signal
    ;; Cmd
    #:cmd #:cmd-args #:cmd-env #:cmd-dir #:cmd-user #:cmd-terminal #:cmd-stdin #:cmd-stdout #:cmd-stderr

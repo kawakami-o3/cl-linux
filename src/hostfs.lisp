@@ -786,8 +786,6 @@
    the host before it returns."
   path fs read-only)
 
-(defconstant +prepare-timeout+ 120
-  "Seconds the guest gets to boot and mount the machine's file systems (go-linux's prepareTimeout).")
 (defparameter *mount-helper* "/usr/bin/kwbox"
   "The guest's tool box: kwbox 9p NAME PATH [ro] connects to the host's file server and mounts the export NAME.")
 
@@ -847,5 +845,5 @@
       (loop for (path fs read-only) in mounts
             do (let ((export (p9-server-add server fs :read-only read-only)))
                  (prepare-guest m (format nil "mount ~a" path)
-                                (append (list *mount-helper* "9p" (ex-name export) path) (and read-only '("ro")))
+                                (mount-command m (ex-name export) path read-only)
                                 :deadline deadline))))))

@@ -185,6 +185,25 @@
     (apply-layer fs (octets-source archive))
     (expect "a mark said again costs nothing" (< (- (get-internal-real-time) t0) (* 1 internal-time-units-per-second)) t)))
 
+;;; ---- What an image says of its programs ----
+(let* ((c (make-image-config :entrypoint '("/bin/sh" "") :cmd (list (format nil "two~%lines % and é")) :env '("A=1" "B=") :directory "/a dir" :user "me:us" :ports '("80/tcp") :volumes '("/v")
+                             :stop-signal 2 :health-test '("CMD" "true") :health-interval 30 :health-timeout 3/2 :health-start-period 1/1000000000 :health-retries 3))
+       (text (image-config-text c)))
+  (flet ((lines (&rest lines) (format nil "~{~a~%~}" lines)))
+    (expect "the lines"  text (lines "cl-linux image 1" "entrypoint /bin/sh" "entrypoint " "cmd two%0Alines%20%25%20and%20%C3%A9" "env A=1" "env B=" "dir /a%20dir" "user me:us" "port 80/tcp"
+                                     "volume /v" "stop-signal 2" "health-test CMD" "health-test true" "health-interval 30000000000" "health-timeout 1500000000"
+                                     "health-start-period 1" "health-retries 3" "end"))
+    (expect "read back" (parse-image-config text) c)
+    (expect "nothing said" (parse-image-config (image-config-text (make-image-config))) (make-image-config))
+    (loop for (what . text) in `(("nothing" . "") ("no end" . ,(lines "cl-linux image 1" "cmd a")) ("something behind it" . ,(lines "cl-linux image 1" "end" "cmd a")) ("no last newline" . ,(format nil "cl-linux image 1~%end"))
+                                 ("another version" . ,(lines "cl-linux image 2" "end")) ("an unknown line" . ,(lines "cl-linux image 1" "what x" "end")) ("no value" . ,(lines "cl-linux image 1" "cmd" "end"))
+                                 ("another order" . ,(lines "cl-linux image 1" "env A=1" "cmd a" "end")) ("a directory twice" . ,(lines "cl-linux image 1" "dir /a" "dir /b" "end"))
+                                 ("a bad escape" . ,(lines "cl-linux image 1" "cmd %4" "end")) ("another way to write it" . ,(lines "cl-linux image 1" "cmd %41" "end")) ("a number that is none" . ,(lines "cl-linux image 1" "stop-signal x" "end"))
+                                 ("a NUL" . ,(lines "cl-linux image 1" "cmd %00" "end")) ("no UTF-8" . ,(lines "cl-linux image 1" "cmd %FF" "end")))
+          do (expect (format nil "refused: ~a" what) (handler-case (progn (parse-image-config text) nil) (error () t)) t)))
+  (expect-refusal "a NUL" "a NUL" (check-image-config (make-image-config :user (string (code-char 0)))))
+  (expect-refusal "too long for a program to start" "longer" (check-image-config (make-image-config :env (list (make-string 60000 :initial-element #\a))))))
+
 ;;; ---- The format ----
 (defun dir-of (&rest names-and-nodes)
   (let ((h (make-hash-table :test 'equal))) (loop for (name n) on names-and-nodes by #'cddr do (setf (gethash name h) (list n))) (make-node :mode #o40755 :entries h)))

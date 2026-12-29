@@ -23,7 +23,9 @@
 | `src/netudp.lisp` | The guest's UDP flows, on sockets of the host (go-linux's `internal/netstack`) |
 | `src/netsock.lisp` | What carries those connections on sockets of the host (go-linux's `internal/egress`, `internal/netstack`) |
 | `src/snapshot.lisp` `snapfile.lisp` | Snapshots of a running machine, and their files (go-linux's `snapshot.go`) |
-| `src/erofs.lisp` `rootfs.lisp` | Images made of the layers of containers; nothing uses them yet (go-linux's `internal/erofs`, `internal/rootfs`) |
+| `src/erofs.lisp` `rootfs.lisp` | Images made of the layers of containers (go-linux's `internal/erofs`, `internal/rootfs`) |
+| `src/imagefile.lisp` | The file a container's image is converted to: its file system and what it says of its programs |
+| `src/container.lisp` | Running programs in containers' images (go-linux's `container.go`) |
 | `src/console.lisp` | A program of the guest or the kernel's console on this terminal or the REPL (go-linux's `golinux run -t`, `golinux console`) |
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `docs/` | The guide, the JITs, and this file |
