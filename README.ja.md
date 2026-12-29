@@ -33,10 +33,11 @@
 - ゲストのサーバに Lisp の stream で接続する。そのポートをホストに公開する
 - 許した相手 (名前、番地、port、または Lisp の関数で決める) にだけ、ゲストから外へ通信させる
 - ゲストのシェルやカーネルのコンソールを、手元の端末で使う
+- `docker save` で書き出したコンテナのイメージを、Docker なしで動かす: [ガイド](docs/guide.md#containers-images)
 - 動いているマシンを、プログラムごと保存する。復元は起動よりずっと速く、別のプロセスでもできる
 - ゲストのプログラムを速くする JIT (任意): `:jit t`、または `:jit :direct` (実験的。macOS/arm64 のみ)
 
-まだないもの: Linux ホストでのホストのディレクトリ、OCI イメージ。
+まだないもの: Linux ホストでのホストのディレクトリ、レジストリからのイメージの取得。
 
 ## ドキュメント
 
@@ -78,6 +79,7 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 
 ```lisp
 (ql:quickload :cl-linux)
+(ql:quickload :cl-linux/oci)   ; コンテナのイメージを使うとき。ライブラリが要る (cl-linux だけなら要らない)
 ```
 
 ## ライセンス
