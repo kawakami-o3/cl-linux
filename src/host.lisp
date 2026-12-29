@@ -642,7 +642,9 @@
 (defconstant +enodev+ -19)
 (defconstant +max-disks+ 16 "Number of disks the kernel handles (/dev/wda to /dev/wdp)")
 
-(defstruct disk path fd size writable)
+(defstruct disk
+  path fd size writable
+  config)                               ; of a container's image: what it says of its programs (container.lisp)
 (defvar *disks* (vector) "In the order of the guest's /dev/wda, /dev/wdb, ...")
 
 (defconstant +blk-sector+ 512)
@@ -652,12 +654,16 @@
 (defconstant +eopnotsupp+ -95)
 
 (defun open-disk (path &key writable)
-  (let* ((fd (sb-posix:open path (if writable sb-posix:o-rdwr sb-posix:o-rdonly)))
-         (size (sb-posix:stat-size (sb-posix:fstat fd))))
-    (unless (and (plusp size) (zerop (mod size +blk-sector+)))
-      (sb-posix:close fd)
-      (error "disk ~a: size ~d is not a positive multiple of 512" path size))
-    (make-disk :path path :fd fd :size size :writable writable)))
+  (let ((fd (sb-posix:open path (if writable sb-posix:o-rdwr sb-posix:o-rdonly))) (disk nil))
+    (unwind-protect
+         ;; From the same descriptor, so that all is of one file
+         (multiple-value-bind (config size) (handler-case (read-image-config fd) (error (e) (error "the image ~a: ~a" path e)))
+           ;; Of a container's image the guest sees the file system alone
+           (let ((size (or size (sb-posix:stat-size (sb-posix:fstat fd)))))
+             (unless (and (plusp size) (zerop (mod size +blk-sector+)))
+               (error "disk ~a: size ~d is not a positive multiple of 512" path size))
+             (setf disk (make-disk :path path :fd fd :size size :writable writable :config config))))
+      (unless disk (sb-posix:close fd)))))
 
 (defun parse-disk-spec (spec)
   "Turn the BOOT_DISKS form (comma-separated path[:rw]) into ((path . writable-p) ...). Empty entries or 17 or more disks are an error."
@@ -677,16 +683,19 @@
   (setf *disks* (vector)))
 
 (defun attach-disks (spec)
-  "Open the disks in spec and set *disks*. Previous disks are closed. If any fails to open, close the ones opened and signal an error."
+  "Open the disks in spec (parse-disk-spec's form, or what it returns) and set *disks*. Previous disks are closed. If any fails to open, close the ones opened and signal an error."
   (close-disks)
   (let ((opened nil))
     (handler-case
-        (dolist (e (parse-disk-spec spec))
+        (dolist (e (if (stringp spec) (parse-disk-spec spec) spec))
           (push (open-disk (car e) :writable (cdr e)) opened))
       (error (c)
         (dolist (d opened) (ignore-errors (sb-posix:close (disk-fd d))))
         (error "BOOT_DISKS: ~a" c)))
     (setf opened (nreverse opened))
+    (when (and (some #'disk-config opened) (or (rest opened) (disk-writable (first opened))))
+      (dolist (d opened) (ignore-errors (sb-posix:close (disk-fd d))))
+      (error "a container's image can be neither written to (:rw) nor used with other disks"))
     ;; Attaching the same file twice gives the guest two devices with separate page caches, and one goes stale
     ;; (go-linux too)
     (loop for (a . rest) on opened

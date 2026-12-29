@@ -79,14 +79,14 @@
   (handler-case (sb-posix:lstat native)
     (sb-posix:syscall-error (e) (if (= (sb-posix:syscall-errno e) sb-posix:enoent) nil (error e)))))
 
-(defun file-to-replace (native if-exists)
+(defun file-to-replace (what native if-exists)
   "The file that native names, through symbolic links; an error if it may not be replaced: a link that leads nowhere, a device or
    a pipe is not."
   (cond ((null (path-taken-p native)) native)
-        ((eq if-exists :error) (lerror "linux: write the snapshot: ~a exists" native))
+        ((eq if-exists :error) (lerror "linux: ~a: ~a exists" what native))
         (t (let* ((file (sb-ext:native-namestring (truename (native-file native)))) (there (path-taken-p file)))
              (unless (and there (sb-posix:s-isreg (sb-posix:stat-mode there)))
-               (lerror "linux: write the snapshot: ~a is no regular file" native))
+               (lerror "linux: ~a: ~a is no regular file" what native))
              file))))
 
 (declaim (notinline link-file))         ; the tests make it fail
@@ -95,12 +95,38 @@
   (handler-case (progn (sb-posix:link from to) t)
     (sb-posix:syscall-error () nil)))
 
-(defun move-new-file (from to if-exists)
+(defun move-new-file (what from to if-exists)
   (cond ((eq if-exists :supersede) (sb-posix:rename from to))
         ;; A link is not made over a file that has come to be meanwhile
         ((link-file from to) (ignore-errors (sb-posix:unlink from)))
-        ((path-taken-p to) (lerror "linux: write the snapshot: ~a exists" to))
+        ((path-taken-p to) (lerror "linux: ~a: ~a exists" what to))
         (t (sb-posix:rename from to))))
+
+(defun call-with-new-file (fn what destination if-exists)
+  (let* ((native (file-to-replace what (native-path destination) if-exists)) (fd nil) (stream nil) (moved nil)
+         (directory (subseq native 0 (1+ (or (position #\/ native :from-end t) -1))))
+         (temporary (format nil "~a.cl-linux-~a" directory (random-hex 8))))
+    (unwind-protect
+         (progn
+           ;; An interrupt between the two would leave it open
+           (sb-sys:without-interrupts
+             (setf fd (sb-posix:open temporary (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl) #o600)))
+           (setf stream (sb-sys:make-fd-stream fd :output t :input nil :element-type '(unsigned-byte 8) :buffering :full))
+           (multiple-value-prog1 (funcall fn stream directory)
+             (finish-output stream)
+             ;; Before it gets its name, so that a crash of the system leaves no name without its content
+             (sb-posix:fsync fd)
+             (close stream)
+             (setf fd nil)
+             (move-new-file what temporary native if-exists)
+             (setf moved t)))
+      (when fd (if stream (ignore-errors (close stream :abort t)) (ignore-errors (sb-posix:close fd))))
+      (unless moved (ignore-errors (sb-posix:unlink temporary))))))
+
+(defmacro with-new-file ((stream directory) (what destination if-exists) &body body)
+  "Run body with stream, an output stream of octets to a new file in directory, which has the name destination only once body has
+   returned, and is gone if it does not. Only this user can read it. what says in errors what this is for."
+  `(call-with-new-file (lambda (,stream ,directory) (declare (ignorable ,directory)) ,@body) ,what ,destination ,if-exists))
 
 (defun write-snapshot (snapshot destination &key (if-exists :error))
   "Write snapshot to destination, a file's path (a string is taken literally) or an output stream of octets, for read-snapshot, in
@@ -114,23 +140,7 @@
     (naming-file-errors ("write the snapshot")
       (if (streamp destination)
           (write-snapshot-octets snapshot destination)
-          (let* ((native (file-to-replace (native-path destination) if-exists)) (fd nil) (stream nil) (moved nil)
-                 (temporary (format nil "~a.cl-linux-~a" (subseq native 0 (1+ (or (position #\/ native :from-end t) -1))) (random-hex 8))))
-            (unwind-protect
-                 (progn
-                   ;; An interrupt between the two would leave it open
-                   (sb-sys:without-interrupts
-                     (setf fd (sb-posix:open temporary (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl) #o600)))
-                   (setf stream (sb-sys:make-fd-stream fd :output t :input nil :element-type '(unsigned-byte 8) :buffering :full))
-                   (prog1 (write-snapshot-octets snapshot stream)
-                     ;; Before it gets its name, so that a crash of the system leaves no name without its content
-                     (sb-posix:fsync fd)
-                     (close stream)
-                     (setf fd nil)
-                     (move-new-file temporary native if-exists)
-                     (setf moved t)))
-              (when fd (if stream (ignore-errors (close stream :abort t)) (ignore-errors (sb-posix:close fd))))
-              (unless moved (ignore-errors (sb-posix:unlink temporary)))))))))
+          (with-new-file (stream directory) ("write the snapshot" destination if-exists) (write-snapshot-octets snapshot stream))))))
 
 ;;; ---- Reading ----
 ;;; The checks find a file that is damaged or none of ours. Whoever makes one on purpose chooses the kernel's memory, and with
@@ -144,19 +154,19 @@
   (unless (= n (read-sequence buffer stream :end n)) (broken-snapshot "it ends early")))
 
 (defun unescape-path (text)
+  "What escape-path made text of; nil if it did not."
   (let ((octets (make-array (length text) :element-type '(unsigned-byte 8) :fill-pointer 0)))
     (loop with i = 0 while (< i (length text))
           do (if (char= (char text i) #\%)
                  (let ((b (and (<= (+ i 3) (length text)) (parse-integer text :start (1+ i) :end (+ i 3) :radix 16 :junk-allowed t))))
-                   (unless b (broken-snapshot "the path ~a" text))
+                   (unless b (return-from unescape-path nil))
                    (vector-push b octets)
                    (incf i 3))
                  (progn (vector-push (char-code (char text i)) octets) (incf i))))
     (let ((path (handler-case (sb-ext:octets-to-string (coerce octets 'octets) :external-format :utf-8)
                   (error () nil))))
       ;; Only one way to write it
-      (unless (and path (string= (escape-path path) text)) (broken-snapshot "the path ~a" text))
-      path)))
+      (and path (string= (escape-path path) text) path))))
 
 (defun read-snapshot-octets (stream)
   (let ((left +max-snapshot-header+) (line nil))
@@ -182,7 +192,7 @@
                text)
              (paths (name clean)
                (loop for text = (value name) while text
-                     collect (let ((path (unescape-path text)))
+                     collect (let ((path (or (unescape-path text) (broken-snapshot "the path ~a" text))))
                                (unless (equal path (handler-case (funcall clean path) (linux-error () nil))) (broken-snapshot "the ~a ~a" name text))
                                path))))
       ;; Told apart first, before a line of something else is looked for the end of

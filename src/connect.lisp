@@ -163,7 +163,8 @@
    datagrams. Returns a guest-connection (close it when done). The machine needs no network: the connection
    reaches the guest's loopback interface. timeout (seconds) bounds the connecting, not the connection; past it,
    deadline-exceeded. A refusal of the guest's kernel is a linux-error whose cause is the errno
-   (error-is c :econnrefused)."
+   (error-is c :econnrefused). The path of a \"unix\" socket is one of the kernel's own file system, also in a
+   machine on a container's image: a socket of the image is not found by its path there."
   (unless (or (member network *stream-networks* :test #'string=) (member network *datagram-networks* :test #'string=))
     (dial-failed network address (format nil "unknown network ~a" network)))
   (check-live m)
@@ -197,7 +198,8 @@
 (defun machine-wait-for (m network address &key timeout)
   "Wait until a server of the guest takes connections at address: true once a connection as machine-dial makes it
    succeeds. Past timeout (seconds), deadline-exceeded, whose cause is the last failure; a machine that stops,
-   machine-stopped. For datagrams there is nothing to wait for: a datagram socket connects to any address."
+   machine-stopped. For datagrams there is nothing to wait for: a datagram socket connects to any address. Paths
+   are as machine-dial's."
   (let ((deadline (deadline-from timeout)))
     (loop
       (let ((failure (handler-case (progn (close (machine-dial m network address :timeout (remaining deadline))) nil)

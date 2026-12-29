@@ -176,6 +176,7 @@
       (list (disk-size d) (hex-digest (sb-md5:md5sum-sequence head))))))
 
 (defun check-saveable ()
+  (when (some #'disk-config *disks*) (lerror "linux: a machine on a container's image cannot be saved yet"))
   (when (or (> (length *disks*) 1) (some #'disk-writable *disks*))
     (lerror "linux: a machine with a writable disk, or several, cannot be saved: the snapshot would not fit what is on them later")))
 

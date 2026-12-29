@@ -915,7 +915,7 @@
         (when (assoc clean out :test #'string=) (lerror "linux: program path ~s: given twice" clean))
         (push (cons clean p) out)))))
 
-(defparameter +install-program+ "mkdir -p \"$(dirname \"$1\")\" && rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"")
+(defparameter +install-program+ "mkdir -p \"${1%/*}/\" && rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"")
 
 (defun remove-programs (m paths programs deadline)
   "Take the programs at paths away, those of the machine that m was restored from, but for those programs, m's own, will
@@ -946,7 +946,7 @@
     (serve-host-programs m)
     (loop for (path) in programs
           ;; The path is removed first: writing through a symbolic link there would replace the file it points to.
-          do (prepare-guest m (format nil "program ~a" path) (list "sh" "-c" +install-program+ "sh" path)
+          do (prepare-guest m (format nil "program ~a" path) (install-program-command m path)
                             :stdin (program-file path) :deadline deadline))))
 
 (defun serve-host-programs (m)
@@ -1044,6 +1044,7 @@
          ;; secret line besides the name; the file is root's and nobody else may read it.
          (name (format nil "/.go-linux-fs-~a" (random-hex 16)))
          (file (concatenate 'octets (program-file name) (utf8 (format nil "~a~%" (random-hex 32)))))
+         (where (concatenate 'string (machine-root m) name))
          (key (octets-key file))
          (w (make-fs-waiter)))
     (flet ((failed (e)
@@ -1051,7 +1052,7 @@
              (sb-thread:with-mutex ((fs-waiter-lock w))
                (setf (fs-waiter-done w) t)
                (sb-thread:condition-broadcast (fs-waiter-cv w)))
-             (unless (machine-result m) (ignore-errors (run-system m (list "rm" "-f" name))))
+             (unless (machine-result m) (ignore-errors (run-system m (list "rm" "-f" where))))
              (if (typep e '(or machine-stopped deadline-exceeded))
                  (error e)
                  (error 'linux-error :message (format nil "linux: FS: ~a" e) :cause e))))
@@ -1060,11 +1061,11 @@
             (install-guest-end m deadline)
             (serve-host-programs m)
             (sb-thread:with-mutex ((machine-hp-lock m)) (setf (gethash key (machine-fs-waiters m)) w))
-            (run-system m (list "sh" "-c" "umask 077 && rm -f \"$1\" && cat > \"$1\" && chmod 700 \"$1\"" "sh" name)
+            (run-system m (list "sh" "-c" "umask 077 && rm -f \"$1\" && cat > \"$1\" && chmod 700 \"$1\"" "sh" where)
                         :stdin file :deadline deadline)
             (let* ((stderr (make-obuf))
-                   (c (%make-cmd :machine m :args (list name) :stderr (obuf-sink stderr))))
-              (cmd-start-session c (list name) nil "/" "root" nil deadline)
+                   (c (%make-cmd :machine m :args (rooted-command m (list name)) :stderr (obuf-sink stderr))))
+              (cmd-start-session c (cmd-args c) nil "/" "root" nil deadline)
               (let ((exited (spawn (lambda ()
                                      (ignore-errors (%cmd-wait c nil))
                                      (sb-thread:with-mutex ((fs-waiter-lock w))
@@ -1075,7 +1076,7 @@
                         do (timed-wait (fs-waiter-cv w) (fs-waiter-lock w) deadline)))
                 (cond ((fs-waiter-process w)
                        ;; The file is a leftover once the process runs
-                       (ignore-errors (run-system m (list "rm" "-f" name)))
+                       (ignore-errors (run-system m (list "rm" "-f" where)))
                        (%make-guest-fs m (fs-waiter-process w) w exited))
                       ((fs-waiter-exited w)
                        (check-live m)
