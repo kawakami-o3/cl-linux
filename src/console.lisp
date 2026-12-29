@@ -253,7 +253,7 @@
   (unless (stdin-stream-p *standard-input*)
     (error 'linux-error :message "linux: run-console needs this process's own terminal (*standard-input* reads something else): use machine-shell or machine-console-input"))
   ;; Its shell is of the kernel's own file system, not of the image
-  (when (and image (if (image-file-p image) (image-file-config image) (loop for (path) in (parse-disk-spec (namestring image)) thereis (image-file-config path))))
+  (when (and image (container-image-p image))
     (lerror "linux: run-console cannot run a container's image: use machine-shell"))
   (finish-output *standard-output*)
   (let* ((out (make-instance 'fd-octet-stream :fd 1 :direction :output))

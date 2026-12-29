@@ -36,7 +36,7 @@
 		*)	if [ -L \"$1$at/$part\" ]; then
 				links=$((links + 1))
 				[ $links -le 40 ] || { echo \"$2: too many levels of symbolic links\" >&2; return 1; }
-				to=$(readlink \"$1$at/$part\"; echo x)
+				to=$(readlink \"$1$at/$part\" && echo x) || { echo \"$2: the link $part cannot be read\" >&2; return 1; }
 				to=${to%?x}
 				case $to in /*) at=;; esac
 				rest=$to/$rest
@@ -50,6 +50,16 @@
   "resolve ROOT PATH sets at to where PATH leads for a program whose root is ROOT. ROOT with PATH behind it is not that: a link to
    /etc in the image would lead to the /etc of the kernel's own file system.")
 
+(defparameter +place-in-root+
+  (concatenate 'string +resolve-in-root+ "place() {
+	resolve \"$1\" \"$2\" || exit 1
+	case $at/ in /dev/*|/proc/*|/sys/*)
+		[ \"$at\" = \"$2\" ] || { echo \"$2: a link of the image leads to $at\" >&2; exit 1; };;
+	esac
+}
+")
+  "place is resolve for what the machine puts at PATH, a clean path. No link may lead it to the devices, which are the kernel's own.")
+
 (defparameter +enter-root+
   (concatenate 'string +resolve-in-root+ "set -e
 image=$1.image changes=$1.changes
@@ -57,6 +67,8 @@ mkdir -p \"$1\" \"$image\" \"$changes\"
 mount -t erofs -o ro /dev/wda \"$image\"
 mount -t tmpfs -o mode=755,size=80% tmpfs \"$changes\"
 mkdir \"$changes/upper\" \"$changes/work\"
+chown \"$(stat -c %u:%g \"$image\")\" \"$changes/upper\"
+chmod \"$(stat -c %a \"$image\")\" \"$changes/upper\"
 mount -t overlay overlay -o \"lowerdir=$image,upperdir=$changes/upper,workdir=$changes/work\" \"$1\"
 for d in proc sys dev; do
 	if [ -L \"$1/$d\" ] || [ ! -d \"$1/$d\" ]; then rm -f \"$1/$d\"; mkdir \"$1/$d\"; fi
@@ -64,20 +76,26 @@ done
 resolve \"$1\" /tmp
 [ -d \"$1$at\" ] || mkdir -p -m 1777 \"$1$at\"
 resolve \"$1\" /etc
+case $at/ in /dev/*|/proc/*|/sys/*) rm \"$1/etc\"; at=/etc;; esac
+[ ! -L \"$1/etc\" ] || { rm \"$1/etc\"; ln -s \".$at\" \"$1/etc\"; }
 etc=$1$at
 mkdir -p \"$etc\"
 mount -t sysfs sysfs \"$1/sys\"
 mount --rbind /dev \"$1/dev\"
-for f in resolv.conf hosts hostname; do [ ! -L \"$etc/$f\" ] || rm \"$etc/$f\"; done
+for f in resolv.conf hosts hostname; do
+	if [ -L \"$etc/$f\" ] || [ ! -f \"$etc/$f\" ]; then rm -f \"$etc/$f\"; fi
+done
 [ ! -s /etc/resolv.conf ] || cat /etc/resolv.conf > \"$etc/resolv.conf\"
 [ -e \"$etc/hosts\" ] || echo '127.0.0.1 localhost' > \"$etc/hosts\"
 name=$(hostname)
 echo \"$name\" > \"$etc/hostname\"
+[ -z \"$(tail -c 1 \"$etc/hosts\")\" ] || echo >> \"$etc/hosts\"
 echo \"127.0.0.1 $name\" >> \"$etc/hosts\"
 \"$2\" \"$1\"")
   "Makes the image's root, $1: the image, the machine's first disk, under an overlay, with the kernel's file systems and the devices, the
    name servers of the machine's network and the machine's own name, and processes of its own ($2 is the guest end's init, which mounts
-   their /proc). The three files are the machine's: a link of the image there is not followed.")
+   their /proc). The three files are the machine's: what the image has there is replaced unless it is a file. /etc may be a link, but
+   to a place in the image, and relative: init opens files in it from outside the root.")
 
 (defun enter-image (m deadline)
   "Make the root of m's container image, if it has one."
@@ -89,7 +107,7 @@ echo \"127.0.0.1 $name\" >> \"$etc/hosts\"
   "The guest's command that mounts the host's export at path."
   (let ((options (and read-only '("ro"))))
     (if (machine-image-config m)
-        (list* "sh" "-c" (concatenate 'string +resolve-in-root+ "resolve \"$1\" \"$2\" || exit 1
+        (list* "sh" "-c" (concatenate 'string +place-in-root+ "place \"$1\" \"$2\"
 [ -n \"$at\" ] || { echo 'a mount cannot replace the root' >&2; exit 1; }
 at=$1$at helper=$3 name=$4
 shift 4
@@ -101,8 +119,8 @@ exec \"$helper\" 9p \"$name\" \"$at\" \"$@\"")
   "The guest's command that makes the executable file path of its input. The file is replaced, whatever it is, but links to its directory are
    followed."
   (if (machine-image-config m)
-      (list "sh" "-c" (concatenate 'string +resolve-in-root+ "resolve \"$1\" \"$(dirname \"$2\")\" || exit 1
-set -- \"$1$at/$(basename \"$2\")\"
+      (list "sh" "-c" (concatenate 'string +place-in-root+ "place \"$1\" \"${2%/*}\"
+set -- \"$1$at/${2##*/}\"
 " +install-program+)
             "sh" +image-root+ path)
       (list "sh" "-c" +install-program+ "sh" path)))

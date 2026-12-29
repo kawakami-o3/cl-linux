@@ -337,9 +337,10 @@
     (preparing-machine (m)
       (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
       ;; After the network, whose name servers it has, and before what lies in it
-      (enter-image m (deadline-from +prepare-timeout+))
-      (mount-all m mounts)
-      (install-programs m programs max-host-programs))))
+      (let ((deadline (deadline-from +prepare-timeout+)))
+        (enter-image m deadline)
+        (mount-all m mounts deadline)
+        (install-programs m programs max-host-programs deadline)))))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                           randomize-addresses console wasm cache jit network &optional snapshot)
@@ -530,12 +531,12 @@
                  (handler-case (session-start (vsock-conn-ops conn) args :env env :dir dir :user (or user "")
                                               :terminal terminal)
                    (session-too-long ()
-                     (error 'linux-error :message (format nil "linux: cannot run ~s: ~a" (first args) (make-errno :e2big))
+                     (error 'linux-error :message (format nil "linux: cannot run ~s: ~a" (first (cmd-args c)) (make-errno :e2big))
                                          :cause (make-errno :e2big)))
                    (error (e)
                      (cond (fired (error 'deadline-exceeded))
                            ((and (typep e 'session-error) (eq (session-error-kind e) :protocol))
-                            (lerror "linux: cannot run ~s: ~a" (first args) (session-error-message e)))
+                            (lerror "linux: cannot run ~s: ~a" (first (cmd-args c)) (session-error-message e)))
                            ((machine-result m) (error (stopped-condition m)))
                            (t (error e))))))))
         (setf (cmd-process c) p)

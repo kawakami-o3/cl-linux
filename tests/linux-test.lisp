@@ -1,7 +1,7 @@
 ;;;; Tests of the public API: the same checks as go-linux's linux_test.go, cmd_errors_test.go, signal_test.go,
 ;;;; the parts of machine_errors_test.go and image_test.go on the base system, mount_test.go, program_test.go,
-;;;; process_test.go, process_errors_test.go, fs_test.go and fs_links_test.go (no OCI images yet; of snapshots and
-;;;; the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
+;;;; process_test.go, process_errors_test.go, fs_test.go, fs_links_test.go and oci/machine_test.go (of images, snapshots
+;;;; and the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
 ;;;;
 ;;;;   UNKERNEL_WASM=... GO_LINUX_GUEST_END=.../guest.linux-arm64 \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
@@ -2969,7 +2969,8 @@ ls data emptied; readlink link; stat -c %h data/keep; cat secret 2>&1 || true"
                (setf (cmd-user c) user (cmd-stderr c) (obuf-sink err))
                (let ((e (failure (cmd-run c)))) (check what (and (typep e 'exit-error) (= code (exit-error-code e)) (search says (obuf-string err)))))))
     (check "a NUL in an argument" (error-is (failure (machine-exec m (list "echo" (format nil "a~cb" (code-char 0))))) :einval))
-    (check "arguments too long" (error-is (failure (machine-exec m (list "echo" (make-string 70000 :initial-element #\a)))) :e2big))))
+    (let ((e (failure (machine-exec m (list "echo" (make-string 70000 :initial-element #\a))))))
+      (check "arguments too long" (and (error-is e :e2big) (search "cannot run \"echo\"" (princ-to-string e)))))))
 
 (deftest test-machines-of-one-image-keep-their-own-changes "container"
   (with-test-machine (m :image (open-image-file (test-image)) :user "root" :work-dir "/")
@@ -3113,8 +3114,25 @@ readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] ||
                     "/usr/etc/evil; /etc/upper; taken; cat /run/shared/from-host; id -u me; echo still busybox | cat; stat -c %a /var/tmp; ls -d /sys/kernel; readlink /sys || echo no link"
                     (nl "hosted" "hosted" "hosted" "the host's file" "5" "still busybox" "1777" "/sys/kernel" "no link"))
         (check "the machine's files are its own" (string= (sh m "[ \"$(cat /etc/hostname)\" = \"$(hostname)\" ] && [ ! -L /etc/hostname ] && echo yes") (nl "yes")))
-        (run-system m '("sh" "-c" "[ ! -e /etc/evil ] && [ ! -e /etc/upper ] && [ ! -e /run/shared ] && grep -q root: /etc/passwd"))
-        (check "the kernel's own files are as they were" t))
+        (check "the kernel's own files are as they were"
+               (null (failure (run-system m '("sh" "-c" "[ ! -e /etc/evil ] && [ ! -e /etc/upper ] && [ ! -e /run/shared ] && grep -q root: /etc/passwd"))))))
+      ;; What the guest end's init opens in /etc has to be the image's too
+      (dolist (to '("/usr/lib/go-linux" "dev" "/proc/x" "/sys/kernel" "/"))
+        (with-test-machine (m :image (small-image (tar-symlink "etc" to)) :network nil)
+          (check-says (format nil "/etc is a link to ~a" to) m "cat /etc/resolv.conf | sort | head -c 1 | cat > /dev/null; ls /etc/hostname /etc/hosts /etc/resolv.conf; nslookup nowhere.test > /dev/null 2>&1 || echo no such name"
+                      (nl "/etc/hostname" "/etc/hosts" "/etc/resolv.conf" "no such name"))
+          (check "and nothing of it is elsewhere" (null (failure (run-system m '("sh" "-c" "for f in resolv.conf hosts hostname; do [ ! -e /usr/lib/go-linux/$f ] && [ ! -e /dev/$f ] || exit 1; done")))))))
+      (let ((image (small-image (tar-symlink "data" "/dev"))))
+        (check "a program at a link to the devices"
+               (search "leads to /dev" (princ-to-string (failure (with-test-machine (m :image image :programs (list (make-program :path "/data/null" :run run))))))))
+        (check "a mount there" (search "leads to /dev" (princ-to-string (failure (with-test-machine (m :image image :mounts (list (make-mount :path "/data/m" :fs shared)))))))))
+      (with-test-machine (m :image (small-image (owned (tar-dir "./" #o750) 0 5) (make-tar-entry :name "etc/resolv.conf" :typeflag #\6 :mode #o644) (make-tar-entry :name "etc/hostname" :typeflag #\3 :mode #o644 :devmajor 1 :devminor 3)
+                                                (tar-file "etc/hosts" "1.2.3.4 one" #o644))
+                            :programs (list (make-program :path (format nil "/bin/q~%") :run run) (make-program :path "/top" :run run)))
+        (check-says "files that are none are replaced, hosts is added to, and the root's mode kept" m
+                    "[ -f /etc/hostname ] && [ ! -p /etc/resolv.conf ] && echo files; { read a; read b; echo \"$a\"; } < /etc/hosts; stat -c '%a %g' /; q='/bin/q
+'; [ -x \"$q\" ] && [ ! -e /bin/q ] && echo named; /top"
+                    (nl "files" "1.2.3.4 one" "750 5" "named" "hosted")))
       (let ((why (princ-to-string (failure (with-test-machine (m :image (small-image (tar-symlink "a" "b") (tar-symlink "b" "a")) :mounts (list (make-mount :path "/a/x" :fs shared))))))))
         (check "a mount through a loop" (search "too many levels" why)))
       (let ((why (princ-to-string (failure (with-test-machine (m :image (small-image (tar-symlink "a" "/")) :mounts (list (make-mount :path "/a" :fs shared))))))))
@@ -3138,6 +3156,8 @@ readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] ||
                (check (format nil "nor is its configuration read: ~a" what) (search said (princ-to-string (failure (image-file-config (open-image-file path)))))))
       (let ((good (small-image)))
         (check "to be written" (search "neither written to" (why (format nil "~a:rw" good))))
+        (check "told before a console" (and (container-image-p good) (container-image-p (open-image-file good)) (container-image-p (format nil "~a,~a" (temp-file "disk" 4096) good))
+                                            (not (container-image-p (temp-file "disk" 4096))) (not (container-image-p "/a,,/b")) (not (container-image-p ""))))
         (check "with another disk" (search "neither written to" (why (format nil "~a,~a" good (temp-file "disk" 4096)))))
         (check "or behind another" (search "neither written to" (why (format nil "~a,~a" (temp-file "disk" 4096) good))))))
     (check "a file that is no container's image" (null (image-file-config (temp-file "disk" 4096))))

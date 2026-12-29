@@ -201,6 +201,8 @@
                                  ("a bad escape" . ,(lines "cl-linux image 1" "cmd %4" "end")) ("another way to write it" . ,(lines "cl-linux image 1" "cmd %41" "end")) ("a number that is none" . ,(lines "cl-linux image 1" "stop-signal x" "end"))
                                  ("a NUL" . ,(lines "cl-linux image 1" "cmd %00" "end")) ("no UTF-8" . ,(lines "cl-linux image 1" "cmd %FF" "end")))
           do (expect (format nil "refused: ~a" what) (handler-case (progn (parse-image-config text) nil) (error () t)) t)))
+  (expect-refusal "more than can be read again" "takes more" (checked-config-text (make-image-config :ports (loop repeat 170000 collect "80/tcp"))))
+  (expect "a signal that is none" (handler-case (checked-config-text (make-image-config :stop-signal -1)) (error () :refused)) :refused)
   (expect-refusal "a NUL" "a NUL" (check-image-config (make-image-config :user (string (code-char 0)))))
   (expect-refusal "too long for a program to start" "longer" (check-image-config (make-image-config :env (list (make-string 60000 :initial-element #\a))))))
 

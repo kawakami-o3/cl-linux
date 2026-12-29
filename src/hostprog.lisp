@@ -915,7 +915,7 @@
         (when (assoc clean out :test #'string=) (lerror "linux: program path ~s: given twice" clean))
         (push (cons clean p) out)))))
 
-(defparameter +install-program+ "mkdir -p \"$(dirname \"$1\")\" && rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"")
+(defparameter +install-program+ "mkdir -p \"${1%/*}/\" && rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"")
 
 (defun remove-programs (m paths programs deadline)
   "Take the programs at paths away, those of the machine that m was restored from, but for those programs, m's own, will

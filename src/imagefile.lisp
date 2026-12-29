@@ -9,7 +9,7 @@
 ;;;;   end
 ;;;;
 ;;;; The guest sees the file system alone. Its size is what the superblock says, and the lines are looked for there and nowhere
-;;;; else: a guest that writes to a disk cannot make it a container's image.
+;;;; else. (That tells files apart; it is no proof of who wrote one: a guest can make any image of a disk it may write to.)
 (in-package :cl-linux)
 
 (defparameter *image-label* "cl-linux-root")
@@ -85,8 +85,8 @@
 
 (defun image-file-config (image)
   "What the container's image in the file image (a path, or what open-image-file returned) says of its programs, an image-config;
-   nil if it is the image of a file system alone."
-  (let* ((path (if (image-file-p image) (image-file-path image) (native-path image))) (fd nil))
+   nil if it is the image of a file system alone. A path is taken as new-machine takes it, but is one file's."
+  (let* ((path (if (image-file-p image) (image-file-path image) (namestring image))) (fd nil))
     (naming-file-errors ((format nil "the image ~a" path))
       (unwind-protect
            (progn
@@ -94,15 +94,30 @@
              (values (read-image-config fd)))
         (when fd (sb-posix:close fd))))))
 
+(defun checked-config-text (config)
+  "The lines for config, which can be read again."
+  (check-image-config config)
+  (let ((text (image-config-text config)))
+    (when (> (length text) +max-image-config+) (lerror "linux: image: what it says of its programs takes more than ~d octets" +max-image-config+))
+    (parse-image-config text)
+    text))
+
 (defun write-image-file (destination config uuid lay &key (if-exists :error))
   "Make the file of a container's image. lay is called with a function that lays a layer (a source as map-tar's) over those before. uuid,
    16 octets, says which image it is (finish-erofs). The file is there under its name only once it is whole."
-  (check-image-config config)
   (naming-file-errors ("write the image")
+   (let ((text (checked-config-text config)))
     (with-new-file (out directory) ("write the image" destination if-exists)
       (with-erofs-writer (w out directory)
         (let ((fs (make-rootfs w)))
           (funcall lay (lambda (source) (apply-layer fs source)))
           (finish-erofs w (rf-root fs) :label *image-label* :uuid uuid)))
-      (write-sequence (utf8 (image-config-text config)) out)
-      nil)))
+      (write-sequence (utf8 text) out)
+      nil))))
+
+(defun container-image-p (image)
+  "Whether new-machine would run the image it is given as a container's; no if it cannot be read, which new-machine tells."
+  (ignore-errors
+   (if (image-file-p image)
+       (image-file-config image)
+       (loop for (path) in (parse-disk-spec (namestring image)) thereis (image-file-config path)))))
