@@ -220,16 +220,25 @@
                 ((rest ids) (lerror "linux: image: ~a: ~d images start with it" name (length ids)))
                 (t (values (first ids) nil)))))))
 
+(define-condition damaged (linux-error) ((reference-p :initarg :reference-p :reader damaged-reference-p))
+  (:documentation "The file of an image of the cache cannot be used. reference-p: it was asked for by a reference, by which it can be pulled again."))
+
 (defun cached-image (name &key cache-directory)
   "The image that name, a reference, named when it was last pulled, or whose id starts with name (four digits or more). No registry is asked.
    not-cached if the cache does not have it."
-  (let* ((directory (cache-directory cache-directory)) (key (find-name directory name 4)) (file (cached-file directory key)))
-    (flet ((there () (handler-case (sb-posix:stat file) (sb-posix:syscall-error () (not-cached name)))))
-      (there)
-      (unless (converted-p file key)
-        (there)
-        (lerror "linux: image: ~a: its file in the cache is damaged: pull or load it again" name))
-      (handler-case (open-image-file file) (linux-error (e) (there) (error e))))))
+  (find-cached name cache-directory 4))
+
+(defun find-cached (name cache-directory shortest)
+  (let ((directory (cache-directory cache-directory)))
+    (multiple-value-bind (key record) (find-name directory name shortest)
+      (let ((file (cached-file directory key)))
+        (flet ((there () (handler-case (sb-posix:stat file) (sb-posix:syscall-error () (not-cached name)))))
+          (there)
+          (unless (converted-p file key)
+            (there)
+            (error 'damaged :reference-p (and record t)
+                            :message (format nil "linux: image: ~a: its file in the cache is damaged: pull or load it again" name)))
+          (handler-case (open-image-file file) (linux-error (e) (there) (error e))))))))
 
 (defun remove-image (name &key cache-directory)
   "Remove an image from the cache. By a reference: the image's file goes when no other names it. By its id, or twelve digits or more that it

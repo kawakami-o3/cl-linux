@@ -1,0 +1,43 @@
+;;;; The command: programs of a guest, the guest's console, and which function does what.
+(in-package :cl-linux/command)
+
+(defun machine-options (options)
+  (list :image (getf options :image) :memory-bytes (* 1024 1024 (getf options :memory 0)) :network (network options)))
+
+(defun console (argv)
+  (multiple-value-bind (options rest) (read-options argv '(:image :memory :timeout :allow :allow-private))
+    (when rest (usage))
+    (let* ((machine (machine-options options))
+           (why (apply #'run-console :timeout (getf options :timeout) machine)))
+      (case (first why) ((:panic :error) 1) (:timeout 124) (t 0)))))
+
+(defun program (argv)
+  (multiple-value-bind (options program) (read-options argv '(:image :memory :user :timeout :allow :allow-private :terminal))
+    ;; A program run by hand has no time limit: it ends when its user ends it
+    (when (or (null program) (and (getf options :terminal) (getf options :timeout))) (usage))
+    (let ((user (getf options :user)) (machine (machine-options options)))
+      (with-machine (m :image (getf machine :image) :memory-bytes (getf machine :memory-bytes) :network (getf machine :network) :user user)
+        (if (getf options :terminal)
+            (machine-shell m :program program :user user :terminal t)
+            (let ((r (machine-exec m program :timeout (getf options :timeout))))
+              (write-string (exec-result-stdout r))
+              (write-string (exec-result-stderr r) *error-output*)
+              (finish-output) (finish-output *error-output*)
+              (if (plusp (exec-result-signal r))
+                  (+ 128 (exec-result-signal r))
+                  (exec-result-exit-code r))))))))
+
+(defun run (argv)
+  "Do what argv says: the exit code, and whether this process is to end with it at once, as threads may be left that do not end."
+  (let ((image-command (cdr (assoc (first argv) '(("run" . run-image) ("pull" . pull) ("images" . images) ("rmi" . rmi) ("save" . save))
+                                   :test #'equal))))
+    (if image-command
+        (values (call-with-signals (lambda () (funcall image-command (rest argv)))) t)
+        (catch 'leave
+          (handler-case (if (equal (first argv) "console") (console (rest argv)) (program argv))
+            ;; Any error, not only a linux-error: a kernel that is not there is one of files
+            (error (e) (complain e) 1))))))
+
+(defun main (&rest argv)
+  (multiple-value-bind (code at-once) (run argv)
+    (uiop:quit code (not at-once))))

@@ -42,6 +42,7 @@ Not yet: host directories on Linux hosts.
 ## Documentation
 
 - [Guide](docs/guide.md): each of the above, with examples
+- [The command `cl-linux`](docs/command.md): programs and containers' images from a shell
 - [JITs](docs/jit.md): which one to choose, and how fast they are
 - [Two Lisps, one factorial](examples/two-lisps/README.md): an example, with another Lisp in the guest
 - [Development](docs/development.md): the source's layout, tests, benchmarks
@@ -68,6 +69,7 @@ UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # a shell of the guest on this terminal
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # the kernel's console; Ctrl-] leaves
+cl-linux run -it alpine:3.22   # a container's image; with UNKERNEL_WASM and GO_LINUX_GUEST_END set
 ```
 
 With Quicklisp (in `local-projects`):

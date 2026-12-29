@@ -1,94 +1,22 @@
 #!/bin/sh
 #|-*- mode:lisp -*-|#
 #|
-exec ros -Q -- $0 "$@"
+# Closed ones would be given to the next files that are opened: a guest would read or write those
+( : 3<&0 ) 2>/dev/null || exec </dev/null
+( : 3>&1 ) 2>/dev/null || exec >/dev/null
+( : 3>&2 ) 2>/dev/null || exec 2>/dev/null
+exec ros -Q -- "$0" "$@"
 |#
-;;;; cl-linux: start a machine, run one program, and return its output and exit code.
-;;;;   cl-linux [--image PATH] [--memory MIB] [--allow HOST]... [--allow-private HOST]... [--user USER] [--timeout SECONDS] [-t]
-;;;;            [--] PROGRAM [ARG...]
-;;;;   cl-linux console [--image PATH] [--memory MIB] [--allow HOST]... [--allow-private HOST]... [--timeout SECONDS]
-;;;; --allow lets the guest reach a host: example.com, '*.example.com', example.com:443, 203.0.113.0/24, or '*' for any (without
-;;;; it, the guest has no network). Hosts of internal networks, and this one, take --allow-private.
-;;;; -t gives the program a terminal and this terminal's keys, as docker run -t does (Ctrl-] kills it; no --timeout).
-;;;; console boots the kernel on this terminal: its console's shell reads the keys; Ctrl-] leaves. A console's time
-;;;; limit ends it with 124, as timeout(1) does.
-;;;; The kernel is given by the environment variable UNKERNEL_WASM.
+;;;; cl-linux: programs of a Linux guest, and containers' images, from a shell. Without arguments it says how it is used; docs/command.md
+;;;; says more. The kernel is given by the environment variable UNKERNEL_WASM.
 (progn
   (ros:ensure-asdf)
-  #+quicklisp (ql:quickload '(:cl-linux) :silent t)
-  #-quicklisp (asdf:load-system "cl-linux"))
+  #+quicklisp (ql:quickload '(:cl-linux/command) :silent t)
+  #-quicklisp (asdf:load-system "cl-linux/command"))
 
 (defpackage :ros.script.cl-linux
   (:use :cl))
 (in-package :ros.script.cl-linux)
 
-(defun leave (code) (throw 'leave code))
-
-(defun usage ()
-  (format *error-output* "usage: cl-linux [--image PATH] [--memory MIB] [--allow HOST[:PORT]]... [--allow-private HOST[:PORT]]...~%                [--user USER] [--timeout SECONDS] [-t] [--] PROGRAM [ARG...]~%       cl-linux console [--image PATH] [--memory MIB] [--allow HOST[:PORT]]... [--allow-private HOST[:PORT]]...~%                [--timeout SECONDS]~%HOST: example.com, '*.example.com', 203.0.113.0/24, or '*' (quote a *: the shell would take it for files)~%--allow-private is --allow for internal networks and this host too; give it addresses, with their ports~%")
-  (leave 2))
-
-(defun read-number (s)
-  (if (and (plusp (length s)) (every (lambda (c) (char<= #\0 c #\9)) s)) (parse-integer s) (usage)))
-
-(defun read-options (argv known)
-  "The options that argv begins with, those of known, as a plist; and the rest of argv. :allow and :allow-private are lists."
-  (let ((options nil))
-    (loop while (and argv (plusp (length (first argv))) (char= #\- (char (first argv) 0)))
-          do (let* ((opt (pop argv)) (key (cdr (assoc opt '(("--image" . :image) ("--memory" . :memory) ("--user" . :user) ("--timeout" . :timeout)
-                                                             ("--allow" . :allow) ("--allow-private" . :allow-private) ("-t" . :terminal))
-                                                      :test #'string=))))
-               (cond ((string= opt "--") (return))
-                     ((not (member key known)) (usage))
-                     ((eq key :terminal) (setf (getf options key) t))
-                     ((null argv) (usage))
-                     ((member key '(:memory :timeout)) (setf (getf options key) (read-number (pop argv))))
-                     ((member key '(:allow :allow-private)) (setf (getf options key) (append (getf options key) (list (pop argv)))))
-                     (t (setf (getf options key) (pop argv))))))
-    (values options argv)))
-
-(defun complain (e) (format *error-output* "cl-linux: ~a~%" e))
-
-(defun network (options)
-  "What the guest may reach, by --allow and --allow-private; nil without either."
-  (let ((allow (getf options :allow)) (private (getf options :allow-private)))
-    (when (or allow private)
-      (handler-case (cl-linux:make-network :allow (append allow private) :private private)
-        (cl-linux:linux-error (e) (complain e) (leave 2))))))
-
-(defun machine-options (options)
-  (list :image (getf options :image) :memory-bytes (* 1024 1024 (getf options :memory 0)) :network (network options)))
-
-(defun console (argv)
-  (multiple-value-bind (options rest) (read-options argv '(:image :memory :timeout :allow :allow-private))
-    (when rest (usage))
-    (let* ((machine (machine-options options))
-           (why (apply #'cl-linux:run-console :timeout (getf options :timeout) machine)))
-      (case (first why) ((:panic :error) 1) (:timeout 124) (t 0)))))
-
-(defun program (argv)
-  (multiple-value-bind (options program) (read-options argv '(:image :memory :user :timeout :allow :allow-private :terminal))
-    ;; A program run by hand has no time limit: it ends when its user ends it
-    (when (or (null program) (and (getf options :terminal) (getf options :timeout))) (usage))
-    (let ((user (getf options :user)) (machine (machine-options options)))
-      (cl-linux:with-machine (m :image (getf machine :image) :memory-bytes (getf machine :memory-bytes) :network (getf machine :network) :user user)
-        (if (getf options :terminal)
-            (cl-linux:machine-shell m :program program :user user :terminal t)
-            (let ((r (cl-linux:machine-exec m program :timeout (getf options :timeout))))
-              (write-string (cl-linux:exec-result-stdout r))
-              (write-string (cl-linux:exec-result-stderr r) *error-output*)
-              (finish-output) (finish-output *error-output*)
-              (if (plusp (cl-linux:exec-result-signal r))
-                  (+ 128 (cl-linux:exec-result-signal r))
-                  (cl-linux:exec-result-exit-code r))))))))
-
-(defun run (argv)
-  "Do what argv says: the exit code."
-  (catch 'leave
-    (handler-case (if (equal (first argv) "console") (console (rest argv)) (program argv))
-      ;; Any error, not only a linux-error: a kernel that is not there is one of files
-      (error (e) (complain e) 1))))
-
-(defun main (&rest argv)
-  (uiop:quit (run argv)))
+(defun main (&rest argv) (apply #'cl-linux/command:main argv))
 ;;; vim: set ft=lisp lisp:

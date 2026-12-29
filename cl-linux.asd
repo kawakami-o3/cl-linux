@@ -48,7 +48,18 @@
   :depends-on ("cl-linux" "ironclad/digest/sha256" "com.inuoe.jzon" "semz.decompress")
   :pathname "oci/"
   :serial t
-  :components ((:file "package") (:file "json") (:file "blob") (:file "archive") (:file "cache") (:file "reference") (:file "http") (:file "registry")))
+  :components ((:file "package") (:file "json") (:file "blob") (:file "archive") (:file "cache") (:file "reference") (:file "http") (:file "registry") (:file "image")))
+
+;;; What roswell/cl-linux.ros runs. It loads cl-linux/oci itself when a command needs it.
+(defsystem "cl-linux/command"
+  :description "The command cl-linux"
+  :author "Hayato Mikami"
+  :license "MIT OR Apache-2.0"
+  :version "0.1.0"
+  :depends-on ("cl-linux")
+  :pathname "command/"
+  :serial t
+  :components ((:file "package") (:file "options") (:file "command") (:file "container")))
 
 ;;; Layers compressed with zstd. zstd-pure is not in Quicklisp: https://github.com/modus-lisp/zstd-pure
 (defsystem "cl-linux/oci-zstd"
