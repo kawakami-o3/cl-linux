@@ -29,6 +29,7 @@
   (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?) :start start :end end))
 
 (defun from-latin-1 (octets) (map 'string #'code-char octets))
+(defun to-latin-1 (string) (map 'octets #'char-code string))
 
 ;;; ---- Reading ----
 
@@ -55,9 +56,10 @@
           n))))
 
 (defun tar-checksum (b start)
-  (let ((sum 0))
-    (dotimes (i +tar-block+ sum)
-      (incf sum (if (<= 148 i 155) 32 (aref b (+ start i)))))))
+  "The sum of a header's octets; and as some old programs made it, of signed ones."
+  (let ((sum 0) (signed 0))
+    (dotimes (i +tar-block+ (values sum signed))
+      (let ((x (if (<= 148 i 155) 32 (aref b (+ start i))))) (incf sum x) (incf signed (if (> x 127) (- x 256) x))))))
 
 (defun digits (s &optional (start 0) (end (length s)))
   "The number that s, digits and nothing else, says; nil otherwise."
@@ -65,8 +67,9 @@
        (parse-integer s :start start :end end)))
 
 (defun parse-pax (b)
-  "Turn PAX records (a sequence of \"length key=value\\n\") into an alist of keys and the octets of their values."
-  (let ((out nil) (i 0) (end (length b)))
+  "Turn PAX records (a sequence of \"length key=value\\n\") into an alist of keys, with a character for each octet, and the
+   octets of their values. Of several records with a key the last holds."
+  (let ((found (make-hash-table :test 'equal)) (i 0) (end (length b)))
     (flet ((bad () (tar-fail "bad pax record")))
       (loop while (< i end)
             do (let* ((sp (or (position 32 b :start i :end (min end (+ i 20))) (bad)))
@@ -75,9 +78,9 @@
                  (unless (< (1+ sp) rec-end (1+ end)) (bad))
                  (let ((eq (position 61 b :start (1+ sp) :end rec-end)))
                    (when (or (null eq) (= eq (1+ sp)) (/= (aref b (1- rec-end)) 10)) (bad))
-                   (push (cons (from-utf8 b (1+ sp) eq) (subseq b (1+ eq) (1- rec-end))) out)
-                   (setf i rec-end)))))
-    (nreverse out)))
+                   (setf (gethash (from-latin-1 (subseq b (1+ sp) eq)) found) (subseq b (1+ eq) (1- rec-end))
+                         i rec-end)))))
+    (loop for key being the hash-keys of found using (hash-value value) collect (cons key value))))
 
 (defun pax-integer (octets) (or (digits (from-latin-1 octets)) (tar-fail "bad number in a pax record")))
 
@@ -86,10 +89,11 @@
   (let* ((s (from-latin-1 octets)) (minus (and (plusp (length s)) (char= (char s 0) #\-))) (start (if minus 1 0))
          (dot (or (position #\. s) (length s)))
          (seconds (or (digits s start dot) (tar-fail "bad time in a pax record")))
-         (fraction (subseq s (min (length s) (1+ dot)) (min (length s) (+ dot 10))))
-         (ns (cond ((string= fraction "") 0)
-                   ((digits fraction) (* (digits fraction) (expt 10 (- 9 (length fraction)))))
-                   (t (tar-fail "bad time in a pax record")))))
+         (fraction (subseq s (min (length s) (1+ dot))))
+         (nine (subseq fraction 0 (min 9 (length fraction))))
+         (ns (cond ((notevery (lambda (c) (char<= #\0 c #\9)) fraction) (tar-fail "bad time in a pax record"))
+                   ((string= nine "") 0)
+                   (t (* (digits nine) (expt 10 (- 9 (length nine))))))))
     (cond ((not minus) (values seconds ns))
           ((zerop ns) (values (- seconds) 0))
           (t (values (- -1 seconds) (- 1000000000 ns))))))
@@ -99,20 +103,21 @@
 
 (defun apply-pax (e records decode)
   (loop for (k . v) in records
-        do (flet ((is (name) (string= k name)))
+        do (flet ((is (name) (string= k name))
+                  (text (v decode) (when (find 0 v) (tar-fail "a NUL in a pax record")) (funcall decode v)))
              (cond ((and (> (length k) (length *xattr-record*)) (string= *xattr-record* k :end2 (length *xattr-record*)))
-                    (push (cons (subseq k (length *xattr-record*)) v) (te-xattrs e)))
+                    (push (cons (funcall decode (to-latin-1 (subseq k (length *xattr-record*)))) v) (te-xattrs e)))
                    ((and (>= (length k) 10) (string= "GNU.sparse" k :end2 10)) (tar-fail "~a is a sparse file" (te-name e)))
-                   ;; An empty value takes the record back: the header's own holds
+                   ;; An empty value takes those before it back: the header's own holds
                    ((zerop (length v)))
-                   ((is "path") (setf (te-name e) (funcall decode v)))
-                   ((is "linkpath") (setf (te-linkname e) (funcall decode v)))
+                   ((is "path") (setf (te-name e) (text v decode)))
+                   ((is "linkpath") (setf (te-linkname e) (text v decode)))
                    ((is "size") (setf (te-size e) (pax-integer v)))
                    ((is "uid") (setf (te-uid e) (pax-integer v)))
                    ((is "gid") (setf (te-gid e) (pax-integer v)))
                    ((is "mtime") (setf (values (te-mtime e) (te-mtime-ns e)) (pax-time v)))
-                   ((is "uname") (setf (te-uname e) (from-utf8 v)))
-                   ((is "gname") (setf (te-gname e) (from-utf8 v)))))))
+                   ((is "uname") (setf (te-uname e) (text v #'from-utf8)))
+                   ((is "gname") (setf (te-gname e) (text v #'from-utf8)))))))
 
 (defun header-entry (b decode)
   "The entry that the header block b describes by itself."
@@ -140,31 +145,37 @@
                (when (plusp n)
                  (unless scratch (setf scratch (make-array 65536 :element-type '(unsigned-byte 8))))
                  (loop while (plusp n) do (let ((k (min n (length scratch)))) (fill-up scratch 0 k) (decf n k)))))
-             (padding (size) (mod (- size) +tar-block+))
+             (skip-padding (size)
+               ;; That of the last entry may be missing
+               (funcall source block 0 (mod (- size) +tar-block+)))
              (extra (size)
                (when (> size +max-tar-extra+) (tar-fail "a header of ~d bytes" size))
                (let ((v (make-array size :element-type '(unsigned-byte 8))))
                  (fill-up v 0 size)
-                 (skip (padding size))
+                 (skip-padding size)
                  v))
              (text (octets) (funcall decode (subseq octets 0 (or (position 0 octets) (length octets))))))
       (loop
         (let ((n (funcall source block 0 +tar-block+)))
           (cond ((zerop n) (return))
                 ((< n +tar-block+) (tar-fail "truncated archive"))
-                ((every #'zerop block) (return))))
-        (unless (= (tar-field-number block 148 8) (tar-checksum block 0)) (tar-fail "bad header checksum"))
+                ((every #'zerop block)
+                 ;; Two of them end an archive, or one and the end
+                 (when (and (= +tar-block+ (funcall source block 0 +tar-block+)) (notevery #'zerop block)) (tar-fail "something follows its end"))
+                 (return))))
+        (unless (member (tar-field-number block 148 8) (multiple-value-list (tar-checksum block 0))) (tar-fail "bad header checksum"))
         (let* ((e (header-entry block decode)) (flag (te-typeflag e)) (size (te-size e)))
           (case flag
-            (#\x (setf pax (append pax (parse-pax (extra size)))))
-            (#\g (extra size))
+            (#\x (setf pax (parse-pax (extra size))))
+            ;; An entry of its own to Go: what was said of the next one before it is lost
+            (#\g (extra size) (setf pax nil long-name nil long-link nil))
             (#\L (setf long-name (text (extra size))))
             (#\K (setf long-link (text (extra size))))
             (#\S (tar-fail "~a is a sparse file" (te-name e)))
             (t
-             (when long-name (setf (te-name e) long-name))
-             (when long-link (setf (te-linkname e) long-link))
              (apply-pax e pax decode)
+             (when (plusp (length long-name)) (setf (te-name e) long-name))
+             (when (plusp (length long-link)) (setf (te-linkname e) long-link))
              (setf pax nil long-name nil long-link nil)
              (when (char= flag (code-char 0))
                ;; Of before there were types: a directory is told by its name
@@ -177,7 +188,8 @@
                                  (fill-up buffer start end)
                                  (decf left (- end start))
                                  end)))
-               (skip (+ left (padding size)))))))))))
+               (skip left)
+               (skip-padding size)))))))))
 
 (defun octets-source (octets)
   "A source for map-tar that reads octets."
@@ -285,7 +297,9 @@
               ((not (octal-fits (te-mtime e) 12)) (push (pax-record "mtime" (te-mtime e)) records)))
         (when (> (length (utf8 (te-uname e))) 32) (push (pax-record "uname" (te-uname e)) records))
         (when (> (length (utf8 (te-gname e))) 32) (push (pax-record "gname" (te-gname e)) records))
-        (loop for (name . value) in (te-xattrs e) do (push (pax-record (concatenate 'string *xattr-record* name) value) records))
+        (loop for (name . value) in (te-xattrs e)
+              do (when (find #\= name) (tar-fail "the name ~a of an extended attribute" name))
+                 (push (pax-record (concatenate 'string *xattr-record* name) value) records))
         (when records
           (let* ((body (apply #'concatenate 'octets (nreverse records)))
                  (pe (make-tar-entry :name "" :mode #o644)))

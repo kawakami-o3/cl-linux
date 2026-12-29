@@ -5,22 +5,29 @@
 
 (defconstant +max-path-links+ 40 "How many symbolic links a path of a layer may lead through")
 (defconstant +max-depth+ 1000 "How deep directories may be in one another")
-(defconstant +max-image-files+ 1000000 "Some 300 octets of memory each")
+(defconstant +max-steps+ 5000 "How many names it may take to follow a path, with those of the links on it")
 
 (defstruct (rootfs (:conc-name rf-) (:constructor %make-rootfs))
   writer root
   (layer 0)                             ; how many layers there are
-  (files 0))
+  ;; What the tree takes of the heap, about, and may take: a heap that is exhausted would end the process. The names, sorted, and
+  ;; the garbage collector need room too. What a layer replaces is not taken off.
+  (memory 0) (max-memory (floor (sb-ext:dynamic-space-size) 4)))
 
 ;;; An entry of a directory is a cons of its node and the layer it came with. (go-linux keeps the layer of the file, not of the name:
 ;;; there a mark takes away a new name of an old file.)
 
+(defun charge (fs octets)
+  (when (> (incf (rf-memory fs) octets) (rf-max-memory fs))
+    (erofs-fail "it has too many files for this Lisp's heap: their names and what describes them take more than ~d MB" (floor (rf-max-memory fs) 1000000))))
+
 (defun new-node (fs &rest slots)
-  (when (> (incf (rf-files fs)) +max-image-files+) (erofs-fail "it has more than ~d files" +max-image-files+))
+  (charge fs 350)
   (apply #'make-node slots))
 
 (defun new-directory (fs)
   "A directory as an archive implies one that it does not list: root's, for all to read."
+  (charge fs 400)
   (new-node fs :mode (logior +s-ifdir+ #o755) :entries (make-hash-table :test 'equal :size 7)))
 
 (defun make-rootfs (writer)
@@ -29,7 +36,10 @@
     fs))
 
 (defun entry-node (dir name) (car (gethash name (nd-entries dir))))
-(defun put-entry (fs dir name node) (setf (gethash name (nd-entries dir)) (cons node (rf-layer fs))) node)
+(defun put-entry (fs dir name node)
+  (charge fs (+ 150 (* 4 (length name))))
+  (setf (gethash name (nd-entries dir)) (cons node (rf-layer fs)))
+  node)
 
 (defun member-parts (path)
   (loop with start = 0
@@ -47,9 +57,10 @@
 (defun find-directory (fs names)
   "The directory that names lead to, made where it is missing. A symbolic link on the way is followed inside the tree, as a program that
    unpacks the archive in the root would follow it."
-  (let ((path (list (rf-root fs))) (depth 1) (links 0))
+  (let ((path (list (rf-root fs))) (depth 1) (links 0) (steps 0))
     (loop while names
-          do (let* ((name (pop names)) (dir (first path)) (next (entry-node dir name)))
+          do (when (> (incf steps) +max-steps+) (erofs-fail "a path of more than ~d names" +max-steps+))
+             (let* ((name (pop names)) (dir (first path)) (next (entry-node dir name)))
                (cond ((string= name "..") (when (rest path) (pop path) (decf depth)))
                      ((and next (= (node-type next) +s-iflnk+))
                       (when (> (incf links) +max-path-links+) (erofs-fail "too many symbolic links in a path"))
@@ -58,7 +69,9 @@
                         (setf names (append (member-parts target) names))))
                      (t
                       ;; Where the archive has a directory, it takes the place of a file
-                      (unless (directory-node-p next) (setf next (put-entry fs dir name (new-directory fs))))
+                      (unless (directory-node-p next)
+                        (check-name name)
+                        (setf next (put-entry fs dir name (new-directory fs))))
                       (when (> (incf depth) +max-depth+) (erofs-fail "directories more than ~d deep" +max-depth+))
                       (push next path)))))
     (first path)))
@@ -73,7 +86,10 @@
           (remhash name (nd-entries dir)))))))
 
 (defun empty-below (fs dir)
-  (dolist (name (loop for name being the hash-keys of (nd-entries dir) collect name)) (remove-below fs dir name)))
+  ;; Once for a layer: there is nothing of those below after that
+  (unless (eql (nd-emptied dir) (rf-layer fs))
+    (setf (nd-emptied dir) (rf-layer fs))
+    (dolist (name (loop for name being the hash-keys of (nd-entries dir) collect name)) (remove-below fs dir name))))
 
 (defun linked-node (fs e)
   "The file that the hard link e is another name of."
@@ -82,13 +98,14 @@
     (when (or (null node) (directory-node-p node)) (erofs-fail "~a: there is no file ~a to be another name of" (te-name e) (te-linkname e)))
     node))
 
-(defun mark-p (prefix name) (and (> (length name) (length prefix)) (string= prefix name :end2 (length prefix))))
+(defun mark-p (prefix name) (and (>= (length name) (length prefix)) (string= prefix name :end2 (length prefix))))
 
 (defun apply-entry (fs e source)
   (let* ((parts (entry-parts (te-name e))) (name (first (last parts))) (flag (te-typeflag e)))
     (flet ((described (node type)
              (setf (nd-mode node) (logior type (logand (te-mode e) #o7777)) (nd-uid node) (te-uid e) (nd-gid node) (te-gid e)
                    (nd-mtime node) (te-mtime e) (nd-mtime-ns node) (te-mtime-ns e) (nd-xattrs node) (kept-xattrs (te-xattrs e)))
+             (charge fs (+ (* 4 (length (nd-target node))) (loop for (name . value) in (nd-xattrs node) sum (+ 100 (* 4 (length name)) (length value)))))
              (check-node node)
              node))
       (if (null parts)

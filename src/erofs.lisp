@@ -34,6 +34,7 @@
   (major 0) (minor 0)                   ; of a device file
   (entries nil)                         ; of a directory: a hash table of names and conses, whose cars are nodes
   (xattrs nil)                          ; an alist of names and octets
+  (emptied nil)                         ; of a directory: the last layer that took away what those below have in it
   ;; What finish-erofs works out
   (links 0) (number 0) (at 0) (parent nil) (blocks nil))
 
@@ -52,8 +53,8 @@
     (unwind-protect
          (progn
            (sb-sys:without-interrupts
-             (setf fd (sb-posix:open name (logior sb-posix:o-rdwr sb-posix:o-creat sb-posix:o-excl) #o600)))
-           (sb-posix:unlink name)
+             (setf fd (sb-posix:open name (logior sb-posix:o-rdwr sb-posix:o-creat sb-posix:o-excl) #o600))
+             (sb-posix:unlink name))
            (setf stream (sb-sys:make-fd-stream fd :input t :output t :element-type '(unsigned-byte 8) :buffering :full)))
       (when (and fd (null stream)) (ignore-errors (sb-posix:close fd))))))
 
@@ -115,8 +116,6 @@
              (replace v (to-latin-1 rest) :start1 (+ at 4))
              (replace v value :start1 (+ at 4 (length rest)))
              (incf at (round-up (+ 4 (length rest) (length value)) 4)))))
-
-(defun to-latin-1 (string) (map 'octets #'char-code string))
 
 ;;; ---- Contents ----
 
