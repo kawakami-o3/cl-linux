@@ -3,6 +3,8 @@
 `ros install kawakami-o3/cl-linux` installs it. It needs the environment variables `UNKERNEL_WASM` and, for containers' images,
 `GO_LINUX_GUEST_END` ([requirements](../README.md#requirements)).
 
+The first run compiles the kernel, which takes a minute or more; `[compile ...]` lines on standard error show how it goes. Later ones start in seconds.
+
 ## Programs of the guest
 
 ```sh

@@ -313,6 +313,11 @@
                                              "DESTINATION-ADDRESS" "DESTINATION-PORT") :key (lambda (n) (nth-value 1 (find-symbol n :cl-linux)))) nil)
 (expect "a line on a raw terminal" (let ((*raw-terminal* t) (*error-output* (make-string-output-stream))) (say-line "a~%b") (substitute #\r #\Return (substitute #\n #\Newline (get-output-stream-string *error-output*))))
         "rncl-linux: arnbrn")
+(flet ((said (raw) (let ((*raw-terminal* raw) (*error-output* (make-string-output-stream)))
+                     (say-compiling "compile ~a (~d bytes)..." "f" 1)
+                     (get-output-stream-string *error-output*))))
+  (expect "how compiling goes" (said nil) (format nil "[compile f (1 bytes)...]~%"))
+  (expect "how compiling goes, on a raw terminal" (said t) ""))
 
 ;;; ---- Where a connection goes ----
 (defun some-server (s) s)

@@ -16,6 +16,7 @@
 (defvar *cache* nil "fasl cache directory (with a trailing /)")
 (defvar *ram-bytes* (* 256 1024 1024))
 (defvar *trace-compile* t)
+(defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
 
 ;;; ---- Lazy loading ----
 
@@ -60,18 +61,21 @@
     (sb-posix:rename tmp fasl)
     (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second))))
 
+(defun say-compiling (control &rest args)
+  "Write a line on how compiling goes; not on a raw terminal, where a program of the guest has the screen."
+  (when (and *trace-compile* (not *raw-terminal*))
+    (format *error-output* "~&[~?]~%" control args)
+    (finish-output *error-output*)))
+
 (defun ensure-compiled (i)
   (unless (gethash i *compiled*)
     (let ((fasl (format nil "~aF~d.fasl" *cache* i)))
       (unless (probe-file fasl)
         (let* ((f (func-of i))
                (size (- (func-body-end f) (func-body-start f))))
-          (when (and *trace-compile* (> size 4000))
-            (format *error-output* "~&[compile ~a (~d bytes)...]~%" (fname-of i) size)
-            (finish-output *error-output*))
+          (when (> size 4000) (say-compiling "compile ~a (~d bytes)..." (fname-of i) size))
           (let ((sec (compile-to-cache i)))
-            (when (and *trace-compile* (> sec 1))
-              (format *error-output* "~&[compiled ~a in ~,1fs]~%" (fname-of i) sec)))))
+            (when (> sec 1) (say-compiling "compiled ~a in ~,1fs" (fname-of i) sec)))))
       (handler-bind ((warning #'muffle-warning)) (load fasl))
       (let ((fn (fdefinition (func-name i))))
         (dolist (slot (gethash i *table-slots*))

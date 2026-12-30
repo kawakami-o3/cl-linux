@@ -300,8 +300,6 @@
   `(handler-case (with-simple-restart (abort "Give up on this.") ,@body)
      (serious-condition () nil)))
 
-(defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
-
 (defun plain-text (s)
   "s without what a terminal would obey, and not too long: an error may hold what the guest sent."
   (let ((s (if (> (length s) 2000) (concatenate 'string (subseq s 0 2000) "...") s)))
