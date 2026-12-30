@@ -35,7 +35,8 @@
 | `examples/` | Examples that are too long for the guide |
 | `scripts/` | For development: load from the repository, build a core, boot on the console |
 | `tools/` | Helpers for the tests (Go) |
-| `roswell/` | The Roswell script (the `cl-linux` command) |
+| `command/` | The command `cl-linux` |
+| `roswell/` | Its Roswell script, which only loads and calls it |
 
 ## How it fits together
 
@@ -69,6 +70,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `netrule-test.lisp` | Rules for where a guest may connect to |
 | `image-test.lisp` | Archives read as they come, and images made of layers (no kernel) |
 | `oci-test.lisp` | Images from archives, layouts and a registry of the test's own (it needs the program `curl`). Needs the libraries of `cl-linux/oci`: load that system before it. It runs machines too, but for `OCI_TEST=unit` |
+| `command-test.lisp` | The command: its options, and the script run as a process with a stand-in for `ros`, on an image of the test's own (loopback alone). Needs what `oci-test.lisp` needs. `COMMAND_TEST=unit` leaves the processes out, `COMMAND_TEST_CASE=signal` runs the cases with that in their name |
 | `dns-test.lisp` | The network's thread and the DNS server (no kernel; looks up nothing but localhost) |
 | `nettcp-test.lisp` | The guest's TCP connections, against a guest that loses frames (no kernel, no sockets) |
 | `netudp-test.lisp` | The guest's UDP flows on sockets of the host (no kernel; loopback alone) |

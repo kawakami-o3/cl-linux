@@ -302,7 +302,7 @@ cl-linux --allow '*.example.com' --allow-private 192.168.1.10:5432 -t sh
 
 Both options may be repeated. `--allow-private` is `--allow` for internal addresses too: what it names is in both `:allow` and
 `:private`. Quote a `*`, which the shell would take for files. `--timeout` counts from when the network is up, except for
-`cl-linux console`.
+`cl-linux console`. More on the command is in [its own document](command.md).
 
 ## Terminals and the console
 
@@ -334,6 +334,8 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - Both convert an image once and keep the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). `list-images` tells what is
   there, `cached-image` opens an image without asking the registry, and `remove-image` removes one: by its name, or by its id as `list-images` has it.
   Machines that run on it go on.
+- `ensure-image` finds an image wherever it is: a path, the cache, or else the registry. `save-image` copies one from the cache to a file that
+  running needs `cl-linux` alone for. From a shell: [`cl-linux run`](command.md#containers-images).
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
 - Layers compressed with zstd need the system `cl-linux/oci-zstd` too, and its library

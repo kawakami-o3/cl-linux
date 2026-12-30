@@ -44,6 +44,7 @@
 詳しい説明は英語で書いている。
 
 - [ガイド](docs/guide.md): 上の機能の使い方と例
+- [コマンド `cl-linux`](docs/command.md): シェルからプログラムやコンテナのイメージを動かす
 - [JIT](docs/jit.md): どれを選ぶか、どのくらい速いか
 - [2 つの Lisp と 1 つの階乗](examples/two-lisps/README.md): 例。ゲストで別の Lisp を動かす
 - [開発](docs/development.md): ソースの構成、テスト、ベンチマーク
@@ -69,6 +70,7 @@ UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # ゲストのシェルをこの端末で
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # カーネルのコンソール。Ctrl-] で抜ける
+cl-linux run -it alpine:3.22   # コンテナのイメージ。UNKERNEL_WASM と GO_LINUX_GUEST_END を設定しておく
 ```
 
 Quicklisp (`local-projects` に置く):

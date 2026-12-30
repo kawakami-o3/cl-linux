@@ -1,0 +1,388 @@
+;;;; Tests of the command cl-linux: its options, and roswell/cl-linux.ros run as a process, with a stand-in for ros, as a shell runs it (the
+;;;; cases of go-linux's cmd/golinux tests, and more). Needs what tests/oci-test.lisp needs.
+;;;;   sbcl --non-interactive --load scripts/load.lisp --eval '(asdf:load-system "cl-linux/oci")' --load tests/command-test.lisp
+;;;; COMMAND_TEST=unit leaves out what runs machines.
+(in-package :cl-linux)
+(asdf:load-system "cl-linux/command")
+
+(defvar *fails* 0)
+(defvar *checks* 0)
+(defvar *lock* (sb-thread:make-mutex :name "checks"))
+(defun expect (name got want)
+  (sb-thread:with-mutex (*lock*)
+    (incf *checks*)
+    (if (equalp got want)
+        (format t "~&ok   ~a~%" name)
+        (progn (incf *fails*) (format t "~&FAIL ~a: ~s, want ~s~%" name got want)))
+    (finish-output)))
+
+(defun to (address &key (port 443) names) (make-destination :protocol :tcp :address address :port port :names names))
+(defun permits (network d) (network-permits-p network d))
+(defparameter *public* "93.184.216.34")
+
+;;; ---- Options ----
+
+(defun sort-pairs (plist) (sort (loop for (k v) on plist by #'cddr collect (list k v)) #'string< :key #'first))
+(flet ((of (fn &rest args)
+         (let* ((said (make-string-output-stream)) (value (let ((*error-output* said)) (catch 'cl-linux/command::leave (apply fn args)))))
+           (if (eql value 2) (list 2 (plusp (length (get-output-stream-string said)))) value)))
+       (options (&rest argv) (multiple-value-list (cl-linux/command::read-options argv '(:env :terminal :interactive :memory :entrypoint :publish)))))
+  (loop for (argv want) in '((("-e" "A=1" "-eB=2" "-e=C=3" "--env" "D=4" "--env=E=5" "i") ((:env ("A=1" "B=2" "C=3" "D=4" "E=5")) ("i")))
+                             (("-it" "i" "-t") ((:interactive t :terminal t) ("i" "-t"))) (("-tie" "A=1" "i") ((:terminal t :interactive t :env ("A=1")) ("i")))
+                             (("-p8080:80" "i") ((:publish ("8080:80")) ("i"))) (("-m64" "--entrypoint=" "i") ((:memory 64 :entrypoint "") ("i")))
+                             (("-t" "--" "-i") ((:terminal t) ("-i"))) (("" "-i") (nil ("" "-i"))))
+        do (expect (format nil "options ~s" argv) (let ((got (apply #'options argv))) (list (sort-pairs (first got)) (second got))) (list (sort-pairs (first want)) (second want))))
+  (loop for argv in '(("-") ("-x") ("-tx" "i") ("--tty=1") ("--env") ("-e") ("-m" "1g") ("-m" "") ("--nothing" "i") ("-u" "me" "i"))
+        do (expect (format nil "no options: ~s" argv) (of (lambda () (apply #'options argv))) '(2 t)))
+  (loop for (spec want) in '(("8080:80" ("tcp" "127.0.0.1:8080" "127.0.0.1:80")) ("0:80/udp" ("udp" "127.0.0.1:0" "127.0.0.1:80")) ("0.0.0.0:53:53/tcp" ("tcp" "0.0.0.0:53" "127.0.0.1:53"))
+                             ("localhost:1:65535" ("tcp" "localhost:1" "127.0.0.1:65535")) ("80" (2 t)) ("" (2 t)) (":80" (2 t)) ("80:" (2 t)) ("80:0" (2 t)) ("65536:80" (2 t)) ("80:65536" (2 t))
+                             ("80:80/sctp" (2 t)) (":80:80" (2 t)) ("[::1]:80:80" (2 t)) ("a.test:80:80" (2 t)) ("1.2.3.256:80:80" (2 t)) ("-1:80" (2 t)) ("+1:80" (2 t)))
+        do (expect (format nil "-p ~a" spec) (of #'cl-linux/command::parse-port spec) want))
+  (let ((here (string-right-trim "/" (sb-posix:getcwd))))
+    (loop for (spec want) in `(("/a:/b" ("/a" "/b" nil)) ("/a:/b:ro" ("/a" "/b" t)) ("/a:/b:rw" ("/a" "/b" nil)) (".:/b" (,(format nil "~a/." here) "/b" nil)) ("..:/b" (,(format nil "~a/.." here) "/b" nil))
+                               ("./a[1]:/b" (,(format nil "~a/./a[1]" here) "/b" nil)) ("name:/b" (2 t)) ("/a" (2 t)) ("/a:b" (2 t)) (":/b" (2 t)) ("" (2 t)) ("/a:/b:z" (2 t)) ("/a:/b:ro:x" (2 t)) (".a:/b" (2 t)))
+          do (expect (format nil "-v ~a" spec) (of #'cl-linux/command::parse-volume spec) want)))
+  (sb-posix:setenv "COMMAND_TEST_SET" "its value" 1)
+  (expect "-e" (of #'cl-linux/command::parse-env '("A=1" "COMMAND_TEST_SET" "COMMAND_TEST_UNSET" "B=" "C=a=b")) '("A=1" "COMMAND_TEST_SET=its value" "B=" "C=a=b"))
+  (expect "-e without a name" (of #'cl-linux/command::parse-env '("=1")) '(2 t)))
+
+(flet ((command (name &rest args) (apply (find-symbol name :cl-linux/command) args))
+       (quietly (f) (let* ((*error-output* (make-string-output-stream)) (code (funcall f))) (list code (get-output-stream-string *error-output*)))))
+  (let ((n (command "NETWORK" '(:allow ("a.test:443") :allow-private ("192.168.1.10:5432")))))
+    (expect "--allow and --allow-private"
+            (list (permits n (to *public* :names '("a.test"))) (permits n (to *public* :names '("a.test") :port 80)) (permits n (to "192.168.1.10" :port 5432)) (permits n (to "192.168.1.10" :port 22))
+                  (permits n (to "192.168.1.11" :names '("a.test"))))
+            '(t nil t nil nil)))
+  (expect "neither: no network" (command "NETWORK" '(:memory 1)) nil)
+  (expect "options, and what is after them"
+          (multiple-value-list (command "READ-OPTIONS" '("--allow" "a" "--memory" "64" "--allow" "b" "--" "--allow" "c") '(:allow :memory)))
+          '((:memory 64 :allow ("a" "b")) ("--allow" "c")))
+  (expect "a program's own options" (nth-value 1 (command "READ-OPTIONS" '("ls" "--allow") '(:allow))) '("ls" "--allow"))
+  (loop for (argv said) in '((("--allow") "usage:") (("--allow" "a.test") "usage:") (("--memory" "x" "true") "usage:") (("--timeout" "-1" "true") "usage:") (("--no-such" "x" "true") "usage:")
+                             (("-t" "--timeout" "3" "sh") "usage:") (("console" "--user" "x") "usage:") (("console" "ls") "usage:") (() "usage:")
+                             (("--allow" "a..b" "true") "\"a..b\" is not a pattern") (("--allow" "192.168.1.1" "true") "--allow-private")
+                             (("--allow-private" "127.0.0.1:80" "true") "never reaches") (("console" "--allow" "*.") "is not a pattern"))
+        do (destructuring-bind (code text) (quietly (lambda () (command "RUN" argv)))
+             (expect (format nil "wrong: ~s" argv) (list code (and (search said text) t)) '(2 t))))
+  ;; What the library is asked to do, and the exit code
+  (let ((asked nil) (stopped '(:halt)) (code 5) (signal 0))
+    (flet ((note (name) (lambda (f &rest args) (declare (ignore f)) (push (cons name (mapcar (lambda (a) (if (network-p a) (length (network-allow a)) a)) args)) asked)))
+           (plist (name args) (rest (find name args :key #'first))))
+      (macrolet ((standing-in ((&rest names) &body body)
+                   `(unwind-protect (progn ,@(loop for (n value) in names collect `(let ((note (note ',n))) (sb-int:encapsulate ',n 'test (lambda (f &rest args) (apply note f args) ,value)))) ,@body)
+                      ,@(loop for (n) in names collect `(sb-int:unencapsulate ',n 'test)))))
+        (standing-in ((new-machine :m) (machine-close nil) (machine-shell 7) (run-console stopped)
+                      (machine-exec (make-exec-result :exit-code code :signal signal :stdout "out" :stderr "err")))
+          (let* ((out (make-string-output-stream))
+                 (r (let ((*standard-output* out)) (quietly (lambda () (command "RUN" '("--image" "i" "--memory" "64" "--user" "u" "--timeout" "9" "--allow" "a.test" "ls" "-l"))))))
+                 (new (plist 'new-machine asked)))
+            (expect "a program" (list r (get-output-stream-string out)) '((5 "err") "out"))
+            (expect "its machine" (list (getf new :image) (getf new :memory-bytes) (getf new :user) (getf new :network) (plist 'machine-exec asked) (plist 'machine-close asked))
+                    (list "i" (* 64 1024 1024) "u" 1 '(:m ("ls" "-l") :timeout 9) '(:m))))
+          (setf signal 9 asked nil)
+          (expect "one that a signal ended" (first (let ((*standard-output* (make-broadcast-stream))) (quietly (lambda () (command "RUN" '("ls")))))) 137)
+          (expect "no network without --allow" (getf (plist 'new-machine asked) :network :none) nil)
+          (setf asked nil)
+          (expect "a terminal" (list (command "RUN" '("-t" "--user" "u" "sh")) (plist 'machine-shell asked)) '(7 (:m :program ("sh") :user "u" :terminal t)))
+          (setf asked nil)
+          (expect "the console" (let ((code (command "RUN" '("console" "--image" "i" "--memory" "64" "--timeout" "9" "--allow" "a.test" "--allow-private" "10.0.0.1"))) (a (plist 'run-console asked)))
+                                  (list code (getf a :image) (getf a :memory-bytes) (getf a :timeout) (getf a :network))) (list 0 "i" (* 64 1024 1024) 9 2))
+          (expect "how it ends" (loop for why in '((:timeout) (:panic "x") (:error) (:escape)) do (setf stopped why) collect (command "RUN" '("console"))) '(124 1 1 0))
+          (setf stopped '(:timeout))
+          (expect "main's exit code" (block quit (sb-ext:without-package-locks (sb-int:encapsulate 'uiop:quit 'test (lambda (f &optional c &rest r) (declare (ignore f r)) (return-from quit c))))
+                                       (unwind-protect (command "MAIN" "console") (sb-int:unencapsulate 'uiop:quit 'test))) 124)))))
+  (expect "an error that is not a linux-error" (first (quietly (lambda () (let ((*m-path* nil)) (let ((kernel (sb-posix:getenv "UNKERNEL_WASM"))) (sb-posix:setenv "UNKERNEL_WASM" "/nowhere/to.wasm" 1) (unwind-protect (command "RUN" '("true")) (sb-posix:setenv "UNKERNEL_WASM" kernel 1))))))) 1))
+
+;;; ---- As a process ----
+(defparameter *dir* (format nil "~a/command-test-~a" (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")) (random-hex 6)))
+(defparameter *ros* (sb-ext:native-namestring (truename (merge-pathnames "../roswell/cl-linux.ros" *load-truename*))))
+(defun in-dir (name) (format nil "~a/~a" *dir* name))
+(defun write-file (name content)
+  (let ((path (in-dir name)))
+    (ensure-directories-exist (sb-ext:parse-native-namestring path))
+    (with-open-file (out (sb-ext:parse-native-namestring path) :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede) (write-sequence (if (stringp content) (utf8 content) content) out))
+    path))
+(defun file-octets (path)
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8)))) (read-sequence v in) v)))
+
+(defvar *cache*)
+
+(defun set-up ()
+  "A program ros that does what the script asks of Roswell's, with the systems that this process has."
+  (sb-posix:mkdir *dir* #o700)
+  (write-file "bin/ros" (format nil "#!/bin/sh~%[ \"$1 $2\" = '-Q --' ] || exit 99~%[ \"$(sed -n 4p \"$3\")\" = 'exec ros -Q -- $0 \"$@\"' ] || { echo 'the fourth line is not as Roswell needs it' >&2; exit 98; }~%shift 2~%exec '~a' --core '~a' --noinform --end-runtime-options --no-sysinit --no-userinit --disable-debugger --load '~a' --end-toplevel-options \"$@\"~%"
+                                sb-ext:*runtime-pathname* sb-ext:*core-pathname* (in-dir "roswell.lisp")))
+  (sb-posix:chmod (in-dir "bin/ros") #o755)
+  (write-file "roswell.lisp"
+              (format nil "(require :asdf)
+(setf asdf:*central-registry* (list ~{~s~^ ~}))
+(defpackage :ros (:use :cl) (:export #:ensure-asdf))
+(defun ros:ensure-asdf ())
+(let ((arguments (rest sb-ext:*posix-argv*)) (*package* *package*))
+  (with-open-file (in (first arguments))
+    ;; As Roswell does: what the shell does is a comment, but for the first line
+    (read-line in)
+    (loop for form = (read in nil in) until (eq form in) do (eval form)))
+  (apply (find-symbol \"MAIN\" *package*) (rest arguments)))
+"
+                      (remove-duplicates (loop for s in (asdf:already-loaded-systems)
+                                               for d = (ignore-errors (asdf:system-source-directory s)) when d collect (sb-ext:native-namestring d))
+                                         :test #'string=)))
+  ;; An image with a shell, as docker save writes it
+  (let ((busybox (with-machine (m) (te-content (first (tar-read (machine-copy-from m "/run/kw-lower/bin/busybox")))))))
+    (write-file "image.tar"
+                (tar-write
+                 (list (tar-file "manifest.json" (utf8 "[{\"Config\":\"config.json\",\"RepoTags\":[\"t:1\"],\"Layers\":[\"layer.tar\"]}]") #o644)
+                       (tar-file "config.json" (utf8 "{\"os\":\"linux\",\"architecture\":\"arm64\",\"config\":{\"Env\":[\"PATH=/bin\"],\"Entrypoint\":[\"/bin/sh\",\"-c\"],\"Cmd\":[\"echo default arguments\"]}}") #o644)
+                       (tar-file "layer.tar"
+                                 (tar-write (list* (tar-dir "bin/" #o755) (tar-dir "tmp/" #o777) (tar-dir "etc/" #o755) (tar-file "bin/busybox" busybox #o755)
+                                                   (tar-file "etc/passwd" (utf8 (format nil "root:x:0:0::/:/bin/sh~%")) #o644)
+                                                   (loop for name in '("sh" "cat" "sleep" "echo" "pwd" "id" "nc" "grep" "awk" "touch" "stty" "yes") collect (tar-symlink (format nil "bin/~a" name) "busybox"))))
+                                 #o644)))))
+  (setf *cache* (in-dir "cache/cl-linux/images"))
+  (cl-linux/oci:load-image (in-dir "image.tar") :cache-directory *cache*)
+  ;; As if it had been pulled
+  (let ((id (cl-linux/oci:cache-entry-id (first (cl-linux/oci:list-images :cache-directory *cache*)))))
+    (cl-linux/oci::remember *cache* (cl-linux/oci::parse-reference "127.0.0.1:1/shell:1") "127.0.0.1:1/shell:1" id)
+    id))
+(defparameter *shell* "127.0.0.1:1/shell:1")
+
+(defun environment (changes)
+  (let ((changes (remove-duplicates (append changes (list (format nil "PATH=~a:/usr/bin:/bin" (in-dir "bin")) (format nil "XDG_CACHE_HOME=~a" (in-dir "cache"))))
+                                    :key (lambda (c) (subseq c 0 (position #\= c))) :test #'string= :from-end t)))
+    (append changes (remove-if (lambda (v) (find-if (lambda (c) (uiop:string-prefix-p (subseq c 0 (1+ (position #\= c))) v)) changes)) (sb-ext:posix-environ)))))
+
+(defun start (arguments &key input (output :stream) (error (in-dir (format nil "error-~a" (random-hex 6)))) environment (directory *dir*) (program *ros*))
+  "The command, started: the process and the file of its errors."
+  (values (sb-ext:run-program program arguments :wait nil :input input :output output :error error :if-error-exists :supersede :if-output-exists :supersede
+                                                :directory directory :environment (environment environment))
+          error))
+
+(defun ended (p &optional (seconds 40))
+  "The exit code of p; :late if it has not ended in time."
+  (loop with until = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
+        while (sb-ext:process-alive-p p)
+        do (when (> (get-internal-real-time) until) (sb-ext:process-kill p 9) (return-from ended :late)) (sleep 0.02))
+  (sb-ext:process-exit-code p))
+
+(defun call (arguments &rest options)
+  "The exit code, output and errors of the command."
+  (multiple-value-bind (p errors) (apply #'start arguments options)
+    (let ((output (with-output-to-string (s) (loop for c = (read-char (sb-ext:process-output p) nil) while c do (write-char c s)))))
+      (list (ended p) output (from-utf8 (file-octets errors))))))
+
+(defun seconds-of (fn) (let ((start (get-internal-real-time))) (list (funcall fn) (/ (- (get-internal-real-time) start) 1.0 internal-time-units-per-second))))
+
+(defun signalled (arguments signals &rest options &key (ready "ready") (pause 0.5) &allow-other-keys)
+  "Start the command, wait for the line ready of its output, send it each of signals: its exit code, the rest of its output, and the seconds that it took from the first."
+  (remf options :ready) (remf options :pause)
+  (multiple-value-bind (p errors) (apply #'start arguments options)
+    (declare (ignorable errors))
+    (when ready (unless (equal ready (read-line (sb-ext:process-output p) nil)) (return-from signalled (list :not-ready (from-utf8 (file-octets errors))))))
+    (destructuring-bind (code seconds)
+        (seconds-of (lambda () (loop for (s . more) on signals do (sb-ext:process-kill p s) (when more (sleep pause))) (ended p)))
+      (list code seconds p errors))))
+
+(defun rest-of-output (p) (with-output-to-string (s) (loop for c = (read-char (sb-ext:process-output p) nil) while c do (write-char c s))))
+(defun lines (&rest lines) (format nil "~{~a~%~}" lines))
+
+(defvar *cases* '())
+(defmacro defcase (name &body body) `(push (cons ,name (lambda () ,@body)) *cases*))
+
+(defcase "input and output"
+  (expect "a program's input, output and errors, and what -e, -w and -u say"
+          (call (list "run" "-i" "-e" "ADDED=by the flag" "-w" "/tmp" "-u" "root" *shell* "read line; echo \"got $line as $(id -un) in $(pwd) with $ADDED\"; echo to stderr >&2; exit 3")
+                :input (write-file "typed" (lines "typed")))
+          (list 3 (lines "got typed as root in /tmp with by the flag") (lines "to stderr"))))
+
+(defcase "ends"
+  (loop for (name arguments want)
+          in `(("the image's own arguments, of an archive" (,(in-dir "image.tar")) (0 ,(lines "default arguments") ""))
+               ("--entrypoint" ("--entrypoint" "echo" ,*shell* "a" "b") (0 ,(lines "a b") ""))
+               ("--entrypoint without arguments leaves out the image's" ("--entrypoint" "echo" ,*shell*) (0 ,(lines "") ""))
+               ("an exit code, with a network" ("--allow" "example.com:443" "--allow" "*" ,*shell* "exit 7") (7 "" ""))
+               ("a signal" (,*shell* "kill -TERM $$") (143 "" ""))
+               ("options after the image are the program's" ("--entrypoint" "echo" ,*shell* "-e" "--" "x") (0 ,(lines "-- x") "")))
+        do (expect name (call (list* "run" arguments)) want)))
+
+(defcase "binary input and output"
+  (let ((octets (make-array 5000000 :element-type '(unsigned-byte 8))) (state (sb-ext:seed-random-state 7)))
+    (dotimes (i (length octets)) (setf (aref octets i) (random 256 state)))
+    (let ((p (start (list "run" *shell* "cat") :input (write-file "octets" octets) :output (in-dir "octets-back"))))
+      (expect "5 MB through a program, from a file and to one" (list (ended p) (equalp octets (file-octets (in-dir "octets-back")))) '(0 t))))
+  (expect "input that has ended" (call (list "run" *shell* "cat; echo end") :input nil) (list 0 (lines "end") ""))
+  ;; Its input stays open
+  (let ((p (start (list "run" *shell* "echo done") :input :stream)))
+    (expect "a program that ends before its input" (list (ended p) (rest-of-output p)) (list 0 (lines "done")))))
+
+(defcase "mounts"
+  (write-file "shared[1]/note" (lines "from the host"))
+  (expect "-v, :ro and -m"
+          (call (list "run" "-u" "root" "-m" "128" "-v" "./shared[1]:/mnt/shared:ro" "-v" (format nil "~a:/mnt/written" (in-dir "made/by/it")) *shell*
+                      "cat /mnt/shared/note; touch /mnt/shared/new 2>/dev/null || echo read-only; echo written > /mnt/written/out
+awk '/^MemTotal:/ { print ($2 > 128 * 1024) ? \"more\" : \"128 MiB or less\" }' /proc/meminfo"))
+          (list 0 (lines "from the host" "read-only" "128 MiB or less") ""))
+  (expect "what the program wrote to the host" (from-utf8 (file-octets (in-dir "made/by/it/out"))) (lines "written")))
+
+(defcase "ports"
+  (multiple-value-bind (p errors)
+      (start (list "run" "-p" "0:9000" *shell* "nc -l -p 9000 -e sh -c 'read line; echo \"heard: $line\"' &
+i=0; until grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do i=$((i+1)); [ $i -lt 300 ] || exit 3; sleep 0.1; done
+echo listening; wait"))
+    (expect "a server listens" (read-line (sb-ext:process-output p) nil) "listening")
+    (let* ((told (from-utf8 (file-octets errors))) (prefix "cl-linux: tcp 127.0.0.1:") (port (parse-integer told :start (length prefix) :junk-allowed t)))
+      (expect "what run tells of the port" told (format nil "~a~d -> 127.0.0.1:9000~%" prefix port))
+      (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+        (sb-bsd-sockets:socket-connect s #(127 0 0 1) port)
+        (let ((stream (sb-bsd-sockets:socket-make-stream s :input t :output t)))
+          (write-line "through the port" stream) (finish-output stream)
+          (expect "the program's server" (read-line stream nil) "heard: through the port")
+          (close stream))))
+    (expect "its end" (ended p) 0)))
+
+(defcase "a terminal"
+  (expect "-t without one on this side" (call (list "run" "-t" *shell* "stty size; echo to stderr >&2; echo $TERM; exit 4") :environment '("TERM=vt100"))
+          (list 4 (format nil "24 80~c~%to stderr~c~%vt100~c~%" #\Return #\Return #\Return) "")))
+
+(defcase "refusals"
+  (write-file "a-file" "")
+  (let ((taken (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)) (n 0))
+    (sb-bsd-sockets:socket-bind taken #(127 0 0 1) 0) (sb-bsd-sockets:socket-listen taken 1)
+    (loop for (name code . arguments)
+            in `(("no image" 2 "-t") ("an --allow that is no rule" 2 "--allow" ":443" ,*shell*) ("a -v without a path" 2 "-v" "relative" ,*shell*) ("a -p without the host's port" 2 "-p" "80" ,*shell*)
+                 ("a -v of a file" 125 "-v" "./a-file:/data" ,*shell*) ("a -v of one path twice" 125 "-v" ".:/data" "-v" ".:/data" ,*shell*)
+                 ("a -p that is taken" 125 "-p" ,(format nil "~d:80" (nth-value 1 (sb-bsd-sockets:socket-name taken))) ,*shell*)
+                 ("an image that is not there" 125 "127.0.0.1:1/nothing:1") ("an id that is not there" 125 "sha256:0123456789ab") ("a file system without an image" 125 ,(sb-posix:getenv "LINUX_TEST_IMAGE"))
+                 ("no program" 125 "--entrypoint" "" ,*shell*))
+          do (incf n)
+             (destructuring-bind (got output said) (call (list* "run" arguments))
+               (expect (format nil "refused: ~a" name) (list got output (plusp (length said)) (search "debugger" said)) (list code "" t nil))))
+    (expect "a kernel that is not there" (first (call (list "run" *shell*) :environment '("UNKERNEL_WASM=/nowhere/to.wasm"))) 125)
+    (sb-bsd-sockets:socket-close taken)))
+
+(defcase "a program without an image"
+  (expect "as before" (call '("--memory" "64" "--" "sh" "-c" "echo out; echo err >&2; exit 5")) (list 5 (lines "out") (lines "err")))
+  (expect "one called as a command" (let ((r (call '("--" "rmi")))) (list (first r) (and (search "rmi" (third r)) (not (search "usage" (third r)))))) '(1 t)))
+
+(defcase "signals"
+  (loop for (signal name) in '((2 "an interrupt") (15 "SIGTERM"))
+        do (destructuring-bind (code seconds &optional p errors) (signalled (list "run" *shell* "trap 'echo stopping; exit 9' TERM; echo ready; while :; do sleep 0.1; done") (list signal))
+             (expect name (list code (< seconds 5) (and p (rest-of-output p)) (and errors (from-utf8 (file-octets errors)))) (list 9 t (lines "stopping") "")))))
+
+(defcase "a second signal"
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "trap 'echo stopping' TERM; echo ready; while :; do sleep 0.1; done") '(2 2))
+    (declare (ignore more))
+    (expect "kills" (list code (< seconds 6)) '(137 t))))
+
+(defcase "a program that does not end"
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "trap '' TERM; echo ready; while :; do sleep 0.1; done") '(15))
+    (declare (ignore more))
+    (expect "is killed after ten seconds" (list code (< 9 seconds 16)) '(137 t))))
+
+(defcase "input that is not read"
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "echo ready; while :; do sleep 0.1; done") '(2 2) :input "/dev/zero" :pause 1)
+    (declare (ignore more))
+    (expect "a second signal ends a program that does not read its input" (list code (< seconds 7)) '(137 t))))
+
+(defcase "output that is not read"
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "echo ready; exec yes") '(15) :pause 1)
+    (declare (ignore more))
+    (expect "a signal ends a program whose output nobody reads" (list code (< seconds 9)) '(143 t))))
+
+(defcase "a third signal"
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "trap '' TERM; echo ready; exec yes") '(2 2 2) :pause 0.4)
+    (declare (ignore more))
+    ;; The second alone would take two seconds more, and give 137
+    (expect "ends at once" (list code (< seconds 2)) '(130 t))))
+
+(defcase "signals to a terminal's program"
+  (destructuring-bind (code seconds &optional p errors) (signalled (list "run" "-t" *shell* "trap 'echo stopping; exit 9' TERM; echo ready; while :; do sleep 0.1; done") '(15) :ready (format nil "ready~c" #\Return))
+    (declare (ignore errors))
+    (expect "are the image's stop signal" (list code (< seconds 5) (and p (rest-of-output p))) (list 9 t (format nil "stopping~c~%" #\Return))))
+  (destructuring-bind (code seconds &rest more) (signalled (list "run" "-t" *shell* "trap '' TERM; echo ready; exec yes") '(15 15) :pause 1 :ready (format nil "ready~c" #\Return))
+    (declare (ignore more))
+    (expect "end one whose output nobody reads" (list code (< seconds 9)) '(137 t))))
+
+(defcase "output whose reader has gone"
+  (let ((p (start (list "run" *shell* "echo first; while echo more; do sleep 0.1; done"))))
+    (read-line (sb-ext:process-output p))
+    (close (sb-ext:process-output p))
+    (expect "ends the program" (ended p 15) 141))
+  (let ((p (sb-ext:run-program "/bin/sh" (list "-c" (format nil "'~a' run ~a 'while echo more; do :; done' 2>'~a' | head -n 1" *ros* *shell* (in-dir "head-errors")))
+                               :output nil :wait nil :environment (environment '()))))
+    (expect "without a word" (list (ended p 20) (from-utf8 (file-octets (in-dir "head-errors")))) '(0 ""))))
+
+(defcase "closed standard streams"
+  (expect "is an empty one"
+          (call (list "-c" (format nil "exec '~a' run ~a 'cat; echo end' <&-" *ros* *shell*)) :program "/bin/sh") (list 0 (lines "end") ""))
+  (let ((p (start (list "-c" (format nil "exec '~a' run ~a 'echo out; exit 6' >&-" *ros* *shell*)) :program "/bin/sh")))
+    (expect "closed output is dropped" (ended p) 6)))
+
+(defun silent-registry (fn)
+  "Call fn with the address of a server that takes connections and never answers."
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) (sb-bsd-sockets:socket-listen s 5)
+    (unwind-protect (funcall fn s (format nil "127.0.0.1:~d" (nth-value 1 (sb-bsd-sockets:socket-name s)))) (sb-bsd-sockets:socket-close s))))
+
+(defcase "a signal while an image is pulled"
+  (loop for (command signal code) in '(("pull" 15 143) ("run" 2 130))
+        do (silent-registry (lambda (s address)
+                              (let ((p (start (list command (format nil "~a/x:1" address)))) (c nil))
+                                (setf c (sb-bsd-sockets:socket-accept s))
+                                (expect (format nil "~a, signal ~d" command signal)
+                                        (destructuring-bind (got seconds) (seconds-of (lambda () (sb-ext:process-kill p signal) (ended p))) (list got (< seconds 7))) (list code t))
+                                ;; curl has ended with it
+                                (expect "the connection is closed" (let ((stream (sb-bsd-sockets:socket-make-stream c :input t :timeout 5)))
+                                                                     (prog1 (handler-case (loop while (read-line stream nil) finally (return t)) (error () :open)) (close stream))) t))))))
+
+(defcase "images"
+  ;; A cache of its own, as others run images of the other's
+  (let ((environment (list (format nil "XDG_CACHE_HOME=~a" (in-dir "cache2")))) (tar (in-dir "image.tar")))
+    (flet ((c (&rest arguments) (call arguments :environment environment)))
+      (expect "no images" (c "images") (list 0 (format nil "~12a  ~12@a  ~16a  REFERENCES~%" "ID" "SIZE" "CONVERTED") ""))
+      (destructuring-bind (code output errors) (c "pull" tar)
+        (let* ((id (subseq output (+ 2 (length tar)) (+ 14 (length tar)))))
+          (expect "pull an archive" (list code (search (format nil "~a: " tar) output) errors) '(0 0 ""))
+          (cl-linux/oci::remember (in-dir "cache2/cl-linux/images") (cl-linux/oci::parse-reference "127.0.0.1:1/b:1") "127.0.0.1:1/b:1"
+                                  (cl-linux/oci:cache-entry-id (first (cl-linux/oci:list-images :cache-directory (in-dir "cache2/cl-linux/images")))))
+          (let ((line (second (uiop:split-string (second (c "images")) :separator '(#\Newline)))))
+            (expect "images" (list (search id line) (and (search "MiB" line) t) (uiop:string-suffix-p line "  127.0.0.1:1/b:1")) '(0 t t)))
+          (expect "run by the id" (c "run" id) (list 0 (lines "default arguments") ""))
+          (expect "save" (c "save" "-o" (in-dir "saved.erofs") "127.0.0.1:1/b:1") '(0 "" ""))
+          (expect "who may read it" (logand #o777 (sb-posix:stat-mode (sb-posix:stat (in-dir "saved.erofs")))) (logandc2 #o666 (cl-linux/oci::umask)))
+          (expect "save over it, by a path" (c "save" "-o" "saved.erofs" "./saved.erofs") '(0 "" ""))
+          (expect "run what was saved" (c "run" (in-dir "saved.erofs")) (list 0 (lines "default arguments") ""))
+          (expect "save needs -o" (first (c "save" "127.0.0.1:1/b:1")) 2)
+          (expect "pull asks the registry, though the cache has it" (first (c "pull" "127.0.0.1:1/b:1")) 1)
+          (let ((file (cl-linux/oci::cached-file (in-dir "cache2/cl-linux/images") (cl-linux/oci:cache-entry-id (first (cl-linux/oci:list-images :cache-directory (in-dir "cache2/cl-linux/images")))))))
+            (write-file (subseq file (1+ (length *dir*))) "damaged")
+            (expect "a damaged one is said to be, by its id" (let ((r (c "run" id))) (list (first r) (and (search "damaged" (third r)) t))) '(125 t))
+            (expect "and pulled again by its name" (let ((r (c "run" "127.0.0.1:1/b:1"))) (list (first r) (search "damaged" (third r)))) '(125 nil)))
+          (expect "rmi goes on after one that is not there" (let ((r (c "rmi" "127.0.0.1:1/nothing:1" "127.0.0.1:1/b:1"))) (list (first r) (second r))) (list 1 (lines "removed 127.0.0.1:1/b:1")))
+          (expect "none is left" (length (uiop:split-string (string-trim '(#\Newline) (second (c "images"))) :separator '(#\Newline))) 1))))))
+
+(defcase "a directory with an image's name"
+  (ensure-directories-exist (in-dir "in/shell/"))
+  (ensure-directories-exist (in-dir "in/layout/"))
+  (write-file "in/layout/index.json" "{}")
+  (let ((*default-pathname-defaults* (parse-namestring (in-dir "in/"))))
+    (expect "is no path; a layout, a file and what is written as one are"
+            (mapcar (lambda (n) (and (cl-linux/oci::source-path n) t)) '("shell" "layout" "./shell" "../in" "." ".." "/x" "redis:7" "a/b")) '(nil t t t t t t nil nil))))
+
+(unless (equal (sb-posix:getenv "COMMAND_TEST") "unit")
+  (set-up)
+  (let ((waiting (reverse *cases*)) (only (sb-posix:getenv "COMMAND_TEST_CASE")))
+    (when only (setf waiting (remove only waiting :key #'car :test-not #'search)))
+    ;; A few at a time: each is mostly the start of a machine
+    (mapc #'sb-thread:join-thread
+          (loop repeat 4
+                collect (sb-thread:make-thread
+                         (lambda ()
+                           (loop for case = (sb-thread:with-mutex (*lock*) (pop waiting)) while case
+                                 do (handler-case (funcall (cdr case)) (error (e) (expect (format nil "~a: ~a" (car case) e) :error nil)))))))))
+  (sb-ext:run-program "/bin/rm" (list "-r" *dir*)))
+
+(format t "~&command: ~d/~d passed~%" (- *checks* *fails*) *checks*)
+(finish-output)
+(sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)
