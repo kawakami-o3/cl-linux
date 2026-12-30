@@ -65,3 +65,26 @@ What differs from docker:
 - `run` ends with the program's exit code, or 128 and the number of the signal that ended it; 125 if it could not run it, 2 for wrong usage and 141
   if nobody reads the output any more. The other commands end with 1 if they fail.
 - A program of the guest that is called as one of these commands is run by `cl-linux -- run`.
+
+## Executables
+
+```sh
+cl-linux bundle -o hello alpine:3.22 echo hello
+./hello                                                           # hello
+./hello uname -a                                                  # other arguments than those it was made with
+cl-linux bundle -o serve -p 8080:80 -v ./site:/usr/share/nginx/html:ro nginx:alpine
+cl-linux bundle -o cl-linux-bin                                   # this command itself
+```
+
+`bundle -o FILE [options] IMAGE [ARG...]` makes an executable that does what `cl-linux run [options] IMAGE [ARG...]` would. It holds the kernel, the image and SBCL, and
+needs no `UNKERNEL_WASM`, `GO_LINUX_GUEST_END`, Roswell or cache. Without an image it is the command, which starts faster than by Roswell. Making one takes some ten seconds, and a minute more if the kernel has not run on this computer yet.
+
+- All arguments of the executable are the program's; if there are any, they replace ARG... It has no options of its own.
+- The options are read at each start: `-v ./site:...` is a directory where it is started, `-e NAME` has the value of that time.
+- It runs on the operating system and processor that it was made on. One made with Homebrew's SBCL needs Homebrew's `zstd` there too; one made with Roswell's does not.
+- What the kernel compiled on this computer so far is in it. Functions that are used for the first time are compiled as they are needed, and kept in the user's cache if that can be written to.
+- On macOS it cannot be signed, as is so for all of SBCL's executables.
+- Values of `-e NAME=VALUE` are in it, for all who have the file, and paths of the computer that it was made on.
+- Who gives it to others gives them the Linux kernel (GPL-2.0-or-later) and the image's programs, whose licenses apply.
+
+One of alpine:3.22 (an image of 8.6 MB) has 32 to 37 MB and prints a file in 0.2 seconds from start to end, on an M3 Max.

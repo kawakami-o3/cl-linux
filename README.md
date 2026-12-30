@@ -34,6 +34,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - The guest's own connections to the outside, as far as you allow them: by name, address and port, or by a Lisp function
 - A shell of the guest, or the kernel's console, on your terminal
 - Containers' images, from a registry or as `docker save` writes them, run without Docker: [Containers' images](docs/guide.md#containers-images)
+- An executable with the kernel and a container's image in one file: [`cl-linux bundle`](docs/command.md#executables)
 - Snapshots: a running machine saved with its programs, and restored in a fraction of the time a boot takes, by another process too
 - Optional JITs for the guest's programs: `:jit t`, or `:jit :direct` (experimental, macOS on arm64)
 
@@ -56,7 +57,7 @@ Not yet: host directories on Linux hosts.
   the environment variable `GO_LINUX_GUEST_END` at it.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
-(`~/.cache/cl-linux/kernel/`, one directory per kernel and translator version). The first boot takes minutes; later
+(`~/.cache/cl-linux/kernel/`, one directory per kernel, translator and SBCL version). The first boot takes minutes; later
 ones are fast. `CL_LINUX_CACHE` sets another place.
 
 ## Installation
@@ -70,6 +71,7 @@ UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # a shell of the gues
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # the kernel's console; Ctrl-] leaves
 cl-linux run -it alpine:3.22   # a container's image; with UNKERNEL_WASM and GO_LINUX_GUEST_END set
+cl-linux bundle -o cl-linux-app alpine:3.22   # an executable of it, which needs neither these nor SBCL
 ```
 
 With Quicklisp (in `local-projects`):

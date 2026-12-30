@@ -51,9 +51,9 @@
     (saying ("linux: image: save to ~a" native)
       (with-descriptor (fd (sb-posix:open (image-file-path image) sb-posix:o-rdonly))
         (with-new-file (out directory) ("save" native if-exists)
-          (let ((buffer (make-array 1048576 :element-type '(unsigned-byte 8))))
-            (loop for at = 0 then (+ at n) for n = (read-at fd buffer 0 (length buffer) at)
-                  until (zerop n) do (write-sequence buffer out :end n)))
+          (let* ((buffer (make-array 1048576 :element-type '(unsigned-byte 8))) (start (image-file-start image)) (left (and start (image-file-size image))))
+            (loop for at = (or start 0) then (+ at n) for n = (read-at fd buffer 0 (min (length buffer) (or left (length buffer))) at)
+                  until (zerop n) do (write-sequence buffer out :end n) (when left (decf left n))))
           (sb-posix:fchmod (sb-sys:fd-stream-fd out) (logandc2 #o666 (umask))))))
     (open-image-file native)))
 

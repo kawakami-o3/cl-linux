@@ -31,12 +31,12 @@
   "Do what argv says: the exit code, and whether this process is to end with it at once, as threads may be left that do not end."
   (let ((image-command (cdr (assoc (first argv) '(("run" . run-image) ("pull" . pull) ("images" . images) ("rmi" . rmi) ("save" . save))
                                    :test #'equal))))
-    (if image-command
-        (values (call-with-signals (lambda () (funcall image-command (rest argv)))) t)
-        (catch 'leave
-          (handler-case (if (equal (first argv) "console") (console (rest argv)) (program argv))
-            ;; Any error, not only a linux-error: a kernel that is not there is one of files
-            (error (e) (complain e) 1))))))
+    (cond (image-command (values (call-with-signals (lambda () (funcall image-command (rest argv)))) t))
+          ((equal (first argv) "bundle") (values (catch 'leave (failing-with 1 (lambda () (bundle (rest argv))))) t))
+          (t (catch 'leave
+               (handler-case (if (equal (first argv) "console") (console (rest argv)) (program argv))
+                 ;; Any error, not only a linux-error: a kernel that is not there is one of files
+                 (error (e) (complain e) 1)))))))
 
 (defun main (&rest argv)
   (multiple-value-bind (code at-once) (run argv)

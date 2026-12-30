@@ -14,6 +14,7 @@
 (defvar *m* nil "The loaded wasm module")
 (defvar *names* nil "Function index -> name")
 (defvar *cache* nil "fasl cache directory (with a trailing /)")
+(defvar *cache-closed* nil "Whether nothing can be written to *cache*: what is not there is compiled all the same (instantiate)")
 (defvar *ram-bytes* (* 256 1024 1024))
 (defvar *trace-compile* t)
 (defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
@@ -67,6 +68,16 @@
     (format *error-output* "~&[~?]~%" control args)
     (finish-output *error-output*)))
 
+(defun compile-in-memory (i)
+  "Translate function i and define it, without a file."
+  (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
+    (declare (ignore unsupported))
+    (let ((*package* (find-package :cl-linux.kernel)) (sb-ext:*evaluator-mode* :compile)
+          (sb-c::*constraint-propagate* (<= (- (func-body-end (func-of i)) (func-body-start (func-of i))) *cp-limit*))
+          (*error-output* (make-broadcast-stream)) (*standard-output* (make-broadcast-stream)))
+      (handler-bind ((warning #'muffle-warning))
+        (mapc #'eval (append pieces (list form)))))))
+
 (defun ensure-compiled (i)
   (unless (gethash i *compiled*)
     (let ((fasl (format nil "~aF~d.fasl" *cache* i)))
@@ -74,9 +85,12 @@
         (let* ((f (func-of i))
                (size (- (func-body-end f) (func-body-start f))))
           (when (> size 4000) (say-compiling "compile ~a (~d bytes)..." (fname-of i) size))
-          (let ((sec (compile-to-cache i)))
-            (when (> sec 1) (say-compiling "compiled ~a in ~,1fs" (fname-of i) sec)))))
-      (handler-bind ((warning #'muffle-warning)) (load fasl))
+          (if *cache-closed*
+              (compile-in-memory i)
+              (let ((sec (compile-to-cache i)))
+                (when (> sec 1) (say-compiling "compiled ~a in ~,1fs" (fname-of i) sec))))))
+      (unless (and *cache-closed* (not (probe-file fasl)))
+        (handler-bind ((warning #'muffle-warning)) (load fasl)))
       (let ((fn (fdefinition (func-name i))))
         (dolist (slot (gethash i *table-slots*))
           (setf (svref cl-linux.kernel::**table** slot) fn)))
@@ -646,8 +660,13 @@
 (defconstant +enodev+ -19)
 (defconstant +max-disks+ 16 "Number of disks the kernel handles (/dev/wda to /dev/wdp)")
 
+(defstruct (image-file (:constructor %make-image-file))
+  "An image: the file at path, or of it size octets from start."
+  path size (start nil))
+
 (defstruct disk
   path fd size writable
+  (start 0)                             ; where in the file it begins
   config)                               ; of a container's image: what it says of its programs (container.lisp)
 (defvar *disks* (vector) "In the order of the guest's /dev/wda, /dev/wdb, ...")
 
@@ -657,16 +676,17 @@
 (defconstant +erofs-errno+ -30)
 (defconstant +eopnotsupp+ -95)
 
-(defun open-disk (path &key writable)
+(defun open-disk (path &key writable start size)
+  "The file at path as a disk, or of it size octets from start."
   (let ((fd (sb-posix:open path (if writable sb-posix:o-rdwr sb-posix:o-rdonly))) (disk nil))
     (unwind-protect
          ;; From the same descriptor, so that all is of one file
-         (multiple-value-bind (config size) (handler-case (read-image-config fd) (error (e) (error "the image ~a: ~a" path e)))
+         (multiple-value-bind (config fs-size) (handler-case (read-image-config fd start size) (error (e) (error "the image ~a: ~a" path e)))
            ;; Of a container's image the guest sees the file system alone
-           (let ((size (or size (sb-posix:stat-size (sb-posix:fstat fd)))))
+           (let ((size (or fs-size size (sb-posix:stat-size (sb-posix:fstat fd)))))
              (unless (and (plusp size) (zerop (mod size +blk-sector+)))
                (error "disk ~a: size ~d is not a positive multiple of 512" path size))
-             (setf disk (make-disk :path path :fd fd :size size :writable writable :config config))))
+             (setf disk (make-disk :path path :fd fd :start (or start 0) :size size :writable writable :config config))))
       (unless disk (sb-posix:close fd)))))
 
 (defun parse-disk-spec (spec)
@@ -687,12 +707,15 @@
   (setf *disks* (vector)))
 
 (defun attach-disks (spec)
-  "Open the disks in spec (parse-disk-spec's form, or what it returns) and set *disks*. Previous disks are closed. If any fails to open, close the ones opened and signal an error."
+  "Open the disks in spec (parse-disk-spec's form, or a list of what it returns and image-files) and set *disks*. Previous disks are closed. If any fails to open, close the ones opened and signal an error."
   (close-disks)
   (let ((opened nil))
     (handler-case
         (dolist (e (if (stringp spec) (parse-disk-spec spec) spec))
-          (push (open-disk (car e) :writable (cdr e)) opened))
+          (push (if (image-file-p e)
+                    (open-disk (image-file-path e) :start (image-file-start e) :size (and (image-file-start e) (image-file-size e)))
+                    (open-disk (car e) :writable (cdr e)))
+                opened))
       (error (c)
         (dolist (d opened) (ignore-errors (sb-posix:close (disk-fd d))))
         (error "BOOT_DISKS: ~a" c)))
@@ -771,7 +794,7 @@
                  (t (let ((off (* sector +blk-sector+)))
                       (dotimes (i segs 0)
                         (let* ((sg (+ req 32 (* i 16))) (addr (g64 sg)) (n (g64 (+ sg 8))))
-                          (unless (and (guest-range-p addr n) (file-io (= op 1) (disk-fd d) addr n off))
+                          (unless (and (guest-range-p addr n) (file-io (= op 1) (disk-fd d) addr n (+ (disk-start d) off)))
                             (return +eio+))
                           (incf off n))))))))
         (t +eopnotsupp+)))))
@@ -900,22 +923,26 @@
 
 (defvar *m-path* nil "Path of the wasm that *m* was read from")
 
+(defvar *built-in-kernel* nil "Whether the kernel loaded counts as this program's own (load-kernel): no file of it is asked for")
+(defun built-in-kernel-p () *built-in-kernel*)
+
 (defun load-module (wasm-path)
   "Read the wasm and install lazy-loading stubs for all functions: the part of instantiation that can be saved in a core (save-lisp-and-die)."
   (setf *m* (read-module wasm-path)
+        *built-in-kernel* nil
         *names* (function-names *m*)
         *m-path* wasm-path)
   (clrhash *compiled*)
   (install-stubs))
 
-(defun preload (cache-dir)
-  "Load every fasl in the cache (used when building a core). Returns the number loaded."
+(defun preload (cache-dir &optional (before-each (constantly nil)))
+  "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number loaded."
   (setf *cache* cache-dir)
   (let ((n 0))
     (loop for f across (module-funcs *m*)
           for i = (func-index f)
           when (probe-file (format nil "~aF~d.fasl" cache-dir i))
-            do (ensure-compiled i) (incf n))
+            do (funcall before-each) (ensure-compiled i) (incf n))
     n))
 
 ;;; ---- Default locations ----
@@ -924,8 +951,9 @@
   "Bump when the translator's output changes. It is part of the default cache location, so stale caches are not used.")
 
 (defun default-wasm ()
-  "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable."
-  (or (sb-ext:posix-getenv "UNKERNEL_WASM")
+  "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable, unless load-kernel has made one this program's."
+  (or (and *built-in-kernel* *m-path*)
+      (sb-ext:posix-getenv "UNKERNEL_WASM")
       (error "cl-linux: set UNKERNEL_WASM to the kernel's wasm file (unkernel-up.wasm)")))
 
 (defvar *kernel-digests* (make-hash-table :test 'equal :synchronized t)
@@ -936,6 +964,7 @@
 
 (defun kernel-digest (wasm)
   "The kernel file's MD5 as hex, remembered while the file's path, size and modification time stay the same."
+  (when (and *built-in-kernel* (equal wasm *m-path*)) (return-from kernel-digest (module-digest)))
   (let* ((st (sb-posix:stat wasm))
          (key (list (namestring (truename wasm)) (sb-posix:stat-size st) (sb-posix:stat-mtime st))))
     (or (gethash key *kernel-digests*)
@@ -951,14 +980,30 @@
 
 (defun default-cache (&optional (wasm (default-wasm)))
   "Where translated and compiled functions are stored: the CL_LINUX_CACHE environment variable, or else under the
-   user's cache directory, separated by kernel MD5 and translator version (so functions from another kernel or an
-   old translator are never used)."
+   user's cache directory, separated by kernel MD5, translator version and SBCL version (so functions from another
+   kernel, an old translator or another compiler are never used). Under CL_LINUX_CACHE it is the user who keeps them apart, but not
+   for a program with a kernel of its own, which may be older than what the variable was set for."
   (let ((env (sb-ext:posix-getenv "CL_LINUX_CACHE")))
-    (if (and env (plusp (length env)))
-        (if (char= (char env (1- (length env))) #\/) env (concatenate 'string env "/"))
-        (namestring
-         (uiop:xdg-cache-home "cl-linux" "kernel"
-                              (format nil "~a-v~a/" (kernel-digest wasm) *translator-version*))))))
+    (flet ((own () (format nil "~a-v~a-sbcl-~a/" (kernel-digest wasm) *translator-version* (lisp-implementation-version))))
+      (if (and env (plusp (length env)))
+          (format nil "~a/~@[~a~]" (string-right-trim "/" env) (and *built-in-kernel* (own)))
+          (namestring (uiop:xdg-cache-home "cl-linux" "kernel" (own)))))))
+
+(defun load-kernel (&key jit (before-each (constantly nil)))
+  "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
+   program's own: machines need no file of it any more, nor does a core or an executable that is saved now
+   (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
+   programs need, is loaded too if the variable is set. Compiled are the functions that machines on this computer have
+   used so far; the others still are when they are first used. before-each is called before each of them is loaded, which takes
+   seconds in all, and may leave. Returns how many there are."
+  (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
+    (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
+    (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))
+    (preload cache before-each)
+    (when jit (preload-jit))
+    (module-digest)                     ; remembered, or every start of the program would compute it
+    (setf *m-path* "the kernel in this program" *built-in-kernel* t))
+  (hash-table-count *compiled*))
 
 ;;; Translated functions keep the wasm stack on the Lisp stack, and a function that is not in the cache is compiled on the
 ;;; task's thread. The tasks were seen to use up to 48 KB, the compiler of the kernel's largest functions less than 2 MB.
@@ -999,7 +1044,10 @@
   (clrhash *parked*)
   (ensure-task-stack-size)
   (setf (fill-pointer *panic-text*) 0)
-  (ensure-directories-exist *cache*)
+  ;; A program that has its kernel in it also runs where it can write nothing
+  (setf *cache-closed* (and *built-in-kernel*
+                            (not (ignore-errors (ensure-directories-exist *cache*) (sb-posix:access (string-right-trim "/" *cache*) sb-posix:w-ok) t))))
+  (unless *cache-closed* (ensure-directories-exist *cache*))
   (init-memory)
   (init-globals)
   ;; Jobs of the JIT on the last boot's table must not reach this one's

@@ -59,7 +59,7 @@
   :depends-on ("cl-linux")
   :pathname "command/"
   :serial t
-  :components ((:file "package") (:file "options") (:file "command") (:file "container")))
+  :components ((:file "package") (:file "options") (:file "command") (:file "container") (:file "bundle")))
 
 ;;; Layers compressed with zstd. zstd-pure is not in Quicklisp: https://github.com/modus-lisp/zstd-pure
 (defsystem "cl-linux/oci-zstd"

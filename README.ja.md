@@ -36,6 +36,7 @@
 - レジストリから取得した、または `docker save` で書き出したコンテナのイメージを、Docker なしで動かす: [ガイド](docs/guide.md#containers-images)
 - 動いているマシンを、プログラムごと保存する。復元は起動よりずっと速く、別のプロセスでもできる
 - ゲストのプログラムを速くする JIT (任意): `:jit t`、または `:jit :direct` (実験的。macOS/arm64 のみ)
+- カーネルとコンテナのイメージを 1 つにまとめた実行ファイル: [`cl-linux bundle`](docs/command.md#executables)
 
 まだないもの: Linux ホストでのホストのディレクトリ。
 
@@ -58,7 +59,7 @@
   `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに変換・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
-カーネルと変換器の版ごと) に置く。最初の起動は数分かかり、2回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる。
+カーネル、変換器、SBCL の版ごと) に置く。最初の起動は数分かかり、2回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる。
 
 ## インストール
 
@@ -71,6 +72,7 @@ UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # ゲストのシェ�
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
 UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # カーネルのコンソール。Ctrl-] で抜ける
 cl-linux run -it alpine:3.22   # コンテナのイメージ。UNKERNEL_WASM と GO_LINUX_GUEST_END を設定しておく
+cl-linux bundle -o cl-linux-app alpine:3.22   # その実行ファイル。上の 2 つも SBCL も要らない
 ```
 
 Quicklisp (`local-projects` に置く):

@@ -172,7 +172,7 @@
   (when (plusp (length *disks*))
     (let* ((d (aref *disks* 0)) (n (min 65536 (disk-size d))) (head (make-array n :element-type '(unsigned-byte 8))))
       (sb-sys:with-pinned-objects (head)
-        (unless (= n (%pread (disk-fd d) (sb-sys:vector-sap head) n 0)) (lerror "linux: the image ~a cannot be read" (disk-path d))))
+        (unless (= n (%pread (disk-fd d) (sb-sys:vector-sap head) n (disk-start d))) (lerror "linux: the image ~a cannot be read" (disk-path d))))
       (list (disk-size d) (hex-digest (sb-md5:md5sum-sequence head))))))
 
 (defun check-saveable ()

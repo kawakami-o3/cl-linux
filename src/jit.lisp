@@ -65,7 +65,9 @@
       (destructuring-bind (before . ours) *jit-saved-nursery*
         ;; Unless someone else has set it since
         (when (= (sb-ext:bytes-consed-between-gcs) ours)
-          (setf (sb-ext:bytes-consed-between-gcs) before)))
+          ;; Not its setf: that takes the difference from the next collection's trigger too, though raising it had not added it
+          ;; there, and fails if less than nothing is left (no collection has run meanwhile)
+          (setf (sb-alien:extern-alien "bytes_consed_between_gcs" sb-alien:unsigned-long) before)))
       (setf *jit-saved-nursery* nil))))
 
 (defun clear-jit-queue ()

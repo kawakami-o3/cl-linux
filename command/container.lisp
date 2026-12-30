@@ -15,8 +15,8 @@
 
 (defvar *signals* (list '()) "Its first: the signals that have come, the latest first")
 
-(defun note-signals ()
-  (dolist (number (list sb-unix:sigint sb-unix:sigterm))
+(defun note-signals (&rest more)
+  (dolist (number (list* sb-unix:sigint sb-unix:sigterm more))
     (let ((number number))
       (sb-sys:enable-interrupt number (lambda (&rest what) (declare (ignore what)) (sb-ext:atomic-push number (car *signals*)))))))
 
@@ -82,13 +82,19 @@
   ;; #+quicklisp would be of when this file was compiled
   (if (find-package :ql) (uiop:symbol-call :ql :quickload name :silent t) (asdf:load-system name)))
 
-(defun oci (name &rest args)
-  "Call cl-linux/oci's function name. It is loaded only now, so that programs without an image of a container need no libraries."
-  (unless (and (find-package :cl-linux/oci) (asdf:component-loaded-p "cl-linux/oci"))
+(defvar *oci-loaded* nil "Remembered, as an executable (bundle.lisp) runs where ASDF finds no system")
+
+(defun load-oci ()
+  (unless (or *oci-loaded* (and (find-package :cl-linux/oci) (asdf:component-loaded-p "cl-linux/oci")))
     ;; What a compiler says is no part of a program's output
     (let ((*standard-output* *error-output*))
       (load-system "cl-linux/oci")
       (when (asdf:find-system "zstd-pure" nil) (load-system "cl-linux/oci-zstd"))))
+  (setf *oci-loaded* t))
+
+(defun oci (name &rest args)
+  "Call cl-linux/oci's function name. It is loaded only now, so that programs without an image of a container need no libraries."
+  (load-oci)
   (apply #'uiop:symbol-call :cl-linux/oci name args))
 
 (defun mebibytes (octets) (format nil "~,1f MiB" (/ octets 1048576.0)))
@@ -226,20 +232,29 @@
                                      (make-mount :path guest :fs (first directories) :read-only read-only))))
       (mapc #'host-dir-close directories))))
 
-(defun run-image (argv)
-  (multiple-value-bind (options rest)
-      (read-options argv '(:publish :volume :env :directory :user :memory :entrypoint :terminal :interactive :allow :allow-private :jit))
+(defparameter *run-options* '(:publish :volume :env :directory :user :memory :entrypoint :terminal :interactive :allow :allow-private :jit))
+
+(defun jit-option (options)
+  (let ((jit (getf options :jit)))
+    (cond ((null jit) nil) ((string= jit "on") t) ((string= jit "direct") :direct) (t (misuse "--jit ~a: want on or direct" jit)))))
+
+(defun check-kernel ()
+  "Signal an error if there is no kernel or no guest's end: before an image is pulled for nothing."
+  (unless (or (built-in-kernel-p) (probe-file (sb-ext:parse-native-namestring (default-wasm))))
+    (lerror "linux: there is no kernel ~a (UNKERNEL_WASM)" (default-wasm)))
+  (guest-end-bytes))
+
+(defun run-image (argv &optional own-image)
+  "own-image: a function that returns the image, whatever name argv has for it."
+  (multiple-value-bind (options rest) (read-options argv (if own-image (cons :output *run-options*) *run-options*))
     (unless rest (usage))
     (let ((name (first rest)) (args (rest rest)) (ports (mapcar #'parse-port (getf options :publish)))
           (volumes (mapcar #'parse-volume (getf options :volume))) (env (parse-env (getf options :env))) (network (network options))
-          (jit (let ((jit (getf options :jit)))
-                 (cond ((null jit) nil) ((string= jit "on") t) ((string= jit "direct") :direct) (t (misuse "--jit ~a: want on or direct" jit))))))
+          (jit (jit-option options)))
       (failing-with 125
         (lambda ()
-          ;; Before an image is pulled for nothing
-          (unless (probe-file (sb-ext:parse-native-namestring (default-wasm))) (lerror "linux: there is no kernel ~a (UNKERNEL_WASM)" (default-wasm)))
-          (guest-end-bytes)
-          (let ((image (oci :ensure-image name)))
+          (check-kernel)
+          (let ((image (if own-image (funcall own-image) (oci :ensure-image name))))
             (call-with-mounts
              (lambda (mounts)
                (with-machine (m :image image :memory-bytes (* 1024 1024 (getf options :memory 512)) :env env :work-dir (getf options :directory)

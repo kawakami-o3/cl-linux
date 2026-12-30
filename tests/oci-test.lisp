@@ -674,6 +674,11 @@
                         (linux-error () t))))
           (snapshot-close s))))))
 
+(let* ((octets (file-octets (image-file-path (load-from (as-archive (plain)))))) (path (format nil "~a/two" *dir*)) (n (length octets)))
+  (write-octets path (concatenate 'octets (make-array 100 :element-type '(unsigned-byte 8)) octets octets))
+  (check "save an image that is a part of a file"
+         (equalp octets (file-octets (image-file-path (cl-linux/oci:save-image (open-image-file path :start 100 :size n) (format nil "~a/one" *dir*)))))))
+
 (sb-ext:run-program "/bin/chmod" (list "-R" "u+w" *dir*))
 (uiop:delete-directory-tree (sb-ext:parse-native-namestring *dir* nil *default-pathname-defaults* :as-directory t) :validate t :if-does-not-exist :ignore)
 (format t "~&~d checks, ~d failed~%" *count* *fails*)

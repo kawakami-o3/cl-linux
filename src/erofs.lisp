@@ -278,11 +278,11 @@
       (file-position (ew-out w) end)
       end)))
 
-(defun erofs-size (fd)
-  "The size of the image that the file fd begins with, as its superblock says, and its label; nil if it begins with none (of blocks
+(defun erofs-size (fd &optional (start 0))
+  "The size of the image that the file fd has at start, as its superblock says, and its label; nil if there is none (of blocks
    of 4096 octets)."
   (let ((v (make-array 128 :element-type '(unsigned-byte 8))))
     (flet ((get-le (at n) (loop for i below n sum (ash (aref v (+ at i)) (* 8 i)))))
-      (and (= 128 (sb-sys:with-pinned-objects (v) (%pread fd (sb-sys:vector-sap v) 128 +erofs-super-at+)))
+      (and (= 128 (sb-sys:with-pinned-objects (v) (%pread fd (sb-sys:vector-sap v) 128 (+ start +erofs-super-at+))))
            (= (get-le 0 4) +erofs-magic+) (= (aref v 12) 12) (plusp (get-le 36 4))
            (values (* +erofs-block+ (get-le 36 4)) (string-right-trim '(#\Nul) (from-latin-1 (subseq v 64 80))))))))

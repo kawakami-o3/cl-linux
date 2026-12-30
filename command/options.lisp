@@ -18,10 +18,12 @@ usage: cl-linux [--image PATH] [--memory MIB] [--allow HOST[:PORT]]... [--allow-
        cl-linux images
        cl-linux rmi IMAGE...
        cl-linux save -o FILE IMAGE
+       cl-linux bundle -o FILE [run's options] IMAGE [ARG...]    an executable that does what run would; its arguments replace ARG...
+       cl-linux bundle -o FILE                                   an executable of this command, with the kernel in it
 HOST: example.com, '*.example.com', 203.0.113.0/24, or '*' (quote a *: the shell would take it for files)
 --allow-private is --allow for internal networks and this host too; give it addresses, with their ports
 IMAGE: a registry's (redis:7, ghcr.io/owner/name), an id that images shows, or the path of an archive of docker save
-A program of the guest called run, pull, images, rmi or save: cl-linux -- run
+A program of the guest called run, pull, images, rmi, save or bundle: cl-linux -- run
 ")
   (leave 2))
 
