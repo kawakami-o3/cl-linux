@@ -99,6 +99,47 @@
   (check "no file" (null (files)))
   (check "no child" (handler-case (progn (sb-posix:waitpid -1 sb-posix:wnohang) nil) (sb-posix:syscall-error () t))))
 
+;;; What processes that were killed have left goes, and nothing else
+(let ((cache (new-cache)) (mine '("Plan.txt" "P1.lisp" "cl-linux-batch-notes.txt")))
+  (fresh)
+  (ensure-directories-exist cache)
+  (let ((gone (sb-ext:process-pid (sb-ext:run-program "/usr/bin/true" '()))) (here (format nil "cl-linux-batch-~d-1-0.fasl" (sb-posix:getpid))))
+    (dolist (n (list* here (format nil "cl-linux-batch-~d-5-3.fasl" gone) mine)) (put (format nil "~a~a" cache n) #(1)))
+    (dolist (n mine) (sb-posix:utime (format nil "~a~a" cache n) 0 0))
+    (check "made there" (compile-here cache))
+    (check "only what is nobody's went" (equal (files) (sort (list* here *pack-name* (copy-list mine)) #'string<)))))
+
+;;; It is no reason to fail
+(let ((cache (new-cache)))
+  (fresh)
+  (setf *cache* cache)
+  (ensure-directories-exist cache)
+  (mapc #'compile-to-cache *some*)
+  (sb-posix:chmod cache #o500)
+  (check "small files that cannot be put together" (progn (look cache) (functionp (ensure-compiled (first *some*)))))
+  (sb-posix:chmod cache #o700)
+  (sb-int:encapsulate 'append-file 'full (lambda (&rest what) (declare (ignore what)) (error "no space")))
+  (fresh)
+  (check "a full disk" (progn (look cache) (functionp (ensure-compiled (first *some*)))))
+  (sb-int:unencapsulate 'append-file 'full)
+  (check "leaves nothing" (= 24 (length (files))))
+  (fresh)
+  (look cache)
+  (sb-posix:chmod cache #o500)
+  (fresh)
+  (check "a pack that is there is read where nothing can be written" (compile-here cache))
+  (sb-posix:chmod cache #o700)
+  (sb-posix:chmod (pack-path) 0)
+  (fresh)
+  (look cache)
+  (check "and stays if it cannot be opened" (member *pack-name* (files) :test #'string=)))
+(let ((cache (new-cache)) (*error-output* (make-string-output-stream)) (*trace-compile* t))
+  (fresh)
+  (sb-int:encapsulate 'compile-with-notice 'closed (lambda (f &rest what) (close *error-output*) (apply f what)))
+  (check "nobody reads the messages" (compile-here cache))
+  (sb-int:unencapsulate 'compile-with-notice 'closed))
+(dolist (jobs '(0 -1 nil 500)) (fresh) (check (format nil ":jobs ~a" jobs) (compile-kernel :wasm *wasm* :cache (new-cache) :jobs jobs)))
+
 ;;; Left in the middle
 (let ((cache (new-cache)))
   (fresh)
@@ -125,8 +166,8 @@
   (fresh)
   (check "a cache with an odd name" (or (ignore-errors (look cache) t) nil)))
 
-;;; The functions are the kernel's
-(let ((cache (new-cache)))
+;;; The functions are the kernel's. The last two call each other, and are large
+(let* ((cache (new-cache)) (*first-functions* (append *first-functions* '("kw_run" "user_mode_loop"))) (*some* (first-function-indices)) (*batches* 1))
   (fresh)
   (compile-here cache)
   (flet ((size (i) (sb-kernel:%code-text-size (sb-kernel:fun-code-header (sb-kernel:%fun-fun (fdefinition (func-name i)))))))

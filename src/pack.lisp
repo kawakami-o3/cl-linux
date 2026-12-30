@@ -23,13 +23,34 @@
 (defun remove-file (name) (ignore-errors (sb-posix:unlink name)))
 (defun small-fasl (i) (format nil "~aF~d.fasl" *cache* i))
 
+(defun fasl-start-p (octets)
+  "Whether they begin as a fasl does, perhaps after a line that names SBCL (#!): load would take something else for a source file, and
+   evaluate it."
+  (and (search (map 'vector #'char-code "# FASL") octets :end2 (min 1000 (length octets))) t))
+
 (defun load-pack (path)
-  "Load a file of functions: whether all of it was there. One that was cut off between two of them loads without an error."
+  "Load a file of functions: whether all of it was there, and if not, whether the file is to blame. One that was cut off between two of
+   them loads without an error."
   (setf *pack-functions* nil)
-  (when (handler-case (handler-bind ((warning #'muffle-warning)) (load (sb-ext:parse-native-namestring path)) t)
-          (error () nil))
-    (dolist (i *pack-functions* (and *pack-functions* t))
-      (setf (gethash i *compiled*) t))))
+  (handler-case
+      (progn
+        (with-open-file (s (sb-ext:parse-native-namestring path) :element-type '(unsigned-byte 8))
+          (let ((start (make-array 1000 :element-type '(unsigned-byte 8))))
+            (read-sequence start s)
+            (unless (fasl-start-p start) (return-from load-pack (values nil t)))))
+        (handler-bind ((warning #'muffle-warning)) (load (sb-ext:parse-native-namestring path)))
+        (dolist (i *pack-functions* (values (and *pack-functions* t) (null *pack-functions*)))
+          (setf (gethash i *compiled*) t)))
+    ;; It could not be opened (no descriptor is left, say)
+    (file-error () (values nil nil))
+    (error () (values nil t))))
+
+(defun load-old-pack (path)
+  "The functions of the pack, loaded; nil if it is not there or not good, in which case it goes."
+  (when (file-there-p path)
+    (multiple-value-bind (loaded bad) (load-pack path)
+      (when bad (remove-file path))
+      (and loaded *pack-functions*))))
 
 ;;; ---- Compiling ----
 
@@ -72,6 +93,10 @@
                      ;; it: they would be other than those compiled alone, and wrong if it is replaced (direct-hooks)
                      (format s "(eval-when (:compile-toplevel) (proclaim '(ftype function ~s)))~%" (func-name i))))))
 
+;;; The names of the files begin with this, the process's number and a random one. The user may keep files of their own in the directory.
+(defparameter *batch-prefix* "cl-linux-batch-")
+(defun batch-name () (format nil "~a~a~d-~d" *cache* *batch-prefix* (sb-posix:getpid) (random 1000000 (make-random-state t))))
+
 (defun work-on-batches (batches names queue parent)
   "In a child: compile batches, whose numbers are octets in the pipe queue, until none is left. It does not return."
   (unwind-protect
@@ -79,7 +104,7 @@
          (dolist (s (list sb-unix:sigint sb-unix:sigterm sb-unix:sighup)) (sb-sys:enable-interrupt s :default))
          ;; Out of memory, SBCL would ask its terminal what to do, and wait
          (sb-ext:disable-debugger)
-         (let ((null (sb-posix:open "/dev/null" sb-posix:o-rdwr))) (dotimes (fd 3) (sb-posix:dup2 null fd)))
+         (let ((null (sb-posix:open "/dev/null" sb-posix:o-rdwr))) (dotimes (fd 3) (unless (= fd queue) (sb-posix:dup2 null fd))))
          (let ((octet (make-array 1 :element-type '(unsigned-byte 8))))
            (loop while (and (= (sb-posix:getppid) parent)
                             (= 1 (sb-sys:with-pinned-objects (octet) (sb-posix:read queue (sb-sys:vector-sap octet) 1))))
@@ -91,7 +116,7 @@
   "Compile functions in up to jobs forks of this process, calling check meanwhile, which may leave: a list of
    (fasl . the functions in it). None if the process has other threads."
   (let* ((batches (coerce (batches functions) 'vector)) (n (length batches)) (parent (sb-posix:getpid)) (done nil) (children '())
-         (names (coerce (loop for k below n collect (format nil "~aP~d.~d-~d" *cache* k parent (random 1000000 (make-random-state t)))) 'vector)))
+         (name (batch-name)) (names (coerce (loop for k below n collect (format nil "~a-~d" name k)) 'vector)))
     (flet ((fasl (k) (format nil "~a.fasl" (aref names k))))
       (unwind-protect
            (multiple-value-bind (queue in) (sb-posix:pipe)
@@ -102,7 +127,7 @@
                       (dotimes (k n) (setf (aref numbers k) k))
                       (sb-sys:with-pinned-objects (numbers) (sb-posix:write in (sb-sys:vector-sap numbers) n))
                       (sb-posix:close in))
-                    (finish-output) (finish-output *error-output*)
+                    (ignore-errors (finish-output)) (ignore-errors (finish-output *error-output*))
                     (handler-case
                         (loop repeat (min jobs n)
                               do (sb-sys:without-interrupts
@@ -137,28 +162,33 @@
   (with-open-file (in (sb-ext:parse-native-namestring name) :element-type '(unsigned-byte 8))
     (let ((octets (make-array (file-length in) :element-type '(unsigned-byte 8))))
       (read-sequence octets in)
+      (unless (fasl-start-p octets) (error "~a is no fasl" name))
       (write-sequence octets out))))
 
 (defun make-pack (files functions)
-  "Put files, which hold functions, into the pack, and load it: whether that went well. Another process may do the same: the later one stays."
-  (let* ((temporary (format nil "~aP.~d-~d" *cache* (sb-posix:getpid) (random 1000000 (make-random-state t)))) (whole (format nil "~a.whole" temporary))
-         (mark (compile-forms temporary (lambda (s) (format s "(setf cl-linux::*pack-functions* '~s)~%" functions)))))
+  "Put files, which hold functions, into the pack, and load it: whether that went well. It may not (a full disk, a file that is broken), and
+   machines start all the same. Another process may do this too: the later pack stays."
+  (let* ((temporary (batch-name)) (whole (format nil "~a.whole" temporary)) (mark nil))
     (unwind-protect
-         (progn
-           (with-open-file (out (sb-ext:parse-native-namestring whole) :direction :output :element-type '(unsigned-byte 8))
-             (dolist (f files) (append-file f out))
-             (append-file mark out))
-           (when (load-pack whole)
-             (sb-posix:rename whole (pack-path))
-             t))
+         (handler-case
+             (progn
+               (setf mark (compile-forms temporary (lambda (s) (format s "(setf cl-linux::*pack-functions* '~s)~%" functions))))
+               (with-open-file (out (sb-ext:parse-native-namestring whole) :direction :output :element-type '(unsigned-byte 8))
+                 (dolist (f files) (append-file f out))
+                 (append-file mark out))
+               (when (load-pack whole)
+                 (sb-posix:rename whole (pack-path))
+                 t))
+           (error () nil))
       (remove-file whole)
       (when mark (remove-file mark)))))
 
 (defun sweep-batches ()
-  "Remove what a process that was killed has left of this work, if old."
-  (let ((old (- (get-universal-time) 3600)))
-    (dolist (p (ignore-errors (directory (merge-pathnames "P*.*" (sb-ext:parse-native-namestring *cache*)) :resolve-symlinks nil)))
-      (ignore-errors (when (< (file-write-date p) old) (delete-file p))))))
+  "Remove what processes that were killed have left of this work."
+  (dolist (p (ignore-errors (directory (merge-pathnames (format nil "~a*.*" *batch-prefix*) (sb-ext:parse-native-namestring *cache*)) :resolve-symlinks nil)))
+    (let ((pid (ignore-errors (parse-integer (file-namestring p) :start (length *batch-prefix*) :junk-allowed t))))
+      (when (and pid (handler-case (progn (sb-posix:kill pid 0) nil) (sb-posix:syscall-error (e) (= (sb-posix:syscall-errno e) sb-posix:esrch))))
+        (ignore-errors (delete-file p))))))
 
 (defun first-function-indices ()
   "Those of *first-functions* that this kernel has."
@@ -175,7 +205,7 @@
                  ;; Not in a core that has them
                  (< *pack-worth* (length (missing))))
         (setf *pack-tried* key)
-        (let* ((old (and (file-there-p path) (or (load-pack path) (remove-file path)) *pack-functions*))
+        (let* ((old (load-old-pack path))
                (missing (missing)) (small (remove-if-not (lambda (i) (file-there-p (small-fasl i))) missing))
                (missing (set-difference missing small)) (made '()))
           (unwind-protect
@@ -203,12 +233,12 @@
 
 (defun default-jobs ()
   "The CL_LINUX_JOBS environment variable, or half of the processors, and no more than 8: the largest function takes half the time that 8 need."
-  (or (ignore-errors (max 1 (parse-integer (sb-ext:posix-getenv "CL_LINUX_JOBS"))))
+  (or (ignore-errors (parse-integer (sb-ext:posix-getenv "CL_LINUX_JOBS")))
       (max 1 (min 8 (floor (sb-alien:alien-funcall (sb-alien:extern-alien "sysconf" (function sb-alien:long sb-alien:int)) #+darwin 58 #-darwin 84) 2)))))
 
-(defun compile-kernel (&key (wasm (default-wasm)) cache (jobs (default-jobs)) (check (constantly nil)))
-  "Compile the functions of the kernel that most machines call, unless the cache has them, in jobs forks of this process: about ten seconds
-   instead of a minute for the first start of a machine. wasm and cache are new-machine's. Returns whether they are there now. Not if this
+(defun compile-kernel (&key (wasm (default-wasm)) cache jobs (check (constantly nil)))
+  "Compile the functions of the kernel that most machines call, unless the cache has them, in jobs forks of this process (at most 32; by
+   default half of the processors and at most 8, or CL_LINUX_JOBS): about ten seconds instead of a minute for the first start of a machine. wasm and cache are new-machine's. Returns whether they are there now. Not if this
    process has more than one thread, as it cannot be forked then, or if nothing can be written to the cache: machines start all the same,
    and compile functions as they are called. Call it before a machine is started; it does nothing while one runs. check is called
    several times a second meanwhile and may leave."
@@ -218,5 +248,4 @@
       (stop-direct)                     ; its functions are in the place of some of the kernel's
       (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
       (setf *cache* (or cache (default-cache wasm)))
-      (and (cache-writable-p)
-           (load-first-functions :jobs jobs :check check)))))
+      (load-first-functions :jobs (and (cache-writable-p) (max 1 (min 32 (or jobs (default-jobs))))) :check check))))

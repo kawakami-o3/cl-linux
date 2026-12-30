@@ -70,8 +70,10 @@
 (defun say-compiling (control &rest args)
   "Write a line on how compiling goes; not on a raw terminal, where a program of the guest has the screen."
   (when (and *trace-compile* (not *raw-terminal*))
-    (format *error-output* "~&[~?]~%" control args)
-    (finish-output *error-output*)))
+    ;; Nobody may read it any more
+    (ignore-errors
+     (format *error-output* "~&[~?]~%" control args)
+     (finish-output *error-output*))))
 
 (defun compile-in-memory (i)
   "Translate function i and define it, without a file."
@@ -999,9 +1001,9 @@
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
    program's own: machines need no file of it any more, nor does a core or an executable that is saved now
    (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
-   programs need, is loaded too if the variable is set. Compiled are the functions that machines on this computer have
-   used so far; the others still are when they are first used. before-each is called before each of them is loaded, which takes
-   seconds in all, and may leave. Returns how many there are."
+   programs need, is loaded too if the variable is set. Compiled are the functions that compile-kernel has
+   compiled and those that machines on this computer have used so far; the others still are when they are first used. before-each is called
+   many times while they are loaded, which may take seconds, and may leave. Returns how many there are."
   (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
     (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))

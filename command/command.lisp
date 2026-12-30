@@ -7,9 +7,8 @@
 (defun console (argv)
   (multiple-value-bind (options rest) (read-options argv '(:image :memory :timeout :allow :allow-private))
     (when rest (usage))
-    (compile-first)
     (let* ((machine (machine-options options))
-           (why (apply #'run-console :timeout (getf options :timeout) machine)))
+           (why (progn (compile-first) (apply #'run-console :timeout (getf options :timeout) machine))))
       (case (first why) ((:panic :error) 1) (:timeout 124) (t 0)))))
 
 (defun program (argv)
