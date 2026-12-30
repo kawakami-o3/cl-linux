@@ -111,7 +111,7 @@
 (defun set-up ()
   "A program ros that does what the script asks of Roswell's, with the systems that this process has."
   (sb-posix:mkdir *dir* #o700)
-  (write-file "bin/ros" (format nil "#!/bin/sh~%[ \"$1 $2\" = '-Q --' ] || exit 99~%shift 2~%exec '~a' --core '~a' --noinform --end-runtime-options --no-sysinit --no-userinit --disable-debugger --load '~a' --end-toplevel-options \"$@\"~%"
+  (write-file "bin/ros" (format nil "#!/bin/sh~%[ \"$1 $2\" = '-Q --' ] || exit 99~%[ \"$(sed -n 4p \"$3\")\" = 'exec ros -Q -- $0 \"$@\"' ] || { echo 'the fourth line is not as Roswell needs it' >&2; exit 98; }~%shift 2~%exec '~a' --core '~a' --noinform --end-runtime-options --no-sysinit --no-userinit --disable-debugger --load '~a' --end-toplevel-options \"$@\"~%"
                                 sb-ext:*runtime-pathname* sb-ext:*core-pathname* (in-dir "roswell.lisp")))
   (sb-posix:chmod (in-dir "bin/ros") #o755)
   (write-file "roswell.lisp"

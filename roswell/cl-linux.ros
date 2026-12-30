@@ -1,11 +1,9 @@
 #!/bin/sh
-#|-*- mode:lisp -*-|#
-#|
-# Closed ones would be given to the next files that are opened: a guest would read or write those
-( : 3<&0 ) 2>/dev/null || exec </dev/null
-( : 3>&1 ) 2>/dev/null || exec >/dev/null
-( : 3>&2 ) 2>/dev/null || exec 2>/dev/null
-exec ros -Q -- "$0" "$@"
+#| -*- mode:lisp -*-
+( : 9>&2 ) || exec 2<>/dev/null; ( : 9>&0 ) 2>/dev/null || exec 0<>/dev/null; ( : 9>&1 ) 2>/dev/null || exec 1<>/dev/null
+exec ros -Q -- $0 "$@"
+Roswell itself reads the fourth line, which has to be that one. The third opens what is closed of the standard streams: the next files that
+are opened would take their places, and a guest would read or write those.
 |#
 ;;;; cl-linux: programs of a Linux guest, and containers' images, from a shell. Without arguments it says how it is used; docs/command.md
 ;;;; says more. The kernel is given by the environment variable UNKERNEL_WASM.
