@@ -41,7 +41,8 @@
 ## How it fits together
 
 - **The kernel** is a wasm module. Its functions are translated to Common Lisp and compiled when first used, and kept in
-  the cache: one directory per kernel, translator and SBCL version.
+  the cache: one directory per kernel, translator and SBCL version. Those that most machines call (`src/first.lisp`, made by
+  `scripts/first-functions.lisp`) are compiled at once in forks and kept as one file (`src/pack.lisp`).
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
 - **The host's side** talks to a program in the guest over vsock: programs, mounts (9P), host programs and connections all
@@ -62,6 +63,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 |---|---|
 | `smoke.lisp` | A few of the kernel's functions, called directly |
 | `translate-test.lisp` | The translator; with `UNKERNEL_WASM`, on all of the kernel too |
+| `pack-test.lisp` | The first functions, compiled in forks (no machine runs) |
 | `vsock-test.lisp` `session-test.lisp` `block-test.lisp` | vsock, sessions, block devices |
 | `net-test.lisp` | The network device: ARP, DHCP, ping |
 | `tar-test.lisp` | tar (needs go) |

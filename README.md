@@ -57,8 +57,8 @@ Not yet: host directories on Linux hosts.
   the environment variable `GO_LINUX_GUEST_END` at it.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
-(`~/.cache/cl-linux/kernel/`, one directory per kernel, translator and SBCL version). The first boot takes minutes; later
-ones are fast. `CL_LINUX_CACHE` sets another place.
+(`~/.cache/cl-linux/kernel/`, one directory per kernel, translator and SBCL version). The command does this once, in about ten
+seconds. From Lisp the first boot takes about a minute, unless `(cl-linux:compile-kernel)` is called before; later ones are fast. `CL_LINUX_CACHE` sets another place.
 
 ## Installation
 

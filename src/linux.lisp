@@ -338,7 +338,7 @@
    network is what the guest may reach outside, by name lookups, TCP and UDP: nil (it has no network device), t (anything
    but internal networks), a list of patterns (destination-matches-p), a predicate of a destination, or what make-network
    returns, which can also permit internal networks. With it, this waits for the guest to boot and configure its
-   network: a fraction of a second, but about a minute when the kernel is run for the first time."
+   network: a fraction of a second, but about a minute when the kernel is run for the first time (see compile-kernel)."
   (let* ((network (as-network network))
          (mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))

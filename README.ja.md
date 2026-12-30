@@ -59,7 +59,8 @@
   `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに変換・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
-カーネル、変換器、SBCL の版ごと) に置く。最初の起動は数分かかり、2回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる。
+カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは約 10 秒かかる。Lisp からは、
+先に `(cl-linux:compile-kernel)` を呼ばなければ約 1 分かかる。2 回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる。
 
 ## インストール
 
