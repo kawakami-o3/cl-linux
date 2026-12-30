@@ -10,5 +10,6 @@
                 #:cmd-stdin #:cmd-stdout #:cmd-stderr #:cmd-start #:cmd-signal #:cmd-args)
   ;; What it uses of cl-linux's own parts
   (:import-from :cl-linux #:write-fd #:fd-terminal-p #:shell-on-terminal #:exit-code-of #:cmd-process #:sp-finished #:session-wait
-                #:stop-signal #:guest-end-bytes #:image-file-path #:image-file-size #:+sigkill+ #:*raw-terminal*)
+                #:stop-signal #:guest-end-bytes #:image-file-path #:image-file-size #:+sigkill+ #:*raw-terminal*
+                #:built-in-kernel-p #:load-kernel #:image-file-start #:open-image-file)
   (:export #:main #:run))

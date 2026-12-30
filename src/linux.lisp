@@ -234,15 +234,19 @@
 
 (defconstant +default-memory-bytes+ (* 256 1024 1024))
 
-(defstruct (image-file (:constructor %make-image-file)) path size)
-
-(defun open-image-file (path)
-  "Open a distribution image file. If it does not exist, signal a not-exist errno."
+(defun open-image-file (path &key start size)
+  "Open a distribution image file. If it does not exist, signal a not-exist errno. With start and size, the image is that part of the
+   file: size octets from start."
+  (check-type start (or null (integer 0)))
+  (check-type size (or null (integer 1)))
+  (unless (eq (null start) (null size)) (lerror "linux: image: a part of ~a needs both :start and :size" path))
   (let ((st (handler-case (sb-posix:stat path)
               (sb-posix:syscall-error (e)
                 (error 'linux-error :message (format nil "open ~a: ~a" path (make-errno (sb-posix:syscall-errno e)))
                                     :cause (make-errno (sb-posix:syscall-errno e)))))))
-    (%make-image-file :path (namestring path) :size (sb-posix:stat-size st))))
+    (when (and start (> (+ start size) (sb-posix:stat-size st)))
+      (lerror "linux: image: ~a has ~d octets, not ~d from ~d on" path (sb-posix:stat-size st) size start))
+    (%make-image-file :path (namestring path) :start start :size (or size (sb-posix:stat-size st)))))
 
 (defstruct (machine (:constructor %make-machine))
   env work-dir user exec-timeout max-output net
@@ -368,7 +372,7 @@
       (setf *ram-bytes* (* 65536 (ceiling size 65536))))
     (if image
         ;; An image-file is one file, whatever its name
-        (let ((disks (if (image-file-p image) (list (cons (image-file-path image) nil)) (namestring image))))
+        (let ((disks (if (image-file-p image) (list image) (namestring image))))
           (handler-case (attach-disks disks)
             (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
         (progn (close-disks) (setf *disks* (vector))))

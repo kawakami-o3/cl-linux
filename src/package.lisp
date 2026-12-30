@@ -83,7 +83,7 @@
    #:machine-shell #:machine-console-input #:run-console #:with-raw-terminal
    #:published-port-close #:published-port-shutdown
    ;; Locations
-   #:default-wasm #:default-cache))
+   #:default-wasm #:default-cache #:load-kernel))
 
 (defpackage :cl-linux.kernel
   (:use :cl))

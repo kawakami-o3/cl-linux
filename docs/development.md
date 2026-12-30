@@ -41,7 +41,7 @@
 ## How it fits together
 
 - **The kernel** is a wasm module. Its functions are translated to Common Lisp and compiled when first used, and kept in
-  the cache: one directory per kernel and translator version.
+  the cache: one directory per kernel, translator and SBCL version.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
 - **The host's side** talks to a program in the guest over vsock: programs, mounts (9P), host programs and connections all

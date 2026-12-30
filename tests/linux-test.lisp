@@ -3364,6 +3364,25 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
     (check "a missing file" (failure (image-file-config "/no/such/image")))))
 
 
+(deftest test-image-in-a-file "container"
+  (let* ((other (small-image)) (whole (octets-of-file other)) (start 777) (path (format nil "~a/program" (temp-dir "part")))
+         (junk (make-array 5000 :element-type '(unsigned-byte 8) :initial-element 255)))
+    (with-open-file (out (native-file path) :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence junk out :end start) (write-sequence whole out) (write-sequence junk out))
+    (let ((part (open-image-file path :start start :size (length whole))))
+      (check "its configuration" (equalp (image-file-config part) (image-file-config other)))
+      (let ((snapshot (with-test-machine (m :image part)
+                        (check "a machine on it" (string= (sh m "cat /bin/* > /dev/null; echo ran") (nl "ran")))
+                        (machine-snapshot m :timeout 30))))
+        (unwind-protect
+             (let ((m (restore-test-machine snapshot :image other)))
+               (unwind-protect (check "it is the same image as a file of its own" (string= (sh m "echo on") (nl "on")))
+                 (machine-close m)))
+          (snapshot-close snapshot)))
+      (check "one octet too many" (search "not as cl-linux writes it" (princ-to-string (failure (with-test-machine (m :image (open-image-file path :start start :size (1+ (length whole)))))))))
+      (check "more than there is" (search "octets, not" (princ-to-string (failure (open-image-file path :start start :size (+ (length whole) 5001))))))
+      (check "only one of the two" (search "needs both" (princ-to-string (failure (open-image-file path :start start))))))))
+
 (deftest test-snapshot-files "snapfile"
   (let* ((dir (temp-dir "files")) (file (format nil "~a/a [1]*.snap" dir))
          (jit (and (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") :direct)) (written nil))

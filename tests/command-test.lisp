@@ -46,6 +46,24 @@
   (expect "-e" (of #'cl-linux/command::parse-env '("A=1" "COMMAND_TEST_SET" "COMMAND_TEST_UNSET" "B=" "C=a=b")) '("A=1" "COMMAND_TEST_SET=its value" "B=" "C=a=b"))
   (expect "-e without a name" (of #'cl-linux/command::parse-env '("=1")) '(2 t)))
 
+(flet ((said (&rest argv) (let ((*error-output* (make-broadcast-stream))) (cl-linux/command:run argv))))
+  (loop for argv in '(() ("x") ("-o" "") ("-o") ("-t" "i") ("-o" "f" "-t") ("-o" "f" "-p" "80" "i") ("-o" "f" "-v" "x" "i") ("-o" "f" "-e" "" "i") ("-o" "f" "--allow" ":1" "i")
+                      ("-o" "f" "--jit" "off" "i") ("-o" "/" "i") ("-o" "f" "--user"))
+        do (expect (format nil "wrong: bundle ~{~s~^ ~}" argv) (apply #'said "bundle" argv) 2)))
+
+(let ((*built-in-kernel* nil) (*m-path* "a file") (variable (sb-posix:getenv "CL_LINUX_CACHE")) (wasm (default-wasm)))
+  (flet ((own () (let ((d (default-cache wasm))) (and (search (format nil "-sbcl-~a/" (lisp-implementation-version)) d) t))))
+    (unwind-protect
+         (progn
+           (sb-posix:unsetenv "CL_LINUX_CACHE")
+           (expect "the usual cache is this SBCL's" (own) t)
+           (sb-posix:setenv "CL_LINUX_CACHE" "/some/where" 1)
+           (expect "CL_LINUX_CACHE" (default-cache wasm) "/some/where/")
+           (when *m*
+             (setf *built-in-kernel* t *m-path* wasm)
+             (expect "a program's own kernel has a place of its own there" (list (own) (search "/some/where/" (default-cache wasm))) '(t 0))))
+      (if variable (sb-posix:setenv "CL_LINUX_CACHE" variable 1) (sb-posix:unsetenv "CL_LINUX_CACHE")))))
+
 (flet ((command (name &rest args) (apply (find-symbol name :cl-linux/command) args))
        (quietly (f) (let* ((*error-output* (make-string-output-stream)) (code (funcall f))) (list code (get-output-stream-string *error-output*)))))
   (let ((n (command "NETWORK" '(:allow ("a.test:443") :allow-private ("192.168.1.10:5432")))))
@@ -324,6 +342,64 @@ echo listening; wait"))
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
     (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) (sb-bsd-sockets:socket-listen s 5)
     (unwind-protect (funcall fn s (format nil "127.0.0.1:~d" (nth-value 1 (sb-bsd-sockets:socket-name s)))) (sb-bsd-sockets:socket-close s))))
+
+(defun bare (program &rest arguments)
+  "The exit code, output and errors of program, without this process's environment and in another directory."
+  (ensure-directories-exist (in-dir "elsewhere/"))
+  (call (list* "-i" "HOME=/var/empty" "PASSED=now" (format nil "XDG_CACHE_HOME=~a" (in-dir "cache")) (format nil "TMPDIR=~a" *dir*) program arguments)
+        :program "/usr/bin/env" :directory (in-dir "elsewhere/")))
+(defun leftovers () (loop for f in (uiop:run-program (list "/usr/bin/find" *dir* "-name" "*.tmp" "-o" "-name" "cl-linux-*") :output :lines) collect f))
+
+(defcase "an executable of an image"
+  (ensure-directories-exist (sb-ext:parse-native-namestring (in-dir "b [1]*/")))
+  (let ((app (in-dir "b [1]*/app")))
+    (expect "bundle" (call (list "bundle" "-o" "b [1]*/app" "-e" "GIVEN=then" "-e" "PASSED" "-v" "./there:/data" "--" *shell* "read line; echo \"$line $GIVEN $PASSED\"; echo written > /data/f; exit 5")
+                           :environment '("PASSED=then"))
+            '(0 "" ""))
+    (expect "who may run it" (logand #o777 (sb-posix:stat-mode (sb-posix:stat app))) (logandc2 #o777 (cl-linux/oci::umask)))
+    (expect "no directory of this computer was made for it" (probe-file (in-dir "there")) nil)
+    (let ((p (start (list "-i" "HOME=/var/empty" "PASSED=now" app) :program "/usr/bin/env" :input (write-file "typed-2" (lines "typed")) :directory (progn (ensure-directories-exist (in-dir "at/")) (in-dir "at/")))))
+      (expect "its own program, where nothing can be cached" (list (ended p) (rest-of-output p)) (list 5 (lines "typed then now"))))
+    (expect "a directory where it was started" (from-utf8 (file-octets (in-dir "at/there/f"))) (lines "written"))
+    (expect "other arguments, none of them SBCL's" (bare app "echo \"$@\"" "sh" "--version" "--end-runtime-options" "--help" "é") (list 0 (lines "--version --end-runtime-options --help é") ""))
+    (expect "a cache of something else" (call (list "echo ran") :program app :environment (list (format nil "CL_LINUX_CACHE=~a" (in-dir "shared[1]")) "UNKERNEL_WASM=/nowhere/to.wasm")) (list 0 (lines "ran") ""))
+    (sb-posix:symlink app (in-dir "bin/linked-app"))
+    (expect "by a link in PATH" (call (list "-c" "linked-app 'echo ran'") :program "/bin/sh") (list 0 (lines "ran") ""))
+    (expect "a signal" (first (signalled (list "trap 'exit 9' TERM; echo ready; while :; do sleep 0.1; done") '(15) :program app)) 9)
+    (expect "closed input" (call (list "-c" (format nil "exec '~a' 'cat; echo end' <&-" app)) :program "/bin/sh") (list 0 (lines "end") ""))
+    (expect "output whose reader has gone" (second (call (list "-c" (format nil "{ '~a' yes; echo $? >&2; } 2>'~a' | head -1" app (in-dir "yes-code"))) :program "/bin/sh")) (lines "y"))
+    (expect "its code" (from-utf8 (file-octets (in-dir "yes-code"))) (lines "141"))))
+
+(defcase "an executable of the command"
+  (let ((command (in-dir "command")))
+    (expect "bundle without an image" (call (list "bundle" "-o" command)) '(0 "" ""))
+    (expect "a program" (bare command "sh" "-c" "echo ran; exit 3") (list 3 (lines "ran") ""))
+    (expect "run" (bare command "run" *shell* "echo ran; exit 4") (list 4 (lines "ran") ""))
+    (expect "images" (let ((r (bare command "images"))) (list (first r) (and (search *shell* (second r)) t) (third r))) '(0 t ""))
+    (expect "wrong usage" (first (bare command "--no-such")) 2)
+    (write-file "nested" "was there before")
+    (expect "bundle by the executable, over a file" (bare command "bundle" "-o" (in-dir "nested") *shell* "echo nested") '(0 "" ""))
+    (expect "what that made" (bare (in-dir "nested")) (list 0 (lines "nested") ""))
+    (sb-posix:unlink command)
+    (expect "it needs nothing of what made it" (bare (in-dir "nested") "exit 6") (list 6 "" ""))))
+
+(defcase "bundles that are not made"
+  (expect "an image that is not there" (first (call (list "bundle" "-o" "none" "127.0.0.1:1/nothing:1"))) 1)
+  (expect "a directory that is not there" (first (call (list "bundle" "-o" "no/such/file" *shell*))) 1)
+  (expect "a kernel that is not there" (first (call (list "bundle" "-o" "none" *shell*) :environment '("UNKERNEL_WASM=/nowhere/to.wasm"))) 1)
+  (loop for (when signal code) in '((0 2 130) (1.5 15 143) (3 1 129))
+        do (let ((p (start (list "bundle" "-o" "none" *shell*))))
+             (loop repeat 1000 until (directory (in-dir "none.*.tmp")) do (sleep 0.01))
+             (sleep when)
+             (sb-ext:process-kill p signal)
+             (expect (format nil "signal ~d, ~as after it has begun" signal when) (ended p) code)))
+  (expect "nothing is left of them" (list (directory (in-dir "none*")) (remove-if-not (lambda (f) (search "none" f)) (leftovers))) '(nil nil)))
+
+(defcase "a kernel's function where nothing can be cached"
+  (let ((i (loop for f across (module-funcs *m*) for i = (func-index f)
+                 when (and (not (gethash i *compiled*)) (< 100 (- (func-body-end f) (func-body-start f)) 300)) return i))
+        (*cache* "/var/empty/none/") (*cache-closed* t))
+    (expect "is compiled" (and (functionp (ensure-compiled i)) (gethash i *compiled*)) t)))
 
 (defcase "a signal while an image is pulled"
   (loop for (command signal code) in '(("pull" 15 143) ("run" 2 130))

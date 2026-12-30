@@ -336,6 +336,9 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
   Machines that run on it go on.
 - `ensure-image` finds an image wherever it is: a path, the cache, or else the registry. `save-image` copies one from the cache to a file that
   running needs `cl-linux` alone for. From a shell: [`cl-linux run`](command.md#containers-images).
+- `(cl-linux:open-image-file "program" :start 1000 :size 8192000)` is an image that lies in another file. `:image` takes it.
+- `(cl-linux:load-kernel)` makes the kernel this program's own, before `sb-ext:save-lisp-and-die`: what is saved needs no file of the kernel. [`cl-linux bundle`](command.md#executables)
+  makes an executable with an image in it.
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
 - Layers compressed with zstd need the system `cl-linux/oci-zstd` too, and its library

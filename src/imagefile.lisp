@@ -71,17 +71,17 @@
       (unless (string= text (image-config-text c)) (error "what it says of its programs is not as cl-linux writes it"))
       (check-image-config c))))
 
-(defun read-image-config (fd)
-  "If the file fd is a container's image: what it says of its programs, and the size of its file system. nil for any other file.
+(defun read-image-config (fd &optional start size)
+  "If the file fd, or size octets of it from start, is a container's image: what it says of its programs, and the size of its file system. nil for any other file.
    An error for one that is damaged, which must not run as something else."
-  (multiple-value-bind (size label) (erofs-size fd)
-    (when (and size (string= label *image-label*))
-      (let ((n (- (sb-posix:stat-size (sb-posix:fstat fd)) size)))
+  (multiple-value-bind (fs-size label) (erofs-size fd (or start 0))
+    (when (and fs-size (string= label *image-label*))
+      (let ((n (- (or size (sb-posix:stat-size (sb-posix:fstat fd))) fs-size)))
         (unless (plusp n) (error "it ends early"))
         (when (> n +max-image-config+) (error "what follows its file system is not cl-linux's"))
         (let ((v (make-array n :element-type '(unsigned-byte 8))))
-          (unless (= n (sb-sys:with-pinned-objects (v) (%pread fd (sb-sys:vector-sap v) n size))) (error "it cannot be read"))
-          (values (parse-image-config (from-latin-1 v)) size))))))
+          (unless (= n (sb-sys:with-pinned-objects (v) (%pread fd (sb-sys:vector-sap v) n (+ (or start 0) fs-size)))) (error "it cannot be read"))
+          (values (parse-image-config (from-latin-1 v)) fs-size))))))
 
 (defun image-file-config (image)
   "What the container's image in the file image (a path, or what open-image-file returned) says of its programs, an image-config;
@@ -91,7 +91,9 @@
       (unwind-protect
            (progn
              (sb-sys:without-interrupts (setf fd (sb-posix:open path sb-posix:o-rdonly)))
-             (values (read-image-config fd)))
+             (values (if (and (image-file-p image) (image-file-start image))
+                         (read-image-config fd (image-file-start image) (image-file-size image))
+                         (read-image-config fd))))
         (when fd (sb-posix:close fd))))))
 
 (defun checked-config-text (config)
