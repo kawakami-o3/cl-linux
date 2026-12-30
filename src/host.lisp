@@ -935,14 +935,14 @@
   (clrhash *compiled*)
   (install-stubs))
 
-(defun preload (cache-dir)
-  "Load every fasl in the cache (used when building a core). Returns the number loaded."
+(defun preload (cache-dir &optional (before-each (constantly nil)))
+  "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number loaded."
   (setf *cache* cache-dir)
   (let ((n 0))
     (loop for f across (module-funcs *m*)
           for i = (func-index f)
           when (probe-file (format nil "~aF~d.fasl" cache-dir i))
-            do (ensure-compiled i) (incf n))
+            do (funcall before-each) (ensure-compiled i) (incf n))
     n))
 
 ;;; ---- Default locations ----
@@ -989,14 +989,17 @@
           (format nil "~a/~@[~a~]" (string-right-trim "/" env) (and *built-in-kernel* (own)))
           (namestring (uiop:xdg-cache-home "cl-linux" "kernel" (own)))))))
 
-(defun load-kernel (&key jit)
+(defun load-kernel (&key jit (before-each (constantly nil)))
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
    program's own: machines need no file of it any more, nor does a core or an executable that is saved now
-   (sb-ext:save-lisp-and-die, before any machine has started). Compiled are the functions that machines on this computer have
-   used so far; the others still are when they are first used. Returns how many there are."
+   (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
+   programs need, is loaded too if the variable is set. Compiled are the functions that machines on this computer have
+   used so far; the others still are when they are first used. before-each is called before each of them is loaded, which takes
+   seconds in all, and may leave. Returns how many there are."
   (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
-    (preload cache)
+    (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))
+    (preload cache before-each)
     (when jit (preload-jit))
     (module-digest)                     ; remembered, or every start of the program would compute it
     (setf *m-path* "the kernel in this program" *built-in-kernel* t))

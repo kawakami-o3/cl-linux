@@ -1924,6 +1924,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                     (list 10 (+ 2 (length code)) 1 (length code)) code)
             '(vector (unsigned-byte 8)))))
 
+(deftest test-jit-puts-the-collector-back "jit"
+  (let ((before (sb-ext:bytes-consed-between-gcs)))
+    (setf (sb-ext:bytes-consed-between-gcs) (* 4 before)
+          *jit-saved-nursery* (cons before (sb-ext:bytes-consed-between-gcs)))
+    ;; The next collection is due after less than the difference
+    (sb-sys:without-gcing
+      (setf (sb-alien:extern-alien "auto_gc_trigger" sb-alien:unsigned-long) 1000)
+      (stop-jit))
+    (check "as it was" (= before (sb-ext:bytes-consed-between-gcs)))))
+
 (deftest test-jit-takes-only-modules-of-its-form "jit"
   (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
     (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22)))
@@ -3382,6 +3392,21 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
       (check "one octet too many" (search "not as cl-linux writes it" (princ-to-string (failure (with-test-machine (m :image (open-image-file path :start start :size (1+ (length whole)))))))))
       (check "more than there is" (search "octets, not" (princ-to-string (failure (open-image-file path :start start :size (+ (length whole) 5001))))))
       (check "only one of the two" (search "needs both" (princ-to-string (failure (open-image-file path :start start))))))))
+
+(deftest test-a-kernel-of-this-program "container"
+  (let ((variables '("UNKERNEL_WASM" "GO_LINUX_GUEST_END")) (was '()) (path *m-path*) (wasm (default-wasm)) (image (small-image)))
+    (setf was (mapcar #'sb-posix:getenv variables))
+    (unwind-protect
+         (let ((n 0))
+           (check "the functions it has" (<= 3000 (load-kernel :before-each (lambda () (incf n)))))
+           (check "told of each" (>= n 1000))
+           (setf *guest-end-bytes* (and *guest-end-bytes* (copy-seq *guest-end-bytes*)))
+           (mapc #'sb-posix:unsetenv variables)
+           (check "an image without the variables" (string= (with-test-machine (m :image image) (sh m "echo ran")) (nl "ran")))
+           (check "and once more" (built-in-kernel-p))
+           (check "loading it twice" (plusp (load-kernel))))
+      (loop for v in variables for value in was do (when value (sb-posix:setenv v value 1)))
+      (setf *built-in-kernel* nil *m-path* (or path wasm)))))
 
 (deftest test-snapshot-files "snapfile"
   (let* ((dir (temp-dir "files")) (file (format nil "~a/a [1]*.snap" dir))

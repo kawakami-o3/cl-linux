@@ -246,7 +246,7 @@
                                     :cause (make-errno (sb-posix:syscall-errno e)))))))
     (when (and start (> (+ start size) (sb-posix:stat-size st)))
       (lerror "linux: image: ~a has ~d octets, not ~d from ~d on" path (sb-posix:stat-size st) size start))
-    (%make-image-file :path (namestring path) :start start :size (or size (sb-posix:stat-size st)))))
+    (%make-image-file :path (if (stringp path) path (sb-ext:native-namestring path)) :start start :size (or size (sb-posix:stat-size st)))))
 
 (defstruct (machine (:constructor %make-machine))
   env work-dir user exec-timeout max-output net

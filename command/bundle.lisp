@@ -32,10 +32,14 @@
   (let* ((path (sb-ext:native-namestring sb-ext:*runtime-pathname*)) (whole (sb-posix:stat-size (sb-posix:stat path))))
     (open-image-file path :start (- whole +core-mark+ size) :size size)))
 
+(defun directory-for-temporaries () (let ((d (sb-ext:posix-getenv "TMPDIR"))) (if (member d '(nil "") :test #'equal) "/tmp" (string-right-trim "/" d))))
+
 (defun start (options args size)
   "The executable's program: the command, or if size is given its own image's, with the options and arguments it was made with."
   (plug-standard-streams)
   (setf *random-state* (make-random-state t) (car *signals*) '()) ; the saved state is the same at every start
+  ;; Not the program without them: that may be another than was meant
+  (unless sb-ext:*posix-argv* (complain "the arguments are not UTF-8") (uiop:quit 2 nil))
   (let ((*package* (find-package :cl-user)) (argv (rest sb-ext:*posix-argv*)))
     (if size
         (uiop:quit (call-with-signals (lambda () (run-image (append options '("image") (or argv args)) (lambda () (own-image size))))) nil)
@@ -73,24 +77,28 @@
              (sleep 0.05))
         (unless ended
           (ignore-errors (sb-posix:kill pid sb-posix:sigkill))
-          (ignore-errors (sb-posix:waitpid pid 0)))))))
+          (ignore-errors (sb-posix:waitpid pid 0))
+          ;; What it was compiling (compile-to-cache)
+          (ignore-errors (mapc #'delete-file (directory (format nil "~aF*.~d-*.*" (default-cache) pid) :resolve-symlinks nil))))))))
 
-(defun warm-up (options image)
-  "Run a machine as the executable will, for the kernel's functions that it needs to be compiled and in the cache."
-  (let ((directory (sb-posix:mkdtemp (format nil "~a/cl-linux-XXXXXX" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp"))))))
-    (unwind-protect
-         (flet ((try (mounts)
-                  (with-machine (m :image image :memory-bytes (* 1024 1024 (getf options :memory 512)) :mounts mounts
-                                   :network (if image (network options) t) :jit (jit-option options))
-                    ;; An image need not have a shell
-                    (ignore-errors
-                     (machine-exec m (list "sh" "-c" "cd /tmp && echo a | cat > cl-linux.$$ && ls -l / > /dev/null; rm -f cl-linux.$$
+(defun warm-up (options image directory)
+  "Run a machine as the executable will, for the kernel's functions that it needs to be compiled and in the cache. directory: an empty one to mount."
+  (flet ((try (mounts)
+           (with-machine (m :image image :memory-bytes (* 1024 1024 (getf options :memory 512)) :mounts mounts
+                            :network (if image (network options) t) :jit (jit-option options))
+             ;; An image need not have a shell
+             (ignore-errors
+              (machine-exec m (list "sh" "-c" "cd /tmp && echo a | cat > cl-linux.$$ && ls -l / > /dev/null; rm -f cl-linux.$$
 if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeout 60)))))
-           (let ((fs (open-host-dir directory)))
-             (unwind-protect (handler-case (try (list (make-mount :path "/mnt" :fs fs)))
-                               ;; Mounts need macOS
-                               (error () (try '())))
-               (host-dir-close fs))))
+    (let ((fs (open-host-dir directory)))
+      (unwind-protect (handler-case (try (list (make-mount :path "/mnt" :fs fs)))
+                        ;; Mounts need macOS
+                        (error () (try '())))
+        (host-dir-close fs)))))
+
+(defun warm-up-in-child (options image)
+  (let ((directory (sb-posix:mkdtemp (format nil "~a/cl-linux-XXXXXX" (directory-for-temporaries)))))
+    (unwind-protect (call-in-child "a first run" (lambda () (warm-up options image directory)))
       (uiop:delete-directory-tree (sb-ext:parse-native-namestring directory nil *default-pathname-defaults* :as-directory t) :validate t))))
 
 (defun save-core (file options args size)
@@ -104,6 +112,8 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
 (defun append-image (file fd start size)
   "Put the size octets of fd from start behind the executable file, in front of a copy of its mark."
   (with-open-file (out (sb-ext:parse-native-namestring file) :direction :io :if-exists :overwrite :element-type '(unsigned-byte 8))
+    ;; save-lisp-and-die lets everybody read and run it, whatever the umask
+    (let ((mask (sb-posix:umask #o77))) (sb-posix:umask mask) (sb-posix:fchmod (sb-sys:fd-stream-fd out) (logandc2 #o777 mask)))
     (let* ((end (file-length out)) (mark (make-array +core-mark+ :element-type '(unsigned-byte 8))) (buffer (make-array 1048576 :element-type '(unsigned-byte 8))))
       (flet ((word (at) (loop for i below 8 sum (ash (aref mark (+ at i)) (* 8 i)))))
         (when (> end +core-mark+)
@@ -120,13 +130,11 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
                      (when (zerop n) (lerror "linux: bundle: the image ends early"))
                      (write-sequence buffer out :end n)
                      (decf left n)))
-          (write-sequence mark out))))
-    (finish-output out)
-    ;; save-lisp-and-die lets everybody run it, whatever the umask
-    (let ((mask (sb-posix:umask #o77))) (sb-posix:umask mask) (sb-posix:fchmod (sb-sys:fd-stream-fd out) (logandc2 #o777 mask)))))
+          (write-sequence mark out))))))
 
 (defun make-bundle (file options option-argv args image)
-  (let ((temporary (format nil "~a.~d.tmp" file (sb-posix:getpid))) (fd nil) (made nil) (size (and image (image-file-size image))))
+  ;; Beside file, under a name that is not longer than one can be
+  (let ((temporary (format nil "~acl-linux-~d.tmp" (subseq file 0 (1+ (or (position #\/ file :from-end t) -1))) (sb-posix:getpid))) (fd nil) (made nil) (size (and image (image-file-size image))))
     (unwind-protect
          (progn
            ;; First of all, as the rest takes long
@@ -135,8 +143,8 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
            (setf made t)
            ;; Open from now on: the cache may let go of the file meanwhile
            (when image (setf fd (sb-posix:open (image-file-path image) sb-posix:o-rdonly)))
-           (call-in-child "a first run" (lambda () (warm-up options image)))
-           (load-kernel :jit (eq t (jit-option options)))
+           (warm-up-in-child options image)
+           (load-kernel :jit (eq t (jit-option options)) :before-each #'check-signals)
            (check-signals)
            (call-in-child "saving" (lambda () (save-core temporary option-argv args size)))
            (append-image temporary fd (or (and image (image-file-start image)) 0) size)
@@ -153,6 +161,7 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
       ;; What is wrong is told now, not when the executable runs
       (mapc #'parse-port (getf options :publish)) (mapc #'parse-volume (getf options :volume)) (parse-env (getf options :env))
       (network options) (jit-option options)
+      (when (and (equal (getf options :entrypoint) "") (null (rest rest))) (misuse "--entrypoint \"\" leaves no program to run: give one after IMAGE"))
       (when (ignore-errors (= sb-posix:s-ifdir (logand sb-posix:s-ifmt (sb-posix:stat-mode (sb-posix:stat file))))) (misuse "-o ~a: it is a directory" file))
       (let ((code (call-with-signals (lambda ()
                                        (check-kernel)

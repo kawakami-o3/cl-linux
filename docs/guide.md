@@ -337,7 +337,8 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - `ensure-image` finds an image wherever it is: a path, the cache, or else the registry. `save-image` copies one from the cache to a file that
   running needs `cl-linux` alone for. From a shell: [`cl-linux run`](command.md#containers-images).
 - `(cl-linux:open-image-file "program" :start 1000 :size 8192000)` is an image that lies in another file. `:image` takes it.
-- `(cl-linux:load-kernel)` makes the kernel this program's own, before `sb-ext:save-lisp-and-die`: what is saved needs no file of the kernel. [`cl-linux bundle`](command.md#executables)
+- `(cl-linux:load-kernel)` makes the kernel this program's own, before `sb-ext:save-lisp-and-die`: what is saved needs no file of the kernel, nor of
+  `GO_LINUX_GUEST_END`, if that was set. A machine with another `:wasm` takes its place. [`cl-linux bundle`](command.md#executables)
   makes an executable with an image in it.
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
