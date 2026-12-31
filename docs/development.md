@@ -5,7 +5,7 @@
 | Path | Contents |
 |---|---|
 | `cl-linux.asd` | The system definition |
-| `src/wasm.lisp` `translate.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, and the runtime helpers |
+| `src/wasm.lisp` `translate.lisp` `state.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, the state its functions read, and the runtime helpers |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
 | `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`) |
 | `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
@@ -41,7 +41,7 @@
 ## How it fits together
 
 - **The kernel** is a wasm module. Its functions are translated to Common Lisp and compiled when first used, and kept in
-  the cache: one directory per kernel, translator and SBCL version. Those that most machines call (`src/first.lisp`, made by
+  the cache: one directory per kernel, translator, layout of the state (`src/state.lisp`) and SBCL version. Those that most machines call (`src/first.lisp`, made by
   `scripts/first-functions.lisp`) are compiled at once in forks and kept as one file (`src/pack.lisp`).
   Of the others, those that have come together since are put into a second file when a machine starts.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept

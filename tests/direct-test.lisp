@@ -25,7 +25,7 @@
          (let ((memory (make-array (ash *ram-bytes* -3) :element-type '(unsigned-byte 64))))
            (sb-sys:with-pinned-objects (memory)
              (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** 0 (sb-sys:vector-sap memory) 0 *ram-bytes*))
-           (list memory (copy-seq cl-linux.kernel::**globals**)))))
+           (list memory (cl-linux.kernel::kernel-globals)))))
   (let ((without (booted nil)) (with (booted t)))
     (check "what is looked for before the kernel runs is found, and leaves memory and globals as they were" (and **monitor** **isa-off** (equalp without with)))))
 
@@ -49,7 +49,7 @@
 (defvar *cpu*)
 (defun flush-page (va) (funcall (kernel-function "kw_flush_tlb_range") *cpu* va (+ va 4096)))
 ;; The kernel's stack, and what its boot does for kwemu
-(setf (aref cl-linux.kernel::**globals** 0) (- +tables+ 4096))
+(setf (cl-linux.kernel::global-at 0) (- +tables+ 4096))
 (funcall (kernel-function "kw_cpu_setup"))
 (setf *cpu*                             ; kw_set_pgd says where the kernel's struct kw_cpu is
   (progn (funcall (kernel-function "kw_set_pgd") #x123456789abcd000)
@@ -71,7 +71,7 @@
 
 ;; What of kwemu's cannot be found does not keep the other from being found
 (let ((monitor (list **resv-off** **resv-size-off**)) (isa **isa-off**)
-      (before (list (m64 (+ *cpu* **isa-off**)) (copy-seq cl-linux.kernel::**globals**))))
+      (before (list (m64 (+ *cpu* **isa-off**)) (cl-linux.kernel::kernel-globals))))
   (flet ((probe (&optional broken)
            (when broken (sb-int:encapsulate broken 'broken (lambda (f &rest args) (declare (ignore f args)) (error "not to be found"))))
            (probe-kwemu (lambda () (list (kernel-function "kw_cpu_setup") (kernel-function "kw_set_pgd") **kwemu**)))
@@ -81,7 +81,7 @@
     (check "and the other way round" (equal (probe 'find-monitor) (list nil isa)))
     (check "neither, if there is no trying kwemu" (equal (probe 'call-with-kwemu) '(nil nil)))
     (check "both, where they were" (and (equal (probe) (list t isa)) (equal monitor (list **resv-off** **resv-size-off**))))
-    (check "nothing of the guest's changed by it" (equalp before (list (m64 (+ *cpu* isa)) cl-linux.kernel::**globals**)))))
+    (check "nothing of the guest's changed by it" (equalp before (list (m64 (+ *cpu* isa)) (cl-linux.kernel::kernel-globals))))))
 (setf (m64 *cpu*) 0 (m64 (+ *cpu* 16)) 0)
 (reset-maps)
 (set-pgd)

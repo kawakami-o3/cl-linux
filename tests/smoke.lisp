@@ -14,7 +14,7 @@
 
 (let* ((base (* 200 1024 1024)))
   ;; Put the stack pointer (global 0) in free space
-  (setf (aref cl-linux.kernel::**globals** 0) (+ base (* 8 1024 1024)))
+  (setf (cl-linux.kernel::global-at 0) (+ base (* 8 1024 1024)))
   (mem-put (+ base 4096) (sb-ext:string-to-octets (format nil "n=%d s=%s x=%lx u=%u~c" (code-char 0))))
   (mem-put (+ base 8192) (sb-ext:string-to-octets (format nil "hello~c" (code-char 0))))
   ;; Variadic arguments: int (4) / char* aligned to 8 / long / unsigned int

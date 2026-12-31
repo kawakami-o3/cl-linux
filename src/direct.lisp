@@ -605,7 +605,7 @@
    before after it. nil when there is no room, or kwemu's place is not found."
   (declare (type function fn cpu-setup set-pgd run))
   (let* ((ram *ram-bytes*) (scratch-bytes (* 512 1024)) (scratch (- ram scratch-bytes)) (image (initial-memory-bytes))
-         (globals (copy-seq cl-linux.kernel::**globals**))
+         (globals (cl-linux.kernel::kernel-globals))
          (marker #x5a5a5a5a5000) (va #x2345678aa000) (tables scratch) (code (+ scratch #x4000)) (data (+ scratch #x5000))
          (regs (+ scratch #x6000)))
     (when (> image scratch) (return-from call-with-kwemu nil))
@@ -619,7 +619,7 @@
         (save saved-scratch scratch)
         (unwind-protect
              (progn
-               (setf (aref cl-linux.kernel::**globals** 0) (- ram 4096))
+               (setf (cl-linux.kernel::global-at 0) (- ram 4096))
                (funcall cpu-setup)
                ;; kw_set_pgd says where the kernel's struct kw_cpu is
                (funcall set-pgd marker)
@@ -639,7 +639,7 @@
                                 (logand (the integer (funcall run cpu regs)) #xffffffff)))))))
           (restore saved 0)
           (restore saved-scratch scratch)
-          (replace cl-linux.kernel::**globals** globals))))))
+          (setf (cl-linux.kernel::kernel-globals) globals))))))
 
 (defun find-monitor (cpu end regs code va data run)
   "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of

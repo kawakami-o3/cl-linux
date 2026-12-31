@@ -14,7 +14,7 @@
 (setf *first-functions* (mapcar #'fname-of *some*) *pack-worth* 5 *pack-merge* 15 *batches* 6)
 
 (defvar *place* 0)
-(defun new-cache () (format nil "~a/~d/" *root* (incf *place*)))
+(defun new-cache () (cache-in (format nil "~a/~d/" *root* (incf *place*)) *wasm*))
 (defun fresh () "As if this process had just begun." (load-module *wasm*) (setf *pack-tried* nil))
 (defun files () (sort (mapcar #'file-namestring (directory (format nil "~a*.*" *cache*) :resolve-symlinks nil)) #'string<))
 (defun small-files () (count #\F (files) :key (lambda (n) (char n 0))))
@@ -48,6 +48,10 @@
     (put (pack-path) (map '(vector (unsigned-byte 8)) #'char-code "no fasl"))
     (fresh)
     (check "nor another file" (not (look cache)))))
+
+(let ((directory (format nil "~a/~d" *root* (incf *place*))))
+  (fresh)
+  (check "in a part of the directory that is asked for" (and (compile-here directory) (equal *cache* (cache-in directory *wasm*)) (file-there-p (pack-path)))))
 
 ;;; More of them later: what the pack has is kept
 (let ((cache (new-cache)) (all *first-functions*))

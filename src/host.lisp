@@ -163,7 +163,7 @@
 
 (defun init-globals ()
   (loop for g in (module-globals *m*) for i from 0
-        do (setf (aref cl-linux.kernel::**globals** i) (eval-const (global-init g)))))
+        do (setf (cl-linux.kernel::global-at i) (eval-const (global-init g)))))
 
 (defun trap-slot (&rest args) (declare (ignore args)) (cl-linux.kernel::trap "call_indirect to an empty table slot"))
 
@@ -891,7 +891,7 @@
         *vsock* (make-vsock-host #'vsock-deliver)
         ;; There are no imported globals (if there are none, the export index is the position in globals as is)
         *irq-word* (progn (assert (notany (lambda (im) (eq (import-kind im) :global)) (module-imports *m*)))
-                          (ldb (byte 32 0) (aref cl-linux.kernel::**globals** (export-index "wasm_host_irqs" :global))))))
+                          (ldb (byte 32 0) (cl-linux.kernel::global-at (export-index "wasm_host_irqs" :global))))))
 
 (defun host-functions ()
   "Import name -> function"
@@ -992,8 +992,8 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "3"
-  "Bump when the translator's output changes. It is part of the default cache location, so stale caches are not used.")
+(defparameter *translator-version* "4"
+  "Bump when the translator's output changes. It is part of the cache's location, so stale caches are not used.")
 
 (defun default-wasm ()
   "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable, unless load-kernel has made one this program's."
@@ -1008,8 +1008,9 @@
 (defun hex-digest (octets) (format nil "~(~{~2,'0x~}~)" (coerce octets 'list)))
 
 (defun kernel-digest (wasm)
-  "The kernel file's MD5 as hex, remembered while the file's path, size and modification time stay the same."
-  (when (and *built-in-kernel* (equal wasm *m-path*)) (return-from kernel-digest (module-digest)))
+  "The MD5 of the kernel wasm as hex: of the one loaded, if it is from there (the file may be another by now, or gone), or else the file's,
+   remembered while its path, size and modification time stay the same."
+  (when (and *m* (equal wasm *m-path*)) (return-from kernel-digest (module-digest)))
   (let* ((st (sb-posix:stat wasm))
          (key (list (namestring (truename wasm)) (sb-posix:stat-size st) (sb-posix:stat-mtime st))))
     (or (gethash key *kernel-digests*)
@@ -1023,16 +1024,22 @@
            *module-digest*
            (setf *module-digest* (cons *m* (hex-digest (sb-md5:md5sum-sequence (module-bytes *m*))))))))
 
+(defun cache-in (directory wasm)
+  "The part of directory where translated and compiled functions are stored: one for each kernel (by its MD5), translator version,
+   layout of the kernel's state and SBCL version. Functions of another would load without an error, and then read and write
+   memory at the wrong places. directory itself, if it is such a part already (default-cache's value, say)."
+  (let ((own (format nil "~a-v~a-~a-sbcl-~a" (kernel-digest wasm) *translator-version* cl-linux.kernel::*k-layout* (lisp-implementation-version)))
+        (directory (if (pathnamep directory) (sb-ext:native-namestring directory) directory)))
+    (setf directory (if (string= directory "") "." (string-right-trim "/" directory)))
+    (if (uiop:string-suffix-p directory (format nil "/~a" own))
+        (format nil "~a/" directory)
+        (format nil "~a/~a/" directory own))))
+
 (defun default-cache (&optional (wasm (default-wasm)))
-  "Where translated and compiled functions are stored: the CL_LINUX_CACHE environment variable, or else under the
-   user's cache directory, separated by kernel MD5, translator version and SBCL version (so functions from another
-   kernel, an old translator or another compiler are never used). Under CL_LINUX_CACHE it is the user who keeps them apart, but not
-   for a program with a kernel of its own, which may be older than what the variable was set for."
+  "Where translated and compiled functions are stored: a part (cache-in) of the directory in the CL_LINUX_CACHE environment variable, or
+   else of cl-linux/kernel/ under the user's cache directory."
   (let ((env (sb-ext:posix-getenv "CL_LINUX_CACHE")))
-    (flet ((own () (format nil "~a-v~a-sbcl-~a/" (kernel-digest wasm) *translator-version* (lisp-implementation-version))))
-      (if (and env (plusp (length env)))
-          (format nil "~a/~@[~a~]" (string-right-trim "/" env) (and *built-in-kernel* (own)))
-          (namestring (uiop:xdg-cache-home "cl-linux" "kernel" (own)))))))
+    (cache-in (if (plusp (length env)) env (namestring (uiop:xdg-cache-home "cl-linux" "kernel/"))) wasm)))
 
 (defun load-kernel (&key jit (before-each (constantly nil)))
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this

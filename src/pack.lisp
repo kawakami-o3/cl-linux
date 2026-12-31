@@ -26,7 +26,6 @@
 (pushnew 'forget-more-tried sb-ext:*save-hooks*)
 
 (defun pack-path ()
-  "It names SBCL's version: under CL_LINUX_CACHE, versions may share a directory."
   (format nil "~afirst-~a.fasl" *cache* (lisp-implementation-version)))
 
 (defun more-path () (format nil "~amore-~a.fasl" *cache* (lisp-implementation-version)))
@@ -344,5 +343,5 @@
                 (and *result* (not (wait-workers-idle))))
       (stop-direct)                     ; its functions are in the place of some of the kernel's
       (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
-      (setf *cache* (or cache (default-cache wasm)))
+      (setf *cache* (if cache (cache-in cache wasm) (default-cache wasm)))
       (load-first-functions :jobs (and (cache-writable-p) (max 1 (min 32 (or jobs (default-jobs))))) :check check))))

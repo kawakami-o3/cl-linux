@@ -112,19 +112,40 @@
 
 ;;; ---- What a module must be ----
 
+(defparameter *jit-form-names*
+  (let ((names (make-hash-table :test 'eq)))
+    (dolist (n (append
+                ;; The function, its variables and its control
+                '(lambda let let* declare type ignorable optimize speed safety debug sb-sys:system-area-pointer
+                  setq psetq setf values block tagbody go return-from progn if when case t nil)
+                ;; Arithmetic; quote is (coerce x 'single-float)'s
+                '(= /= < <= > >= + - * / logand logior logxor abs float-sign fceiling ffloor ftruncate fround
+                  coerce quote single-float double-float ldb byte sb-c::mask-signed-field)
+                (mapcar (lambda (s) (intern (string-upcase s) :cl-linux.kernel))
+                        '("fn" "i32" "i64" "b" "w32" "u32" "u64" "trap" "loop-check"
+                          "i32.add" "i32.sub" "i32.mul" "i32.div_s" "i32.div_u" "i32.rem_s" "i32.rem_u"
+                          "i64.add" "i64.sub" "i64.mul" "i64.div_s" "i64.div_u" "i64.rem_s" "i64.rem_u"
+                          "i32.shl" "i32.shr_s" "i32.shr_u" "i32.rotl" "i32.rotr" "i32.clz" "i32.ctz" "i32.popcnt"
+                          "i64.shl" "i64.shr_s" "i64.shr_u" "i64.rotl" "i64.rotr" "i64.clz" "i64.ctz" "i64.popcnt"
+                          "fmin" "fmax" "fsqrt" "trunc-checked" "trunc-sat" "f32<-bits" "f64<-bits" "bits<-f32" "bits<-f64"
+                          ;; The memory. The translator writes the last three at the start of a function and nowhere else
+                          "mem" "ea" "memory-copy" "memory-fill" "%k" "*k*" "**mem**"))
+                (mapcar #'third *loads*) (mapcar #'second *stores*))
+               names)
+      (setf (gethash n names) t)))
+  "What a translated module may be made of, besides the variables and labels the translator makes up")
+
 (defun jit-form-safe-p (form)
   "Whether the translated module uses nothing but its arguments and the memory: no call (its function indexes
-   would name the kernel's functions), no global, no memory size or growth (the kernel's)."
-  (labels ((walk (x)
+   would name the kernel's functions), no global, no memory size or growth (the kernel's). It is so if every name in it is
+   known not to be one of these: a name that is new in the translator's output is refused until it is listed."
+  (labels ((made-up-p (x)
+             (let ((n (symbol-name x)))
+               (and (eq (symbol-package x) (find-package :cl-linux.kernel))
+                    (> (length n) 1) (find (char n 0) "VTPRBL") (every #'digit-char-p (subseq n 1)))))
+           (walk (x)
              (cond ((consp x) (and (walk (car x)) (walk (cdr x))))
-                   ((symbolp x)
-                    (not (or (member x '(cl-linux.kernel::**globals** cl-linux.kernel::**mem-pages**
-                                         cl-linux.kernel::memory-grow cl-linux.kernel::host-call
-                                         cl-linux.kernel::**table** cl-linux.kernel::**imports**))
-                             (let ((n (symbol-name x)))
-                               (and (eq (symbol-package x) (find-package :cl-linux.kernel))
-                                    (> (length n) 1) (char= (char n 0) #\F)
-                                    (every #'digit-char-p (subseq n 1)))))))
+                   ((symbolp x) (or (gethash x *jit-form-names*) (made-up-p x)))
                    (t t))))
     (walk form)))
 
@@ -172,7 +193,7 @@
 
 ;;; ---- On disk ----
 
-(defparameter *jit-format-version* "2"
+(defparameter *jit-format-version* "3"
   "Bump when what a module's fasl holds changes without the translator's version changing: the rules of what
    module is taken (jit-module-form), or the form a fasl is written in. A fasl found on disk is installed without
    those checks, so the directory must name them.")

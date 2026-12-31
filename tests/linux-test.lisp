@@ -89,6 +89,16 @@
       (write-sequence (make-array size :element-type '(unsigned-byte 8) :initial-element 0) out))
     path))
 
+(deftest test-new-keeps-the-kernel-in-a-part-of-its-cache "new"
+  (let ((directory (sb-posix:mkdtemp (format nil "~acache-XXXXXX" (uiop:temporary-directory)))))
+    (unwind-protect
+         (progn
+           (with-test-machine (m :cache directory)
+             (check "a machine runs with a cache of its own" (string= (machine-run m '("echo" "hi") :output :string) (format nil "hi~%")))
+             (check "in a part of it" (equal *cache* (cache-in directory (default-wasm)))))
+           (with-test-machine (m) (check "the next has the usual one" (equal *cache* (default-cache)))))
+      (uiop:delete-directory-tree (uiop:ensure-directory-pathname directory) :validate t :if-does-not-exist :ignore))))
+
 (deftest test-new-refuses-what-the-kernel-cannot-run "new"
   ;; go-linux's memoryImage is an image in memory; here the same sizes are files.
   (loop for (name args) in `(("a megabyte of memory" (:memory-bytes ,(* 1024 1024)))
@@ -2059,16 +2069,54 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
            (check "and translated, and those are not" (and (not (logbitp +isa-aes+ (isa m))) (not (logbitp +isa-lse+ (isa m))) (logbitp +isa-crc32+ (isa m)))))
       (sb-int:unencapsulate 'custom-bytes 'without-aes))))
 
-(defun wasm-module (body)
-  "A module of the form kwemu's JIT makes, f's body (after its locals) the octets body."
+(defun wasm-module (body &optional more)
+  "A module of the form kwemu's JIT makes, f's body (after its locals) the octets body. more: sections before the exports."
   (let ((code (append '(0) body '(#x0b))))
     (coerce (append '(0 #x61 #x73 #x6d 1 0 0 0)
                     '(1 9 1 #x60 4 #x7e #x7e #x7e #x7e 1 #x7e)                      ; (i64 i64 i64 i64) -> i64
                     '(2 15 1 3 #x65 #x6e #x76 6 #x6d #x65 #x6d #x6f #x72 #x79 2 0 0) ; env.memory, 32-bit
-                    '(3 2 1 0)
+                    '(3 2 1 0) more
                     '(7 5 1 1 #x66 0 0)                                              ; export f
                     (list 10 (+ 2 (length code)) 1 (length code)) code)
             '(vector (unsigned-byte 8)))))
+
+(deftest test-jit-refuses-what-reaches-the-kernel "jit"
+  (loop for (what body) in '(("to read a global" (#x23 0)) ("to set a global" (#x20 0 #x24 0 #x20 0)) ("a call" (#x20 0 #x20 0 #x20 0 #x20 0 #x10 0))
+                             ("a call by the table" (#x20 0 #x20 0 #x20 0 #x20 0 #x41 0 #x11 0 0))
+                             ("the memory's size" (#x3f 0 #xac)) ("to grow it" (#x41 1 #x40 0 #xac)))
+        for module = (wasm-module body '(4 4 1 #x70 0 1 6 6 1 #x7e 1 #x42 0 #x0b)) ; a table and a global
+        ;; Such modules are translated without an error: it is the check that refuses them
+        do (check (format nil "refused: ~a" what)
+                  (and (null (jit-module-form module))
+                       (let ((m (read-module-octets module))) (null (jit-form-safe-p (cddr (translate-function m (aref (module-funcs m) 0)))))))))
+  (check "one that has a table and a global and leaves them alone is not" (jit-module-form (wasm-module '(#x20 1) '(4 4 1 #x70 0 1 6 6 1 #x7e 1 #x42 0 #x0b)))))
+
+(deftest test-jit-takes-every-instruction "jit"
+  (let ((push-of '((:i32 #x20 0 #xa7) (:i64 #x20 1) (:f32 #x20 0 #xa7 #xbe) (:f64 #x20 1 #xbf)))
+        (to-i64 '((:i32 #xad) (:i64) (:f32 #xbc #xad) (:f64 #xbd)))
+        (inputs '((#x45 :i32) (#x46 #x4f :i32) (#x50 #x5a :i64) (#x5b #x60 :f32) (#x61 #x66 :f64) (#x67 #x78 :i32) (#x79 #x8a :i64)
+                  (#x8b #x98 :f32) (#x99 #xa6 :f64) (#xa7 :i64) (#xa8 #xa9 :f32) (#xaa #xab :f64) (#xac #xad :i32) (#xae #xaf :f32) (#xb0 #xb1 :f64)
+                  (#xb2 #xb3 :i32) (#xb4 #xb5 :i64) (#xb6 :f64) (#xb7 #xb8 :i32) (#xb9 #xba :i64) (#xbb #xbc :f32) (#xbd :f64) (#xbe :i32) (#xbf :i64)
+                  (#xc0 #xc1 :i32) (#xc2 #xc4 :i64)))
+        (refused '()) (n 0))
+    (labels ((input (op) (loop for (from . rest) in inputs when (<= from op (if (rest rest) (first rest) from)) return (first (last rest))))
+             (of (type) (rest (assoc type push-of)))
+             (try (what type &rest code)
+               (incf n)
+               (let ((form (jit-module-form (wasm-module (append (apply #'append code) (rest (assoc type to-i64)))))))
+                 (unless (and form (jit-compile-form form)) (push what refused)))))
+      (loop for op being the hash-keys of *binops* using (hash-value (type . nil))
+            do (try op type (of (input op)) (of (input op)) (list op)))
+      (loop for op being the hash-keys of *unops* using (hash-value (type . nil)) do (try op type (of (input op)) (list op)))
+      (loop for (op type) in *loads* do (try op type (of :i32) (list op 0 8)))
+      (loop for (op) in *stores* for type in '(:i32 :i64 :f32 :f64 :i32 :i32 :i64 :i64 :i64) do (try op :i64 (of :i32) (of type) (list op 0 8) (of :i64)))
+      (dotimes (i 8) (try (list :sat i) (if (< i 4) :i32 :i64) (of (if (member i '(0 1 4 5)) :f32 :f64)) (list #xfc i)))
+      (try :constants :f64 '(#x43 0 0 0 63 #xbb #x44 0 0 0 0 0 0 0 63 #xa0))
+      (try :select :i64 (of :i64) '(#x42 1) (of :i32) '(#x1b))
+      (try :copy-and-fill :i64 (of :i32) (of :i32) (of :i32) '(#xfc 10 0 0) (of :i32) (of :i32) (of :i32) '(#xfc 11 0) (of :i64))
+      (try :branches :i64 '(#x02 #x40 #x20 0 #xa7 #x0e 1 0 0 #x0b #x03 #x40 #x20 0 #xa7 #x0d 0 #x0b #x20 0 #xa7 #x04 #x7e #x20 1 #x05 #x20 2 #x0b))
+      (try :return :i64 (of :i64) '(#x0f)) (try :unreachable :i64 '(#x00)))
+    (check (format nil "~d modules of an instruction each are taken~@[, not these: ~a~]" n refused) (and (> n 140) (null refused)))))
 
 (deftest test-jit-puts-the-collector-back "jit"
   (let ((before (sb-ext:bytes-consed-between-gcs)))
@@ -2097,7 +2145,6 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
              (delete-file path))))
   (check "a call is refused: its index would name a kernel function"
          (null (jit-module-form (wasm-module '(#x20 0 #x20 0 #x20 0 #x20 0 #x10 0)))))
-  (check "a global is refused" (null (ignore-errors (jit-module-form (wasm-module '(#x23 0))))))
   (check "bytes that are no module are refused, not an error"
          (null (handler-case (jit-module-form (make-array 40 :element-type '(unsigned-byte 8) :initial-element 7))
                  (error () nil))))

@@ -7,17 +7,49 @@
 (deftype i32 () '(signed-byte 32))
 (deftype i64 () '(signed-byte 64))
 
-;;; Base of linear memory. Memory is reserved at its maximum size and assumed never to move (same as wasm2go).
-(sb-ext:defglobal **mem** (sb-sys:int-sap 0))
-(declaim (type sb-sys:system-area-pointer **mem**))
+;;; ---- The kernel's state ----
+;;; The k of the kernel that this thread runs, or acts for. A translated function reads it once, at its start, into a
+;;; variable of its own, %k (function-form): reading it takes a look at the thread's own values and then at the global one.
+;;; Everywhere else %k is *k* itself, so that the names below mean the same in both.
+(declaim (type k *k*))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defvar *k* (make-k)))
+(declaim (sb-ext:always-bound *k*))
+(define-symbol-macro %k *k*)
 
-;;; wasm globals. All integer types are stored in an i64 array (so they can stay unboxed).
-(sb-ext:defglobal **globals** (make-array 16 :element-type '(signed-byte 64) :initial-element 0))
-(declaim (type (simple-array (signed-byte 64) (16)) **globals**))
+(declaim (inline k-mem (setf k-mem)))
+(defun k-mem (k) (declare (type k k)) (sb-sys:int-sap (k-base k)))
+(defun (setf k-mem) (sap k)
+  (declare (type k k) (type sb-sys:system-area-pointer sap))
+  (setf (k-base k) (sb-sys:sap-int sap))
+  sap)
 
-;;; Function table for call_indirect.
-(sb-ext:defglobal **table** (make-array 0))
-(declaim (type simple-vector **table**))
+(define-symbol-macro **mem** (k-mem %k))
+(define-symbol-macro **table** (k-table %k))
+(define-symbol-macro **stop** (k-stop %k))
+(define-symbol-macro **mem-pages** (k-mem-pages %k))
+(define-symbol-macro **max-pages** (k-max-pages %k))
+(define-symbol-macro **imports** (k-imports %k))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +globals+ 16 "How many globals a k has room for")
+  (defun global-slot (i)
+    (unless (typep i `(integer 0 (,+globals+))) (error "cl-linux: a module with more than ~d globals" +globals+))
+    (intern (format nil "K-G~d" i) :cl-linux.kernel)))
+(defmacro global (i) "The wasm global i, a number." `(,(global-slot i) %k))
+(macrolet ((define ()
+             `(progn
+                (defun global-at (i)
+                  "As global, with an i that is computed."
+                  (ecase i ,@(loop for i below +globals+ collect `(,i (global ,i)))))
+                (defun (setf global-at) (value i)
+                  (ecase i ,@(loop for i below +globals+ collect `(,i (setf (global ,i) value))))))))
+  (define))
+(defun kernel-globals ()
+  "A vector of the values of all globals."
+  (let ((v (make-array +globals+ :element-type '(signed-byte 64)))) (dotimes (i +globals+ v) (setf (aref v i) (global-at i)))))
+(defun (setf kernel-globals) (values)
+  (dotimes (i +globals+ values) (setf (global-at i) (aref values i))))
 
 (define-condition wasm-trap (error)
   ((what :initarg :what :reader trap-what))
@@ -92,7 +124,6 @@
 ;;; so a kernel that loops without entering the host (one whose memory a program corrupted, say) is stopped too:
 ;;; there the task unwinds as it does at its next entry into the host. A load and a branch: no count is kept, since
 ;;; stopping is all it is for (go-linux counts steps, for its step limit too).
-(sb-ext:defglobal **stop** nil)
 (defmacro loop-check () '(when **stop** (cl-linux::check-alive)))
 
 ;;; ---- Floats ----
@@ -181,36 +212,30 @@
 (declaim (inline memory-fill memory-copy))
 (defun memory-fill (d v n)
   (declare (type i32 d v n) (optimize speed (safety 0)))
-  (let ((d (u32 d)) (n (u32 n)) (v (ldb (byte 8 0) v)))
+  (let ((mem **mem**) (d (u32 d)) (n (u32 n)) (v (ldb (byte 8 0) v)))
     (if (< n +bulk-threshold+)
-        (dotimes (i n) (setf (sb-sys:sap-ref-8 **mem** (+ d i)) v))
-        (%memset (sb-sys:sap+ **mem** d) v n))))
+        (dotimes (i n) (setf (sb-sys:sap-ref-8 mem (+ d i)) v))
+        (%memset (sb-sys:sap+ mem d) v n))))
 (defun memory-copy (d s n)
   (declare (type i32 d s n) (optimize speed (safety 0)))
-  (let ((d (u32 d)) (s (u32 s)) (n (u32 n)))
+  (let ((mem **mem**) (d (u32 d)) (s (u32 s)) (n (u32 n)))
     (cond ((>= n +bulk-threshold+)
-           (%memmove (sb-sys:sap+ **mem** d) (sb-sys:sap+ **mem** s) n))
+           (%memmove (sb-sys:sap+ mem d) (sb-sys:sap+ mem s) n))
           ((<= d s)
-           (dotimes (i n) (setf (sb-sys:sap-ref-8 **mem** (+ d i)) (sb-sys:sap-ref-8 **mem** (+ s i)))))
+           (dotimes (i n) (setf (sb-sys:sap-ref-8 mem (+ d i)) (sb-sys:sap-ref-8 mem (+ s i)))))
           (t
            (loop for i from (1- n) downto 0
-                 do (setf (sb-sys:sap-ref-8 **mem** (+ d i)) (sb-sys:sap-ref-8 **mem** (+ s i))))))))
+                 do (setf (sb-sys:sap-ref-8 mem (+ d i)) (sb-sys:sap-ref-8 mem (+ s i))))))))
 
-(sb-ext:defglobal **mem-pages** 0)
-(declaim (type fixnum **mem-pages**))
-(sb-ext:defglobal **max-pages** 0)
-(declaim (type fixnum **max-pages**))
 (defun memory-grow (delta)
   (declare (type i32 delta))
   ;; Memory is already reserved at its maximum size, so just advance the page count. -1 if over the limit.
-  (let ((old **mem-pages**))
+  (let* ((%k *k*) (old **mem-pages**))
     (if (or (minusp delta) (> (+ old delta) **max-pages**))
         -1
         (progn (setf **mem-pages** (+ old delta)) old))))
 
 ;;; ---- imports (host functions) ----
 ;;; The translator turns import function i into (host-call i args...). The host registers the bodies later.
-(sb-ext:defglobal **imports** (make-array 128 :initial-element nil))
-(declaim (type simple-vector **imports**))
 (defmacro host-call (i &rest args)
   `(funcall (the function (svref **imports** ,i)) ,@args))
