@@ -1837,6 +1837,133 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
            (loop repeat 500 until (machine-stopped-p m) do (sleep 0.02)
                  finally (return (equal (machine-result m) '(:error "wasm trap: out of bounds memory access")))))))
 
+;;; What fails on the way to the machine's end must not keep it from ending, nor the next machine from starting.
+
+(define-condition untellable (error) () (:report (lambda (c s) (declare (ignore c s)) (error "this cannot be told"))))
+(defclass full-stream (sb-gray:fundamental-character-output-stream) () (:documentation "Writing to it takes memory that is not there."))
+(defmethod sb-gray:stream-write-char ((s full-stream) c) (declare (ignore c)) (error 'storage-condition))
+(defmethod sb-gray:stream-line-column ((s full-stream)) nil)
+
+(defmacro with-errors-to ((stream) &body body)
+  "Run body while every thread's *error-output* is stream."
+  (let ((old (gensym "OLD")))
+    `(let ((,old (sb-ext:symbol-global-value '*error-output*)))
+       (unwind-protect (progn (setf (sb-ext:symbol-global-value '*error-output*) ,stream) ,@body)
+         (setf (sb-ext:symbol-global-value '*error-output*) ,old)))))
+
+(defmacro with-changed ((name function) &body body)
+  "Run body while function is called instead of name's, with that and its arguments."
+  `(unwind-protect (progn (sb-int:encapsulate ',name 'test ,function) ,@body)
+     (sb-int:unencapsulate ',name 'test)))
+
+(defun result-soon (m)
+  (loop repeat 250 until (machine-stopped-p m) do (sleep 0.02))
+  (machine-result m))
+
+(defun check-next-machine (what)
+  (check (format nil "~a: the next machine starts at once" what)
+         (let ((t0 (get-internal-real-time)))
+           (and (equal (failure (with-test-machine (m)
+                                  (unless (string= (machine-run m '("echo" "next") :output :string) (format nil "next~%"))
+                                    (error "not what it says"))))
+                       nil)
+                (< (- (get-internal-real-time) t0) (* 9 internal-time-units-per-second))))))
+
+(deftest test-failures-are-told-or-not-but-end-the-machine "robust"
+  (loop for (what error stream reason)
+          in (list (list "a closed *error-output*" (lambda () (error "made up"))
+                         (let ((s (make-string-output-stream))) (close s) s) "made up")
+                   (list "an *error-output* without memory" (lambda () (error "made up")) (make-instance 'full-stream) "made up")
+                   (list "no stack and a closed *error-output*" (lambda () (error 'sb-kernel::control-stack-exhausted))
+                         (let ((s (make-string-output-stream))) (close s) s) "exhausted")
+                   (list "an error that cannot be printed" (lambda () (error 'untellable)) (make-string-output-stream) "UNTELLABLE"))
+        do (with-test-machine (m)
+             (machine-run m '("true"))
+             (with-errors-to (stream)
+               (spawn-task (make-task :id -10) error)
+               (let ((r (result-soon m)))
+                 (check (format nil "~a: the machine ends, and says why" what)
+                        (and (eq (first r) :error) (search reason (second r) :test #'char-equal) t))
+                 (when (eq what "an error that cannot be printed")
+                   (wait-workers-idle)
+                   (let ((said (get-output-stream-string stream)))
+                     (check "its type and where it was are written" (and (search "UNTELLABLE" said) (search "panic text" said) t)))))))
+           (check-next-machine what)))
+
+(deftest test-no-more-threads "robust"
+  (labels ((without-idle (function)
+           (wait-workers-idle)
+           (let ((idle (sb-thread:with-mutex (*idle-lock*) (shiftf *idle* nil))))
+             (unwind-protect (funcall function)
+               (sb-thread:with-mutex (*idle-lock*) (setf *idle* (append idle *idle*))))))
+         (without-threads (after function)
+           "Call function while no thread can be made for a kernel task but the first after ones."
+           (let ((lock (sb-thread:make-mutex)))
+             (without-idle
+              (lambda ()
+                (with-changed (sb-thread:make-thread
+                               (lambda (f &rest args)
+                                 (if (and (equal (getf (rest args) :name) "kernel task")
+                                          (minusp (sb-thread:with-mutex (lock) (decf after))))
+                                     (error "Could not create new OS thread.")
+                                     (apply f args))))
+                  (funcall function)))))))
+    (without-threads 0 (lambda ()
+                         (let ((e (failure (machine-close (boot-machine)))))
+                           (check "no thread for the kernel: a linux-error that says so"
+                                  (and (typep e 'linux-error) (search "OS thread" (princ-to-string e)) t)))))
+    (check "nothing is counted as running" (zerop *busy-workers*))
+    (check-next-machine "no thread for the kernel")
+    (with-errors-to ((make-broadcast-stream))
+      (without-threads 12 (lambda ()
+                            (with-test-machine (m)
+                              (failure (machine-run m '("true")))
+                              (check "no thread for a later task: the machine ends with an error"
+                                     (eq (first (result-soon m)) :error))))))
+    (check "nothing is counted as running then" (zerop *busy-workers*))
+    (check-next-machine "no thread for a later task")
+    ;; As a user's C-c, or a timeout, that comes while the kernel's thread is made
+    (let ((interrupted nil))
+      (without-idle
+       (lambda ()
+         (with-changed (sb-thread:make-thread
+                        (lambda (f &rest args)
+                          (prog1 (apply f args)
+                            (when (and (not interrupted) (equal (getf (rest args) :name) "kernel task"))
+                              (setf interrupted t)
+                              (sb-thread:interrupt-thread sb-thread:*current-thread* (lambda () (throw 'enough nil)))))))
+           (let ((m (catch 'enough (boot-machine))))
+             (check "left as the kernel's thread is made: no machine" (null m))
+             (when m (machine-close m))))))
+      (check "it was left there, and nothing is counted as running" (and interrupted (wait-workers-idle 5) (zerop *busy-workers*))))
+    (check-next-machine "left as the kernel's thread is made")))
+
+(deftest test-the-end-is-reached-whatever-fails "robust"
+  (let ((said (make-string-output-stream)))
+    (with-test-machine (m)
+      (machine-run m '("true"))
+      (let ((*stop-hooks* (list* (lambda () (error "a hook fails")) (lambda () (error 'storage-condition)) *stop-hooks*))
+            (*error-output* said))
+        (machine-close m))
+      (check "steps of the end that fail: the tasks end" (zerop *busy-workers*))
+      (check "and the failure is written" (search "a hook fails" (get-output-stream-string said))))
+    (check-next-machine "steps of the end that fail"))
+  ;; A task that has just seen that the machine runs, when another thread stops it, and then gives way to another task
+  (with-test-machine (m)
+    (machine-run m '("true"))
+    (let ((task (make-task :id -11)) (looked nil))
+      (with-changed (check-alive (lambda (f)
+                                   (funcall f)
+                                   (when (and (eq *self* task) (not looked))
+                                     (setf looked t)
+                                     (finish-kernel (list :stopped)))))
+        (spawn-task task (lambda () (host-switch-to -11 -12 1 0)))
+        (result-soon m)
+        (check "stopped as a task gives way: no task sleeps for ever" (and (wait-workers-idle 3) looked)))
+      ;; For the tests after this one, if it did
+      (sb-thread:signal-semaphore (task-sem task))))
+  (check-next-machine "stopped as a task gives way"))
+
 (deftest test-random-comes-from-the-system "robust"
   (with-test-machine (m)
     (check "the guest reads random bytes"

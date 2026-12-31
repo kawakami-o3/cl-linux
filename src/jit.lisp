@@ -341,9 +341,10 @@
     (and s (eq (jit-job-table job) *jit-table*) (= (jit-job-gen job) (jit-slot-gen s)))))
 
 (defun ensure-jit-workers ()
-  "With *jit-lock* held."
+  "With *jit-lock* held. If the host has no more threads, those there are do the work, and with none the kernel goes on interpreting."
   (loop while (< *jit-workers* *jit-limit*)
-        do (sb-thread:make-thread #'jit-worker-loop :name "jit compile")
+        do (handler-case (sb-thread:make-thread #'jit-worker-loop :name "jit compile")
+             (error () (return)))
            (incf *jit-workers*)))
 
 (defun take-jit-job ()
