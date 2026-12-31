@@ -53,7 +53,7 @@
 
 (defun integer-fields (w)
   "The register fields of a data-processing instruction on general registers, as in copy-insn (rd rn rm ra), if it is
-   one of ARMv8.0's that has no other effect than on them and the flags; else nil. Not the translator's tables: one that
+   one of ARMv8.0's, or a CRC32, that has no other effect than on them and the flags; else nil. Not the translator's tables: one that
    takes a field for another, or for none, is to be found here."
   (declare (type word w))
   (let ((sf (logbitp 31 w)) (n (logbitp 22 w)))
@@ -76,6 +76,8 @@
         ((is w #x3fe00800 #x1a800000) '(:w :r t nil))                              ; CSEL and the like
         ((is w #x7fe0f800 #x1ac00800) '(:w :r t nil))                              ; UDIV, SDIV
         ((is w #x7fe0f000 #x1ac02000) '(:w :r t nil))                              ; LSLV, LSRV, ASRV, RORV
+        ((is w #x7fe0e000 #x1ac04000) ; CRC32, CRC32C: of X only the form for 8 bytes
+         (and (eq sf (= (bits w 11 10) 3)) (feature-p +isa-crc32+) '(:w :r t nil)))
         ((or (is w #x7ffff800 #x5ac00000) (is w #x7ffffc00 #x5ac00800)             ; RBIT, REV16, REV
              (is w #xfffffc00 #xdac00c00) (is w #x7ffff800 #x5ac01000))            ; REV of X, CLZ, CLS
          '(:w :r nil nil))
