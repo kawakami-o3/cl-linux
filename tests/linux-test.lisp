@@ -2517,7 +2517,13 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (with-test-machine (m :network (make-network :allow '("www.example.com:80") :connect (constantly #'serve)))
         (check "wget gets what a function says" (string= "from Lisp" (output m "wget -qO- http://www.example.com/")))
         (check "which hears the request" (and (search "GET / " (first heard)) (member "Host: www.example.com" heard :test #'string-equal)))
-        (check "much of it" (string= (output m "wget -qO- http://www.example.com/big | wc -c") (nl "3000000")))))))
+        (check "much of it" (string= (output m "wget -qO- http://www.example.com/big | wc -c") (nl "3000000"))))
+      (with-test-machine (m :network (make-network :allow '("only.test:80" "two.test:81") :hosts '(("only.test" "192.0.2.1") ("two.test" "192.0.2.2"))
+                                                   :connect (lambda (d) (and (equal (destination-names d) '("only.test")) #'serve))))
+        (check "at a name that is only here" (string= "from Lisp" (output m "wget -qO- http://only.test/")))
+        (check "which it asked for" (member "Host: only.test" heard :test #'string-equal))
+        (check "not on another port, nor at another name"
+               (string= "" (output m "for u in only.test:81 two.test:81; do wget -T 20 -qO- http://$u/ 2>/dev/null && echo yes; done; true")))))))
 
 (deftest test-guest-datagrams "net"
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :datagram :protocol :udp)) (open t) (fds nil) (sizes nil))

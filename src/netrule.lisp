@@ -3,8 +3,8 @@
 ;;;;
 ;;;; A network says it with two rules, each a list of patterns or a predicate in Lisp: allow, and private, which an address of
 ;;;; an internal network needs besides. They are asked twice: when the guest looks a name up, and when it connects to an
-;;;; address, which comes with the names the guest got it for. A name permits the addresses the host resolved it to for the
-;;;; guest, so it cannot mean one address when it is judged and another when it is used.
+;;;; address, which comes with the names the guest got it for. A name permits the addresses the guest was given for it, by the
+;;;; host's resolver or a table of the user's (hosts), so it cannot mean one address when it is judged and another when it is used.
 ;;;;
 ;;;; What cannot be read is an error, never a rule that matches nothing, or all. Only ASCII is looked at, a character at a time:
 ;;;; parse-integer takes "+1" and " 1", and digit-char-p and alphanumericp know the digits and letters of other scripts.
@@ -169,11 +169,12 @@
 
 ;;; ---- Rules ----
 
-(defstruct (network (:constructor %make-network (allow private &optional connect)) (:copier nil))
+(defstruct (network (:constructor %make-network (allow private &optional connect hosts)) (:copier nil))
   "What a guest may reach: two rules, each nil (nothing), t (anything), a list of patterns that were read, or a predicate."
   (allow nil :read-only t)
   (private nil :read-only t)
   (connect nil :read-only t)            ; a function that says where to instead (network-target)
+  (hosts nil :read-only t)              ; nil, or a table: name (as read-host-name gives it) -> addresses (integers)
   ;; Failures of each of these, and of the functions connect returned, over all machines
   (failures 0 :type sb-ext:word)
   (connect-failures 0 :type sb-ext:word)
@@ -223,7 +224,52 @@
         ((proper-list-p x) (mapcar #'read-pattern x))
         (t (lerror "linux: network: ~(~s~) is a list of patterns, a predicate, t or nil, not ~a" what (short-text x)))))
 
-(defun make-network (&key allow private connect)
+;;; ---- Names and addresses the user gives ----
+
+(defconstant +max-names-per-address+ 16 "Names remembered of an address; the one first looked up is forgotten first")
+(defconstant +max-addresses-per-name+ 15 "What fits in the answer to a question for the longest name (answer-room)")
+
+(defun ports-permitted (rule d)
+  "The ports on which rule may permit d, which has none, not calling a predicate: nil among them is any port."
+  (cond ((null rule) '())
+        ((consp rule) (loop for p in rule when (pattern-matches-p p d) collect (and (consp p) (eq (first p) :port) (second p))))
+        (t '(nil))))
+
+(defun check-host (network name ip)
+  "An error if a guest that looks name up could never connect to ip, which hosts gives it."
+  (let* ((d (%make-destination nil (list name) ip nil)) (allowed (ports-permitted (network-allow network) d)))
+    (flet ((bad (why) (lerror "linux: network: hosts gives ~a the address ~a, which the guest could not reach: ~a" name (ipv4-string ip) why)))
+      (unless (remote-ip-p ip)
+        (bad "it never reaches the host's loopback, its own network (10.0.2.0/24), 0.0.0.0/8 or multicast"))
+      (when (in-ranges-p ip *private-ranges*)
+        (let ((private (ports-permitted (network-private network) d)))
+          (cond ((null private) (bad "private has to permit internal addresses"))
+                ((notany (lambda (a) (some (lambda (p) (or (null a) (null p) (= a p))) private)) allowed)
+                 (bad "allow and private permit it on different ports"))))))))
+
+(defun read-hosts (hosts)
+  "The table of hosts, a list of (name address...); nil if it is empty."
+  (unless (and (proper-list-p hosts) (every (lambda (h) (and (consp h) (proper-list-p h))) hosts))
+    (lerror "linux: network: hosts is a list of lists of a name and its addresses, not ~a" (short-text hosts)))
+  (when hosts
+    (let ((table (make-hash-table :test 'equal)) (names (make-hash-table)))
+      (loop for (given . addresses) in hosts
+            for name = (or (and (stringp given) (read-host-name given))
+                           (lerror "linux: network: hosts: ~a is not a host name" (short-text given)))
+            for ips = (mapcar (lambda (a) (or (and (stringp a) (read-ipv4 a))
+                                              (lerror "linux: network: hosts: ~a, of ~a, is not an IPv4 address" (short-text a) name)))
+                              addresses)
+            do (when (gethash name table) (lerror "linux: network: hosts has ~a twice: put its addresses in one list" name))
+               (unless (<= 1 (length ips) +max-addresses-per-name+)
+                 (lerror "linux: network: hosts: ~a has ~d addresses, and needs from 1 to ~d" name (length ips) +max-addresses-per-name+))
+               (dolist (ip (remove-duplicates ips))
+                 ;; The guest's connections to the address would be refused or not by what it looked up last
+                 (when (> (incf (gethash ip names 0)) +max-names-per-address+)
+                   (lerror "linux: network: hosts gives more than ~d names the address ~a" +max-names-per-address+ (ipv4-string ip))))
+               (setf (gethash name table) ips))
+      table)))
+
+(defun make-network (&key allow private connect hosts)
   "What a guest may reach. allow is a list of patterns (destination-matches-p), a predicate of a destination, t for anything, or
    nil for nothing. Addresses of internal networks are refused whatever allow says, unless private, of the same forms, permits
    them too: for all that allow permits, so private t lets whoever answers for a name that is allowed lead the guest to any of
@@ -232,14 +278,22 @@
    and so is private or connect alone.
    connect is a function that is called with the destination of each connection the rules permit, and says where it goes: t,
    there; nil, nowhere; an address and port, as in \"127.0.0.1:8080\", there instead, whatever the rules say of that; or, for
-   TCP, a function, which is called with a stream to the guest and is the connection's other end until it returns."
+   TCP, a function, which is called with a stream to the guest and is the connection's other end until it returns.
+   hosts is a list of names with their addresses, as in ((\"db.test\" \"192.0.2.1\")): what the guest is told of these names, which
+   the host's resolver is not asked for. It permits nothing: allow, and private, have to permit them, and it is an error if
+   they cannot."
   (unless (or (null connect) (functionp connect) (and (not (eq connect t)) (names-function-p connect)))
     (lerror "linux: network: connect is a function of a destination, not ~a" (short-text connect)))
-  (let ((network (%make-network (read-rule :allow allow) (read-rule :private private) connect)))
+  (let ((network (%make-network (read-rule :allow allow) (read-rule :private private) connect (read-hosts hosts))))
     (when (and private (null allow))
       (lerror "linux: network: private permits nothing by itself: what it names has to be in allow too"))
     (when (and connect (null allow))
       (lerror "linux: network: connect is asked only about what allow permits, which is nothing"))
+    (when hosts
+      (loop for name being the hash-keys of (network-hosts network) using (hash-value ips)
+            do (when (eq (ask-rule (network-allow network) (%make-destination nil (list name) nil nil)) :deny)
+                 (lerror "linux: network: hosts has ~a, which allow does not let the guest look up: it has to be in allow too" name))
+               (dolist (ip ips) (check-host network name ip))))
     (dolist (rule (list allow private))
       (refuse-within rule *unreachable-ranges* "a guest never reaches the host's loopback, its own network (10.0.2.0/24), 0.0.0.0/8 or multicast"))
     (when (and (consp allow) (consp (network-private network)))
@@ -367,7 +421,6 @@
 (defconstant +max-resolved+ 4096
   "Addresses whose names are remembered; the one first resolved the longest ago is forgotten first, and the guest has to look its
    name up again to reach it")
-(defconstant +max-names-per-address+ 16)
 
 (defstruct (resolved (:copier nil))
   "One machine's; for one thread."
