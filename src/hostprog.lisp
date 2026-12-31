@@ -955,7 +955,7 @@
   (sb-thread:with-mutex ((machine-hp-lock m))
     (unless (machine-serving m)
       (check-live m)
-      (handler-case (vsock-listen *vsock* +hp-port+ (lambda (c) (run-program m c)))
+      (handler-case (vsock-listen (ks-vsock (machine-state m)) +hp-port+ (lambda (c) (run-program m c)))
         (vsock-error () (check-live m) (lerror "linux: the guest's vsock is closed")))
       (setf (machine-serving m) t))))
 

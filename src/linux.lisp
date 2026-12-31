@@ -2,8 +2,8 @@
 ;;;; signal.go, copy.go and part of program.go.
 ;;;;
 ;;;; Go's context became a per-call :timeout (seconds; nil means no limit). Internally it is kept as an
-;;;; absolute deadline (now-seconds). The guest state lives in global variables, so only one machine runs at a
-;;;; time (a stopped machine keeps a copy of how it ended).
+;;;; absolute deadline (now-seconds). What the host keeps of a machine's kernel is in its state (kernel-state.lisp),
+;;;; but some is still global (the JITs'), so only one machine runs at a time.
 (in-package :cl-linux)
 
 ;;; ---- Failures ----
@@ -249,11 +249,11 @@
     (%make-image-file :path (if (stringp path) path (sb-ext:native-namestring path)) :start start :size (or size (sb-posix:stat-size st)))))
 
 (defstruct (machine (:constructor %make-machine))
+  (state nil :type kernel-state :read-only t)
   env work-dir user exec-timeout max-output net
   image-config           ; of a machine on a container's image (container.lisp)
   ;; The sessions of the programs Cmds started in the image, for machine-kill-image-programs; those that ended are let go now and then
   (image-programs nil) (image-programs-lock (sb-thread:make-mutex :name "image's programs"))
-  (ended nil)            ; how it ended after stopping (a copy of *result*)
   (closed nil)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
   (guest-done nil)
@@ -271,7 +271,7 @@
 (defun add-machine-closer (m fn)
   "Have machine-close call fn (once the machine has stopped). False, and fn not kept, if the machine is closed."
   (sb-thread:with-mutex ((machine-closers-lock m))
-    (unless (or (machine-closed m) (machine-ended m))
+    (unless (machine-closed m)
       (push fn (machine-closers m))
       t)))
 
@@ -279,13 +279,10 @@
   (sb-thread:with-mutex ((machine-closers-lock m))
     (setf (machine-closers m) (remove fn (machine-closers m)))))
 
-(defvar *current-machine* nil "The machine started now (most recently)")
-(defvar *machine-lock* (sb-thread:make-mutex :name "machines"))
 
 (defun machine-result (m)
   "How the machine ended if it has stopped, nil if it is running."
-  (or (machine-ended m)
-      (if (eq m *current-machine*) *result* '(:stopped))))
+  (ks-result (machine-state m)))
 
 (defun stopped-condition (m)
   (let ((r (machine-result m)))
@@ -356,71 +353,76 @@
                           randomize-addresses console wasm cache jit network &optional snapshot)
   "snapshot: what the machine goes on from (restore-machine) instead of booting."
   (sb-thread:with-mutex (*machine-lock*)
-    (let ((cur *current-machine*))
-      (when (and cur (null (machine-result cur)))
-        (lerror "linux: another machine runs in this process (one at a time: its kernel state is global)"))
-      (when cur (setf (machine-ended cur) (machine-result cur))))
     ;; A machine that ended by itself (a panic, a power-off) may still be unwinding its kernel tasks, which use
-    ;; the module, the memory size and the disks this function replaces: wait for them first.
-    (when (and *result* (not (wait-workers-idle)))
-      (lerror "linux: ~d kernel tasks of the previous machine are still running" *busy-workers*))
-    (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
-    (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
-          (min (initial-memory-bytes)))
-      (when (< size min)
-        (lerror "linux: kernel: MemoryBytes ~d is below the kernel image size ~d" size min))
-      (setf *ram-bytes* (* 65536 (ceiling size 65536))))
-    (if image
-        ;; An image-file is one file, whatever its name
-        (let ((disks (if (image-file-p image) (list image) (namestring image))))
-          (handler-case (attach-disks disks)
-            (error (e) (error 'linux-error :message (format nil "linux: ~a" e)))))
-        (progn (close-disks) (setf *disks* (vector))))
-    (when snapshot (check-snapshot-fits snapshot))
-    (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
-          *direct* (eq jit :direct)
-          *jit* (and jit (not *direct*)))
-    (setf *net* (and network (make-net :rules network)))
-    (instantiate wasm (if cache (cache-in cache wasm) (default-cache wasm)))
-    (when snapshot (place-snapshot snapshot))
-    (setf *console* (or console (make-broadcast-stream)))
-    (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout
-                            :max-output max-exec-output-bytes :net *net*
-                            :image-config (and (plusp (length *disks*)) (disk-config (aref *disks* 0))))))
-      ;; First: if it cannot be started, there is no machine that would seem to run
-      (when *net* (start-network m *net*))
-      (setf *current-machine* m)
-      (let ((started nil))
+    ;; the module that this function may replace
+    (ecase (kernel-busy-p)
+      ((nil))
+      (:running (lerror "linux: another machine runs in this process (one at a time: some of its state is global)"))
+      (:unwinding (lerror "linux: ~d kernel tasks of the previous machine are still running" (ks-busy-workers *last-booted*))))
+    (retire-last)
+    (let ((state (new-kernel-state)) (started nil))
+      (with-state (state)
         (unwind-protect
-             (handler-case (progn (start-machine snapshot) (setf started t))
-               (error (e) (error 'linux-error :message (format nil "linux: the kernel cannot be started: ~a" e) :cause e)))
-          ;; Or it would seem to run, and no other could be started
+             (prog1 (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                                    randomize-addresses console wasm cache jit network snapshot)
+               (setf started t))
+          ;; What it was given already; nobody else would give it back
           (unless started
-            (end-machine m)
-            (when *net* (ignore-errors (net-close *net*))))))
-      m)))
+            ;; The kernel first: net-close may wait, and be left
+            (unwind-protect (end-kernel)
+              (when *net* (ignore-errors (net-close *net*))))))))))
+
+(defun start-in-state (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                       randomize-addresses console wasm cache jit network snapshot)
+  "Fill the present state, a new one, start its kernel and return its machine."
+  (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
+  (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
+        (min (initial-memory-bytes)))
+    (when (< size min)
+      (lerror "linux: kernel: MemoryBytes ~d is below the kernel image size ~d" size min))
+    (setf *ram-bytes* (* 65536 (ceiling size 65536))))
+  (when image
+    ;; An image-file is one file, whatever its name
+    (let ((disks (if (image-file-p image) (list image) (namestring image))))
+      (handler-case (attach-disks disks)
+        (error (e) (error 'linux-error :message (format nil "linux: ~a" e))))))
+  (when snapshot (check-snapshot-fits snapshot))
+  (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
+        *direct* (eq jit :direct)
+        *jit* (and jit (not *direct*))
+        *console* (or console (make-broadcast-stream))
+        *net* (and network (make-net :rules network)))
+  (instantiate wasm (if cache (cache-in cache wasm) (default-cache wasm)))
+  (when snapshot (place-snapshot snapshot))
+  (let ((m (%make-machine :state (current-state) :env env :work-dir work-dir :user user :exec-timeout exec-timeout
+                          :max-output max-exec-output-bytes :net *net*
+                          :image-config (and (plusp (length *disks*)) (disk-config (aref *disks* 0))))))
+    ;; First: if it cannot be started, there is no machine that would seem to run
+    (when *net* (start-network m *net*))
+    (handler-case (start-machine snapshot)
+      (error (e) (error 'linux-error :message (format nil "linux: the kernel cannot be started: ~a" e) :cause e)))
+    m))
 
 (defun start-network (m net)
   (handler-case (net-start net)
-    (error (e) (setf *net* nil) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e)))
+    (error (e) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e)))
   (add-machine-closer m (lambda () (net-close net))))
 
-(defun end-machine (m)
-  "Stop the machine that runs now. With *machine-lock* held."
+(defun end-kernel ()
+  "Stop the kernel of the present state, if it runs, and give back what it held. With *machine-lock* held."
   (stop-machine)
-  (stop-jit)
+  ;; The JIT's state is of the kernel started last
+  (when (or (null *last-booted*) (eq (current-state) *last-booted*)) (stop-jit))
   ;; Wait until the kernel task lets go (so the next new-machine need not wait)
   ;; The memory goes back once no task can touch it (go-linux's Close does the same)
-  (when (wait-workers-idle) (release-memory))
-  (setf (machine-ended m) *result*))
+  (when (wait-workers-idle) (release-state)))
 
 (defun machine-close (m)
   "Stop and release the machine. Running programs end too. Safe to call any number of times."
   (sb-thread:with-mutex (*machine-lock*)
     (unless (machine-closed m)
       (setf (machine-closed m) t)
-      (when (and (eq m *current-machine*) (null (machine-ended m)))
-        (end-machine m))))
+      (with-state ((machine-state m)) (end-kernel))))
   (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m)) (shiftf (machine-closers m) nil)))
     (ignore-errors (funcall fn)))
   nil)
@@ -435,7 +437,7 @@
    waiting), :frees, :compile-seconds and :pending. All
    zeros without :jit. With :jit :direct, others: :native and :kwemu (instructions run as machine code, and by kwemu),
    :blocks (translated), :refused (by the verifier), and more."
-  (unless (eq m *current-machine*) (lerror "linux: the machine is not the current one"))
+  (unless (eq (machine-state m) *last-booted*) (lerror "linux: the machine is not the current one"))
   (if *direct* (direct-stats) (jit-stats)))
 
 ;;; ---- Cmd ----
@@ -530,7 +532,7 @@
 
 (defun dial-machine (m deadline)
   "Connect to machine m's session service, once the guest has booted."
-  (handler-case (dial-session :timeout (or (remaining deadline) (* 30 86400)))
+  (handler-case (dial-session (machine-state m) :timeout (or (remaining deadline) (* 30 86400)))
     (error (e)
       (cond ((machine-result m) (error (stopped-condition m)))
             ((past-p deadline) (error 'deadline-exceeded))
@@ -544,7 +546,7 @@
     (check-live m)
     (let ((conn (dial-machine m deadline)))
       (let ((p (with-deadline-action (deadline fired) (ignore-errors (vsock-close conn))
-                 (handler-case (session-start (vsock-conn-ops conn) args :env env :dir dir :user (or user "")
+                 (handler-case (session-start (vsock-conn-ops conn) args :state (machine-state m) :env env :dir dir :user (or user "")
                                               :terminal terminal)
                    (session-too-long ()
                      (error 'linux-error :message (format nil "linux: cannot run ~s: ~a" (first (cmd-args c)) (make-errno :e2big))
@@ -691,7 +693,7 @@ stat=${stat##*) ? }
   "Do to c's program what would wait behind its input: run program, with the program's process and args. Nothing if it has ended."
   (let* ((p (cmd-process c)) (pid (sp-pid p)))
     ;; The last session with this number is the one that has it
-    (when (eq p (sb-thread:with-mutex (*sessions-lock*) (find pid *sessions* :key #'sp-pid)))
+    (when (eq p (with-state ((sp-state p)) (sb-thread:with-mutex (*sessions-lock*) (find pid *sessions* :key #'sp-pid))))
       (handler-case (prepare-guest (cmd-machine c) what
                                    (list* "/run/kw-lower/bin/sh" "-c" (concatenate 'string *of-a-session* program) "sh"
                                           (mapcar #'princ-to-string (cons pid args)))

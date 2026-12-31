@@ -117,9 +117,6 @@
   ;; Set once: (:done snapshot), (:blocked task), (:failed condition), (:stopped) or (:withdrawn)
   (answer nil))
 
-(defvar *snapshot-request* nil "The snap-request the kernel is asked for")
-(defvar *snapshot-lock* (sb-thread:make-mutex :name "snapshots") "Held by the one who asks: one at a time")
-
 (defun answer-snapshot (q answer)
   "True if it is the request's answer: nil if it had one."
   (when (null (sb-ext:compare-and-swap (snap-request-answer q) nil answer))
@@ -158,7 +155,7 @@
   "The kernel's import wasm_snapshot_point, called on its thread with every task at rest (result 0), or after they went on,
    as blocker, a task's name, did not. No condition leaves it: it would end the machine."
   (let ((q *snapshot-request*))
-    (cond ((or (null q) (snap-request-answer q) (not (eq (snap-request-machine q) *current-machine*))) -16) ; EBUSY
+    (cond ((or (null q) (snap-request-answer q)) -16) ; EBUSY
           ((/= 0 result) (answer-snapshot q (list :blocked (task-name-at (ldb (byte 32 0) blocker)))) 0)
           (t (let ((snapshot (handler-case (take-snapshot q (ldb (byte 32 0) free-map) (ldb (byte 32 0) free-bits))
                                (serious-condition (e) (answer-snapshot q (list :failed e)) nil))))
@@ -184,7 +181,10 @@
   (let ((left (remaining deadline))) (and left (max left 0.0001))))
 
 (defun request-snapshot (m deadline)
-  (let ((q (make-snap-request :machine m :image (image-identity))) (taken nil))
+  (let ((q (make-snap-request :machine m :image (handler-case (image-identity)
+                                                  ;; The disk of a machine that is closed meanwhile is, too
+                                                  (error (e) (check-live m) (error e)))))
+        (taken nil))
     (module-digest)                     ; here rather than while the machine waits
     (unwind-protect
          (progn
@@ -217,12 +217,13 @@
    In the saved machine, a program that waits with a time limit (epoll_wait, sigtimedwait) may see EINTR once."
   (let ((deadline (deadline-from timeout)))
     (check-live m)
-    (check-saveable)
-    (vsock-close (dial-machine m deadline)) ; a guest that answers has booted
-    (sb-thread:with-mutex (*snapshot-lock* :timeout (wait-left deadline))
-      (check-live m)                    ; still, and so the one that would be saved
-      (return-from machine-snapshot (request-snapshot m deadline)))
-    (error 'deadline-exceeded)))
+    (with-state ((machine-state m))
+      (check-saveable)
+      (vsock-close (dial-machine m deadline)) ; a guest that answers has booted
+      (sb-thread:with-mutex (*snapshot-lock* :timeout (wait-left deadline))
+        (check-live m)                  ; still
+        (return-from machine-snapshot (request-snapshot m deadline)))
+      (error 'deadline-exceeded))))
 
 ;;; ---- Restoring ----
 

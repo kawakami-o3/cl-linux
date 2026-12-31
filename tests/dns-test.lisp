@@ -3,6 +3,7 @@
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/dns-test.lisp
 ;;;; DNS_TEST_SEED gives other random messages.
 (in-package :cl-linux)
+(load (merge-pathnames "machine-net.lisp" *load-truename*))
 
 (defvar *fails* 0)
 (defvar *checks* 0)
@@ -263,12 +264,12 @@
   (net-post net (frame (query "a.test" :type 28)))
   (expect "a byte too many in the pipe does no harm" (until (lambda () (net-to-guest net))) t)
   (let ((run (nth-value 0 (get-internal-run-time)))) (sleep 0.3) (expect "it sleeps when there is nothing to do" (< (- (get-internal-run-time) run) (/ internal-time-units-per-second 10)) t))
-  (let ((*net* net)) (net-close net) (expect "closed, it is no longer the machine's" *net* nil))
+  (with-the-net (net) (net-close net) (expect "closed, it is no longer the machine's" *net* nil))
   (expect "its thread has ended, and its pipe is closed" (list (ended-p net) (- (open-fds) fds) (net-wake-out net)) '(t 0 nil))
   (net-post net (frame (query "a.test"))) (net-post net (lambda () (error "called"))) (net-stop net) (net-close net)
   (expect "it takes nothing more" (list (net-in net) (net-in-bytes net) (net-room-p net 1)) '(nil 0 nil)))
-(let* ((other (make-net)) (net (net-start (make-net))) (*net* other))
-  (net-close net) (expect "a later machine's network is left alone" (eq *net* other) t))
+(let* ((other (make-net)) (net (net-start (make-net))))
+  (with-the-net (other) (net-close net) (expect "another network of the machine's is left alone" (eq *net* other) t)))
 (let ((net (make-net)))
   (net-stop net) (net-start net) (expect "stopped before its start, it ends" (until (lambda () (ended-p net))) t))
 

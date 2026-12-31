@@ -15,7 +15,6 @@
 (defvar *names* nil "Function index -> name")
 (defvar *cache* nil "fasl cache directory (with a trailing /)")
 (defvar *cache-closed* nil "Whether nothing can be written to *cache*: what is not there is compiled all the same (instantiate)")
-(defvar *ram-bytes* (* 256 1024 1024))
 (defvar *trace-compile* t)
 (defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
 
@@ -97,9 +96,10 @@
                 (when (> sec 1) (say-compiling "compiled ~a in ~,1fs" (fname-of i) sec))))))
       (unless (and *cache-closed* (not (probe-file fasl)))
         (handler-bind ((warning #'muffle-warning)) (load fasl)))
-      (let ((fn (fdefinition (func-name i))))
-        (dolist (slot (gethash i *table-slots*))
-          (setf (svref cl-linux.kernel::**table** slot) fn)))
+      ;; None yet, or no kernel's (load-kernel): init-table will take the function from its name
+      (let ((fn (fdefinition (func-name i))) (table cl-linux.kernel::**table**))
+        (unless (zerop (length table))
+          (dolist (slot (gethash i *table-slots*)) (setf (svref table slot) fn))))
       (setf (gethash i *compiled*) t)))
   (fdefinition (func-name i)))
 
@@ -127,30 +127,35 @@
    offset) falls inside. Only the RAM's part can be read and written; the rest faults, as a trap (go-linux's guard
    pages).")
 
-(defvar *mem-mapped* nil "Guest memory mmapped by init-memory (released on the next boot)")
+(defvar *spare-memory* '() "Reservations that no kernel uses, all of them guards. With *machine-lock* held")
+;; Those of the process that saved a core are not this one's
+(defun forget-spare-memory () (setf *spare-memory* '()))
+(pushnew 'forget-spare-memory sb-ext:*init-hooks*)
 
 (defun guard-reservation (sap)
   "Make the whole reservation at sap a guard (inaccessible), dropping its pages, and keep the addresses: mapped
-   over in place rather than unmapped, so they are never handed to something else while **mem** points there."
+   over in place rather than unmapped, for the next kernel, and so that a stray access faults."
   (sb-posix:mmap sap *mem-reserve* sb-posix:prot-none
                  (logior sb-posix:map-private sb-posix:map-anon sb-posix:map-fixed) -1 0))
 
 (defun release-memory ()
   "Give the guest's memory back (once no kernel task runs). Code that still looked would fault, as outside the RAM."
   (when *mem-mapped*
-    (guard-reservation *mem-mapped*)))
+    (setf (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
+    (let ((sap (shiftf *mem-mapped* nil)))
+      (guard-reservation sap)
+      (push sap *spare-memory*))))
 
 (defun init-memory ()
   (unless (<= *ram-bytes* (expt 2 32))
     (error "a guest's memory is at most 4 GiB (wasm32): ~d bytes asked" *ram-bytes*))
-  ;; One reservation for the process: each boot clears it and opens its RAM part
-  (let ((sap (if *mem-mapped*
-                 (guard-reservation *mem-mapped*)
+  ;; A reservation is used again by later kernels: it is clear, and its RAM part is opened here
+  (let ((sap (or (pop *spare-memory*)
                  (sb-posix:mmap nil *mem-reserve* sb-posix:prot-none
                                 (logior sb-posix:map-private sb-posix:map-anon)
                                 -1 0))))
+    (setf *mem-mapped* sap cl-linux.kernel::**mem** sap) ; first, so that release-memory has it whatever fails from here on
     (sb-posix:mprotect sap *ram-bytes* (logior sb-posix:prot-read sb-posix:prot-write))
-    (setf cl-linux.kernel::**mem** sap *mem-mapped* sap)
     ;; The kernel learns the RAM size from memory.size. Grow it to the configured size before booting
     ;; (same as go-linux).
     (setf cl-linux.kernel::**mem-pages** (floor *ram-bytes* 65536))
@@ -214,9 +219,6 @@
 
 ;;; ---- Kernel termination ----
 
-(defvar *done* (sb-thread:make-semaphore))
-(defvar *result* nil)
-(defvar *panic-text* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
 (defconstant +panic-text-max+ 4096 "Keep only this many trailing bytes of stderr (the panic text) (same as go-linux)")
 (defun keep-panic-text (bytes)
   (loop for b across bytes do (vector-push-extend b *panic-text*))
@@ -228,16 +230,7 @@
   (let* ((n (fill-pointer *panic-text*)) (start (max 0 (- n +panic-text-max+))))
     (sb-ext:octets-to-string (coerce (subseq *panic-text* start n) '(vector (unsigned-byte 8)))
                              :external-format '(:utf-8 :replacement #\?))))
-(defvar *cmdline-extra* "" "Extra text appended to the kernel command line (e.g. kw.aslr=1 for go-linux's RandomizeAddresses)")
-(defvar *console* *standard-output*)
-(defvar *stop-marker* nil "Stop the kernel when this string appears in the console output (for measurements)")
-
-(defvar *wake*) ; Semaphore that wakes the idle wait (created in the WASI section)
-(defvar *vsock* nil "Host side of vsock (vsock.lisp). Created by instantiate")
-(defvar *net* nil "The network of the machine being started or running (net.lisp), nil if it has none. Set before instantiate")
-
 (defvar *stop-hooks* nil "Functions called when the kernel stops (closing session output, etc.)")
-(defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; Created in the task switching section
 
 (defun error-text (e)
   "What condition e says, or if that fails (or takes memory that is not there), of what type it is."
@@ -252,7 +245,8 @@
 
 (defun finish-kernel (result)
   ;; The first end wins: a panic on a kernel thread can race machine-close's stop on the user's thread
-  (when (null (sb-ext:compare-and-swap (symbol-value '*result*) nil result))
+  ;; It is read first, as the exchange alone would not notice that there is no state
+  (when (and (null *result*) (null (sb-ext:compare-and-swap (ks-result (current-state)) nil result)))
     ;; host-switch-to looks at *result* after it has parked its task, and this for parked tasks after it has set *result*
     (sb-thread:barrier (:memory))
     ;; The running task's code sees it at its next loop, if it does not enter the host first
@@ -276,10 +270,6 @@
 (defconstant +irq-vsock+ 6)
 (defconstant +irq-snapshot+ 8)
 (defconstant +irq-drop-caches+ 11)
-(defvar *pending-irqs* 0)
-(defvar *irq-lock* (sb-thread:make-mutex :name "irqs"))
-(defvar *irq-word* 0 "Address of the wasm_host_irqs word")
-
 (defun raise-irqs (bits)
   "Raise the interrupts whose bits are set, together, and end the idle wait. May be called from any thread."
   (let ((was (sb-thread:with-mutex (*irq-lock*)
@@ -308,7 +298,6 @@
 (defconstant +enotdir+ 54)
 (defconstant +erofs+ 69)
 
-(defvar *start-time* (get-internal-real-time))
 (defun monotonic-ns ()
   (* (- (get-internal-real-time) *start-time*)
      (floor 1000000000 internal-time-units-per-second)))
@@ -317,16 +306,9 @@
     (+ (* sec 1000000000) (* usec 1000))))
 (defun clock-ns (id) (if (= id 0) (realtime-ns) (monotonic-ns)))
 
-(defvar *args* nil)
-(defvar *initrd* nil)
-(defvar *files* (make-hash-table))
-
 (defun check-alive () (when *result* (error 'stack-dropped)))
 
 ;;; Console input. The host side queues it with queue-input. The idle wait is woken via *wake*.
-(defvar *input* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-(defvar *input-lock* (sb-thread:make-mutex))
-(defvar *wake* (sb-thread:make-semaphore))
 (defun queue-input (octets)
   (sb-thread:with-mutex (*input-lock*)
     (loop for b across octets do (vector-push-extend b *input*)))
@@ -339,10 +321,6 @@
       (replace *input* *input* :start2 k)
       (setf (fill-pointer *input*) (- (length *input*) k))
       out)))
-
-;;; Counters for observation
-(defvar *counts* (make-hash-table :test 'equal))
-(defvar *slept* 0d0)
 
 (defun wasi-args-sizes-get (argc size)
   (setf (m32 argc) (length *args*)
@@ -519,9 +497,7 @@
 ;;; ---- Task switching ----
 ;;; One thread per kernel task (address of its task_struct).
 
-(defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil))
-
-(defvar *parked* (make-hash-table :synchronized t) "Tasks waiting to be switched to")
+(defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil) (state (current-state) :read-only t))
 
 (defparameter *switch-spin-us* 200
   "Microseconds a task that gave up the CPU watches for its turn before it sleeps. Waking a sleeping thread takes
@@ -535,13 +511,7 @@
     (loop until (or (plusp (sb-thread:semaphore-count sem)) (> (get-internal-real-time) until))
           do (dotimes (i 32) (sb-ext:spin-loop-hint))))
   (sb-thread:wait-on-semaphore sem))
-(defvar *from* 0 "The task that most recently gave up the CPU")
 (defvar *self* nil "The task this thread runs (bound per thread)")
-(defvar *switches* 0)
-(defvar *running* nil "The task currently holding the CPU")
-(defvar *handoff-at* 0 "Time the last handoff woke the other task (internal-real-time)")
-(defvar *handoff-total* 0 "Total time from waking the other task until it starts running (internal-real-time units)")
-
 (defun report-error (text)
   "Write what has ended a kernel task, and where it was. Nothing if that fails, as when *error-output* is closed: the kernel has to be
    stopped all the same, or whoever waits for it would wait for ever."
@@ -602,11 +572,8 @@
             (finish-kernel (list :error text))))
         (serious-condition () nil)))))
 
-(defvar *busy-workers* 0 "Number of threads running a task (after a stop, wait for 0 before the next boot)")
-(defvar *workers-idle* (sb-thread:make-waitqueue :name "workers idle") "Signaled when *busy-workers* reaches 0")
-
 (defun wait-workers-idle (&optional (timeout 10))
-  "Wait until no thread runs a kernel task (the previous machine's tasks have unwound). True if so, nil after
+  "Wait until no thread runs a task of the kernel (all have unwound). True if so, nil after
    timeout seconds."
   (let ((until (+ (now-seconds) timeout)))
     (sb-thread:with-mutex (*idle-lock*)
@@ -626,14 +593,15 @@
   (loop
     (destructuring-bind (task . fn) (worker-job w)
       (setf (worker-job w) nil)
-      (unwind-protect (run-task task fn) (count-task-ended)))
+      (with-state ((task-state task))
+        (unwind-protect (run-task task fn) (count-task-ended))))
     (sb-thread:with-mutex (*idle-lock*) (push w *idle*))
     (sb-thread:wait-on-semaphore (worker-sem w))))
 
 (defun retire-tasks ()
   "When the kernel stops: mark the tasks waiting to be switched to as finished and wake them. The unwound
    threads return to the idle queue.
-   Unlike *result*, the mark is not cleared by the next boot, so an old task never starts running on the new memory."
+   A task that is marked does not run any more, whatever it finds then."
   (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
     (clrhash *parked*)
     (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task)))))
@@ -711,7 +679,6 @@
   path fd size writable
   (start 0)                             ; where in the file it begins
   config)                               ; of a container's image: what it says of its programs (container.lisp)
-(defvar *disks* (vector) "In the order of the guest's /dev/wda, /dev/wdb, ...")
 
 (defconstant +blk-sector+ 512)
 (defconstant +eio+ -5)
@@ -844,10 +811,6 @@
 
 
 ;;; ---- vsock device ----
-(defvar *to-guest* nil "Packets for the guest that the kernel has not taken yet (oldest first)")
-(defvar *to-guest-tail* nil)
-(defvar *to-guest-lock* (sb-thread:make-mutex :name "vsock to guest"))
-
 (defun vsock-deliver (pkt)
   "Queue a packet for the guest and raise an interrupt. May be called from any thread."
   (let ((cell (list pkt)))
@@ -886,9 +849,9 @@
     (third e)))
 
 (defun init-devices ()
-  (setf *pending-irqs* 0
-        *to-guest* nil *to-guest-tail* nil
-        *vsock* (make-vsock-host #'vsock-deliver)
+  (setf *vsock* (let ((state (current-state)))
+                  ;; Any thread sends packets
+                  (make-vsock-host (lambda (packet) (with-state (state) (vsock-deliver packet)))))
         ;; There are no imported globals (if there are none, the export index is the position in globals as is)
         *irq-word* (progn (assert (notany (lambda (im) (eq (import-kind im) :global)) (module-imports *m*)))
                           (ldb (byte 32 0) (cl-linux.kernel::global-at (export-index "wasm_host_irqs" :global))))))
@@ -1041,13 +1004,30 @@
   (let ((env (sb-ext:posix-getenv "CL_LINUX_CACHE")))
     (cache-in (if (plusp (length env)) env (namestring (uiop:xdg-cache-home "cl-linux" "kernel/"))) wasm)))
 
+(defvar *machine-lock* (sb-thread:make-mutex :name "machines")
+  "Held while a machine starts or ends, and while the kernel's module may be replaced")
+(defvar *last-booted* nil "The state of the kernel started last, nil if it is known to have left nothing. One runs at a time")
+
+(defun kernel-busy-p ()
+  "Whether the kernel started last still runs: :running, or :unwinding if it has ended but its tasks have not within 10 seconds."
+  (when *last-booted*
+    (with-state (*last-booted*)
+      (cond ((null *result*) :running)
+            ((not (wait-workers-idle)) :unwinding)))))
+
 (defun load-kernel (&key jit (before-each (constantly nil)))
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
    program's own: machines need no file of it any more, nor does a core or an executable that is saved now
    (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
    programs need, is loaded too if the variable is set. Compiled are the functions that compile-kernel has
    compiled and those that machines on this computer have used so far; the others still are when they are first used. before-each is called
-   many times while they are loaded, which may take seconds, and may leave. Returns how many there are."
+   many times while they are loaded, which may take seconds, and may leave. Returns how many there are. An error while a machine runs;
+   before-each must not start or close one."
+  (sb-thread:with-mutex (*machine-lock*)
+    (when (kernel-busy-p) (lerror "linux: load-kernel: a machine runs"))
+    (load-own-kernel jit before-each)))
+
+(defun load-own-kernel (jit before-each)
   (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
     (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))
@@ -1077,28 +1057,36 @@
 (defun cache-writable-p ()
   (ignore-errors (ensure-directories-exist *cache*) (sb-posix:access (string-right-trim "/" *cache*) sb-posix:w-ok) t))
 
+(defun release-state ()
+  "Give back what the kernel held, unless one of its tasks still runs. Safe to call any number of times."
+  (when (zerop *busy-workers*)
+    ;; Left halfway (with-timeout), the reservation would be lost, or a disk's number closed again when it is another file's
+    (sb-sys:without-interrupts
+      (close-disks)
+      (release-memory))
+    ;; Its user may keep the machine for long
+    (setf *initrd* nil cl-linux.kernel::**table** (vector) *console* (make-broadcast-stream))
+    (clrhash *files*)))
+
+(defun retire-last ()
+  "Before another kernel is started: what the last one left, if nobody closed it."
+  (ecase (kernel-busy-p)
+    ((nil))
+    (:running (error "another kernel runs in this process"))
+    (:unwinding (error "~d kernel tasks of the previous machine are still running" (ks-busy-workers *last-booted*))))
+  (when *last-booted* (with-state ((shiftf *last-booted* nil)) (release-state))))
+
 (defun instantiate (wasm-path cache-dir)
+  "Make the kernel ready to start, in the present state: a new one, whose disks, network and sizes are set. Where there are
+   machines, with *machine-lock* held."
+  (when *result* (error "this state is of a kernel that has ended"))
+  (retire-last)
   ;; If the core already has the module loaded, use it (its functions are loaded too)
   (unless (and *m* (equal *m-path* wasm-path))
     (load-module wasm-path))
-  ;; Wait for the previous machine's threads to finish, then rebuild the state (so one process can boot any
-  ;; number of times)
-  (when *result*
-    (unless (wait-workers-idle)
-      (error "~d kernel tasks of the previous machine are still running" *busy-workers*)))
-  (setf *result* nil
-        cl-linux.kernel::**stop** nil
-        *done* (sb-thread:make-semaphore)
-        *wake* (sb-thread:make-semaphore)
-        ;; Console input left from an earlier machine is not this one's
-        *input* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)
-        *running* nil
-        *cache* cache-dir
-        *start-time* (get-internal-real-time)
-        *console* *standard-output*)
-  (clrhash *parked*)
+  (setf *cache* cache-dir
+        *start-time* (get-internal-real-time))
   (ensure-task-stack-size)
-  (setf (fill-pointer *panic-text*) 0)
   ;; A program that has its kernel in it also runs where it can write nothing
   (setf *cache-closed* (and *built-in-kernel* (not (cache-writable-p))))
   (unless *cache-closed*
@@ -1128,6 +1116,7 @@
 (defun start-machine (&optional resume)
   "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*.
    resume: the memory is a saved kernel's (place-snapshot), which goes on at kw_resume."
+  (setf *last-booted* (current-state))
   (let ((name (func-name (if resume (export-index "kw_resume" :func) 148))))
     (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition name)) (error "the kernel's first task returned")))))
 
@@ -1137,6 +1126,7 @@
 
 (defun boot (&key (timeout nil))
   "Run _start as the kernel's first task and wait until it finishes."
+  (setf *last-booted* (current-state))
   (let ((first (make-task :id 0)))
     (spawn-task first (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned")))
     (if timeout
@@ -1166,17 +1156,18 @@
     (nreverse out)))
 
 (defun start-monitor (interval)
-  (sb-thread:make-thread
-   (lambda ()
-     (loop
-       (sleep interval)
-       (when *result* (return))
-       (let ((r *running*))
-         (format *error-output* "~&[monitor] switches=~d handoff=~,3fs loaded=~d slept=~,1fs calls=~a~%  running ~x: ~{~a~^ < ~}~%"
-                 *switches* (/ *handoff-total* (float internal-time-units-per-second)) (hash-table-count *compiled*) *slept*
-                 (let (l) (maphash (lambda (k v) (when (plusp (car v)) (push (cons k (car v)) l))) *counts*)
-                   (sort l #'> :key #'cdr))
-                 (and r (task-id r))
-                 (and r (task-thread r) (frame-names (task-thread r) 12)))
-         (finish-output *error-output*))))
-   :name "monitor"))
+  (let ((state (current-state)))
+    (sb-thread:make-thread (lambda () (with-state (state) (monitor interval))) :name "monitor")))
+
+(defun monitor (interval)
+  (loop
+    (sleep interval)
+    (when *result* (return))
+    (let ((r *running*))
+      (format *error-output* "~&[monitor] switches=~d handoff=~,3fs loaded=~d slept=~,1fs calls=~a~%  running ~x: ~{~a~^ < ~}~%"
+              *switches* (/ *handoff-total* (float internal-time-units-per-second)) (hash-table-count *compiled*) *slept*
+              (let (l) (maphash (lambda (k v) (when (plusp (car v)) (push (cons k (car v)) l))) *counts*)
+                (sort l #'> :key #'cdr))
+              (and r (task-id r))
+              (and r (task-thread r) (frame-names (task-thread r) 12)))
+      (finish-output *error-output*))))

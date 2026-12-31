@@ -145,8 +145,8 @@
    comes of them is dropped."
   (net-stop net)
   (when (net-thread net) (sb-thread:join-thread (net-thread net) :timeout 5 :default nil))
-  ;; Unless a later machine has its own there
-  (sb-ext:compare-and-swap (symbol-value '*net*) net nil)
+  (with-state ((net-state net))
+    (when (eq *net* net) (setf *net* nil)))
   nil)
 
 ;;; ---- Work that may wait ----

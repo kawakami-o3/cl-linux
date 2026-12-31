@@ -289,10 +289,10 @@
         (setf (gethash slot *jit-slots*)
               (make-jit-slot :stub (if fi (ensure-compiled fi) (svref cl-linux.kernel::**table** slot)))))))
 
-(defun install-jit (slot fn)
+(defun install-jit (table slot fn)
   ;; What the function's code and constants are must be seen by the kernel task before the function is
   (sb-thread:barrier (:write))
-  (setf (svref cl-linux.kernel::**table** slot) fn))
+  (setf (svref table slot) fn))
 
 (defun memo-put (key fn)
   (unless (gethash key *jit-memo*)
@@ -336,7 +336,7 @@
           (cond (fn
                  (jit-stat (if memo :memo-hits :disk-hits))
                  (jit-stat :installed)
-                 (install-jit slot fn))
+                 (install-jit cl-linux.kernel::**table** slot fn))
                 (t
                  ;; The slot's old code is another module's: the stub stands in until this one is compiled
                  (setf (svref cl-linux.kernel::**table** slot) (jit-slot-stub s))
@@ -402,7 +402,7 @@
                    (t (jit-stat :compiled)
                       (memo-put (jit-job-key job) fn)
                       (if (jit-job-current-p job)
-                          (progn (jit-stat :installed) (install-jit (jit-job-slot job) fn))
+                          (progn (jit-stat :installed) (install-jit (jit-job-table job) (jit-job-slot job) fn))
                           (jit-stat :stale)))))))
     ;; A thread that ends (it never should) is made again at the next compile
     (sb-thread:with-mutex (*jit-lock*) (decf *jit-workers*))))

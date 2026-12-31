@@ -858,7 +858,7 @@ done"
   (when mounts
     (let ((server (make-p9-server)))
       (check-live m)
-      (handler-case (vsock-listen *vsock* +p9-port+ (lambda (c) (p9-serve server (vsock-p9-conn c))))
+      (handler-case (vsock-listen (ks-vsock (machine-state m)) +p9-port+ (lambda (c) (p9-serve server (vsock-p9-conn c))))
         (vsock-error () (check-live m) (lerror "linux: the guest's vsock is closed")))
       (loop for (path fs read-only) in mounts
             do (let ((export (p9-server-add server fs :read-only read-only)))

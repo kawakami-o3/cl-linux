@@ -58,6 +58,7 @@
    allowed it, and returns those to use in their place.")
 
 (defstruct net
+  (state (current-state) :read-only t)  ; its kernel's
   (rules (make-network) :read-only t)   ; where the guest may go (netrule.lisp)
   (resolve *resolve-host* :read-only t)
   ;; Only the network's thread touches these
@@ -293,8 +294,10 @@
                              (setf (net-tail net) cell)
                              (incf (net-count net))
                              (when (datagram-p f) (incf (net-datagrams net)))))))))
-      ;; The interrupts are the current machine's: an earlier one's network leaves them alone
-      (when (and was-empty (eq net *net*)) (raise-irq +irq-net+)))))
+      (when was-empty
+        (with-state ((net-state net))
+          ;; Not once it is no longer the machine's (net-close)
+          (when (eq net *net*) (raise-irq +irq-net+)))))))
 
 ;;; The arguments of these imports are 64 bits wide: they are checked as they come, not cut to 32.
 

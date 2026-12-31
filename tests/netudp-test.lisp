@@ -3,6 +3,7 @@
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/netudp-test.lisp
 (require :sb-bsd-sockets)
 (in-package :cl-linux)
+(load (merge-pathnames "machine-net.lisp" *load-truename*))
 (load (merge-pathnames "tcp-guest.lisp" *load-truename*))
 (load (merge-pathnames "net-rounds.lisp" *load-truename*))
 
@@ -20,7 +21,7 @@
 (defun taken (net)
   "The frames for the guest, which takes them; each checked, and read: (:udp from from-port to-port data), or
    (:icmp code from quoted-address quoted-from quoted-port)."
-  (let ((*net* net))
+  (with-the-net (net)
     (loop for f = (sb-thread:with-mutex ((net-lock net)) (car (net-to-guest net)))
           while f
           do (net-dev-recv 0 0)
@@ -192,7 +193,7 @@
     (rounds-until net (lambda () (= (net-datagrams net) 256)) 3) (round-of net)
     (expect "of those that wait for the guest, only so many" (list (net-datagrams net) (net-datagrams-waiting net)) '(256 t))
     (expect "nothing spins meanwhile" (sleeps-p net) t)
-    (let ((*net* net))
+    (with-the-net (net)
       (loop repeat 127 do (net-dev-recv 0 0)) (expect "not yet" (list (net-datagrams net) (net-in net)) '(129 nil))
       (net-dev-recv 0 0) (expect "now it is woken" (list (net-datagrams net) (length (net-in net)) (net-datagrams-waiting net)) '(128 1 nil)))
     (loop repeat 5 do (round-of net)) (expect "and reads on" (net-datagrams net) 256)
@@ -203,7 +204,7 @@
     (flet ((flood () (dolist (f from) (dotimes (i 100) (reply s f "z"))) (sleep 0.01))
            (count-of (frames) (loop for i in '(1 2) collect (count i frames :key #'fourth))))
       (flood) (round-of net) (expect "each gets its share of a round" (count-of (taken net)) '(32 32))
-      (net-deliver net (list (first (tcp-frame-for net)))) (expect "other frames are not counted" (net-datagrams net) 0) (loop with *net* = net while (net-to-guest net) do (net-dev-recv 0 0))
+      (net-deliver net (list (first (tcp-frame-for net)))) (expect "other frames are not counted" (net-datagrams net) 0) (with-the-net (net) (loop while (net-to-guest net) do (net-dev-recv 0 0)))
       (let ((all nil))
         (loop repeat 4 do (setf (net-datagrams net) 250) (round-of net)
                           (setf all (append all (list (count-of (taken net))))))
@@ -215,7 +216,7 @@
     (say net "x" :from 2) (let ((other (nth-value 1 (got net s))) (server (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
       (sb-bsd-sockets:socket-bind server #(127 0 0 1) port) (sb-bsd-sockets:socket-listen server 5)
       (flet ((flooded (test)
-               (loop repeat 200 thereis (progn (dotimes (i 100) (reply s flood (make-octets 100))) (round-of net) (funcall test (loop with *net* = net repeat 20 while (net-to-guest net) collect (prog1 (car (net-to-guest net)) (net-dev-recv 0 0))))))))
+               (loop repeat 200 thereis (progn (dotimes (i 100) (reply s flood (make-octets 100))) (round-of net) (funcall test (with-the-net (net) (loop repeat 20 while (net-to-guest net) collect (prog1 (car (net-to-guest net)) (net-dev-recv 0 0)))))))))
         (flooded (constantly nil))
         ;; Said again and again: the host's kernel may lose one
         (expect "a flood does not drown another flow" (and (flooded (lambda (frames) (reply s other "hear me") (find 2 frames :key (lambda (f) (be16 f 36))))) t) t)
@@ -300,11 +301,11 @@
     ;; What connections have queued takes no room from datagrams
     (net-deliver net (loop repeat 1600 append (tcp-frame-for net))) (reply s from "through") (rounds-until net (lambda () (plusp (net-datagrams net))))
     (expect "a datagram gets by a full queue of a connection's" (net-datagrams net) 1)
-    (loop with *net* = net while (net-to-guest net) do (net-dev-recv 0 0))))
+    (with-the-net (net) (loop while (net-to-guest net) do (net-dev-recv 0 0)))))
 ;; Both kinds of waiting
 (let ((net (net-of t)))
   (net-deliver net (loop repeat 129 append (udp-frames net *guest-mac* +elsewhere+ 1 +guest-ip+ 2 #()))) (setf (net-count net) 1025 (net-waiting net) t (net-datagrams-waiting net) t)
-  (let ((*net* net)) (net-dev-recv 0 0)) (expect "one wake for both" (list (net-waiting net) (net-datagrams-waiting net) (length (net-in net))) '(nil nil 1)))
+  (with-the-net (net) (net-dev-recv 0 0)) (expect "one wake for both" (list (net-waiting net) (net-datagrams-waiting net) (length (net-in net))) '(nil nil 1)))
 ;; What waits for the thread
 (let ((net (net-of nil)) (f (datagram-in (make-octets 1000))))
   (dotimes (i 1000) (net-post net f))

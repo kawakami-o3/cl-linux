@@ -18,6 +18,7 @@
 #-(and arm64 darwin)
 (progn (format t "~&skip: :jit :direct is for macOS on arm64~%") (sb-ext:exit :code 0 :abort t))
 
+(use-new-state)
 (setf *ram-bytes* (* 128 1024 1024) *jit* nil)
 (flet ((booted (direct)
          (setf *direct* direct)
