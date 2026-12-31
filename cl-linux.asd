@@ -10,6 +10,7 @@
   :serial t
   :components ((:file "package")
                (:file "wasm")
+               (:file "state")
                (:file "rt")
                (:file "translate")
                (:file "vsock")

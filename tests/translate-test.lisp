@@ -33,6 +33,7 @@
                 ,@(section 1 `(2 #x60 4 #x7e #x7e #x7e #x7e ,(length results) ,@results #x60 1 #x7e 2 #x7e #x7e))
                 ,@(section 2 '(1 3 #x65 #x6e #x76 6 #x6d #x65 #x6d #x6f #x72 #x79 2 0 1))
                 ,@(section 3 '(2 0 1))
+                ,@(section 6 '(2 #x7e 1 #x42 0 #x0b #x7f 1 #x41 0 #x0b)) ; the globals 0 (i64) and 1 (i32)
                 ,@(section 10 `(2 ,@(uleb (length code)) ,@code ,@(uleb (length code1)) ,@code1)))
               '(vector (unsigned-byte 8))))))
 
@@ -280,6 +281,42 @@
                                      always (progn (funcall f arg 0 0 0)
                                                    (= want (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 512))))))))))
 (check "one no larger than *split-bytes* is not split" (null (nth-value 1 (split-form '(#x20 0)))))
+
+;;; ---- The state (cl-linux.kernel::k) ----
+(setf (cl-linux.kernel::kernel-globals) (let ((v (make-array 16 :element-type '(signed-byte 64)))) (dotimes (i 16 v) (setf (aref v i) (- (* i 1000))))))
+(check "globals by a number that is computed" (loop for i below 16 always (= (cl-linux.kernel::global-at i) (- (* i 1000)))))
+(check "global.get, global.set" (and (= (run '(#x20 0 #x24 0 #x20 1 #xa7 #x24 1 #x23 0 #x23 1 #xac #x7c) -5 (+ (expt 2 32) 7)) 2)
+                                     (= (cl-linux.kernel::global-at 0) -5) (= (cl-linux.kernel::global-at 1) 7) (= (cl-linux.kernel::global-at 2) -2000)))
+(check "there is no 17th" (null (ignore-errors (setf (cl-linux.kernel::global-at 16) 1) t)))
+(let* ((here cl-linux.kernel::*k*)
+       (there (cl-linux.kernel::make-k :base (sb-sys:sap-int (sb-posix:mmap nil 65536 (logior sb-posix:prot-read sb-posix:prot-write)
+                                                                            (logior sb-posix:map-private sb-posix:map-anon) -1 0))
+                                       :mem-pages 1 :max-pages 3))
+       ;; [512] = the first argument, 8 octets at 600 = the second's low one, [700] = [512]; the global 0 = the third; the memory's size
+       (f (compiled '(#x41 #x80 4 #x20 0 #x37 3 0 #x41 #xd8 4 #x20 1 #xa7 #x41 8 #xfc 11 0 #x41 #xbc 5 #x41 #x80 4 #x41 8 #xfc 10 0 0
+                      #x20 2 #x24 0 #x20 3 #xa7 #x40 0 #x1a #x3f 0 #xac))))
+  (flet ((seen () (list (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 512) (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 600)
+                        (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 700) (cl-linux.kernel::global-at 0))))
+    (funcall f 11 1 12 0)
+    (let ((ours (seen)))
+      (check "a function runs on the state of its thread" (equal ours (list 11 #x0101010101010101 11 12)))
+      (let ((cl-linux.kernel::*k* there))
+        (check "on another one" (= (funcall f 21 2 22 1) 2))
+        (check "it finds and changes that one's memory and globals" (equal (seen) (list 21 #x0202020202020202 21 22))))
+      (check "and nothing of the first one's" (and (eq cl-linux.kernel::*k* here) (equal (seen) ours) (= 16 cl-linux.kernel::**mem-pages**)))
+      (check "nor does another thread, which has the first one"
+             (equal ours (let ((cl-linux.kernel::*k* there)) (sb-thread:join-thread (sb-thread:make-thread #'seen))))))))
+(let ((there (cl-linux.kernel::make-k :table (vector (constantly 5)) :imports (vector (constantly 6)) :stop 7))
+      ;; What a call by the table, a call of the host's and the check in a loop read
+      (f (compile nil (as-lambda (function-form 'f '() '() '() '((list (funcall (the function (svref cl-linux.kernel::**table** 0)))
+                                                                           (cl-linux.kernel::host-call 0) cl-linux.kernel::**stop**))
+                                                '() (lambda (body) `(progn ,@body)))))))
+  (check "the function table, the host's functions and the end are a state's own"
+         (equal (let ((cl-linux.kernel::*k* there)) (funcall f)) '(5 6 7))))
+(check "an offset of 32 bits is taken" (form-of '(#x41 0 #x29 3 #xff #xff #xff #xff #x0f)))
+(check "one of more is an error, of a load and of a store"
+       (loop for body in '((#x41 0 #x29 3 #x80 #x80 #x80 #x80 #x10) (#x41 0 #x20 0 #x37 3 #x80 #x80 #x80 #x80 #x10 #x20 0))
+             always (handler-case (progn (form-of body) nil) (error (e) (search "more than 32 bits" (princ-to-string e))))))
 
 ;;; ---- The kernel ----
 (check "the check finds an unbound variable" (unbound `(defun f () (let ((,(intern "T1" :cl-linux.kernel) 0)) nil) ,(intern "T1" :cl-linux.kernel))))

@@ -331,7 +331,7 @@
    list of make-program, put in place once the guest has booted and mounted the mounts. mounts is a list of
    make-mount: with mounts, this waits for the guest to boot and mount them (as
    go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
-   translated kernel is kept: by default a directory named after wasm's contents (default-cache). jit true offers
+   translated kernel is kept, in a directory of its own there (by default, default-cache). jit true offers
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
    their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
    the guest's code translated to the host's machine code instead.
@@ -381,7 +381,7 @@
           *direct* (eq jit :direct)
           *jit* (and jit (not *direct*)))
     (setf *net* (and network (make-net :rules network)))
-    (instantiate wasm (or cache (default-cache wasm)))
+    (instantiate wasm (if cache (cache-in cache wasm) (default-cache wasm)))
     (when snapshot (place-snapshot snapshot))
     (setf *console* (or console (make-broadcast-stream)))
     (let ((m (%make-machine :env env :work-dir work-dir :user user :exec-timeout exec-timeout

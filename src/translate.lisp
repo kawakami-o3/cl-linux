@@ -436,8 +436,8 @@
     (multiple-value-bind (body temps) (scope-temps body ret temps)
       `(defun ,name ,(mapcar #'car params)
          (declare (optimize (speed 1) (safety 0) (debug 0)) ,@(types params))
-         (let ((cl-linux.kernel::mem cl-linux.kernel::**mem**))
-           (declare (ignorable cl-linux.kernel::mem) (type sb-sys:system-area-pointer cl-linux.kernel::mem))
+         (let* ((cl-linux.kernel::%k cl-linux.kernel::*k*) (cl-linux.kernel::mem cl-linux.kernel::**mem**))
+           (declare (ignorable cl-linux.kernel::%k cl-linux.kernel::mem) (type sb-sys:system-area-pointer cl-linux.kernel::mem))
            ,(nest-bindings (append locals temps) (funcall wrap body)))))))
 
 ;;; ---- Splitting a huge function ----
@@ -716,6 +716,12 @@
               ((13 15 16 17) (rd-uleb r)))))
     (t (when (<= #x28 op #x3e) (rd-uleb r) (rd-uleb r)))))
 
+(defun rd-offset (r)
+  "The offset of a load or store. With one of more than 32 bits, the address might lie past what is reserved for the memory."
+  (let ((off (rd-uleb r)))
+    (unless (typep off '(unsigned-byte 32)) (error "an offset of more than 32 bits: ~d" off))
+    off))
+
 (defun translate-op (fs r op locals ltypes)
   (declare (ignorable ltypes))
   (let ((m (fs-module fs)))
@@ -774,18 +780,18 @@
                      (setf (first (fs-stack fs)) v)))
       ((= op #x23) (let* ((i (rd-uleb r))
                           (vt (global-type (nth i (module-globals m)))))
-                     (push-expr fs vt `(aref cl-linux.kernel::**globals** ,i))))
-      ((= op #x24) (emit fs `(setf (aref cl-linux.kernel::**globals** ,(rd-uleb r)) ,(spop fs))))
+                     (push-expr fs vt `(cl-linux.kernel::global ,i))))
+      ((= op #x24) (emit fs `(setf (cl-linux.kernel::global ,(rd-uleb r)) ,(spop fs))))
       ;; ---- memory ----
       ((assoc op *loads*)
        (destructuring-bind (vt acc) (rest (assoc op *loads*))
          (rd-uleb r)
-         (let ((off (rd-uleb r)) (a (spop fs)))
+         (let ((off (rd-offset r)) (a (spop fs)))
            (push-expr fs vt `(,acc cl-linux.kernel::mem (cl-linux.kernel::ea ,a ,off))))))
       ((assoc op *stores*)
        (destructuring-bind (acc bits) (rest (assoc op *stores*))
          (rd-uleb r)
-         (let* ((off (rd-uleb r)) (v (spop fs)) (a (spop fs)))
+         (let* ((off (rd-offset r)) (v (spop fs)) (a (spop fs)))
            (emit fs `(setf (,acc cl-linux.kernel::mem (cl-linux.kernel::ea ,a ,off))
                            ,(if bits `(ldb (byte ,bits 0) ,v) v))))))
       ((= op #x3f) (rd-u8 r) (push-expr fs :i32 'cl-linux.kernel::**mem-pages**))

@@ -58,7 +58,18 @@
            (sb-posix:unsetenv "CL_LINUX_CACHE")
            (expect "the usual cache is this SBCL's" (own) t)
            (sb-posix:setenv "CL_LINUX_CACHE" "/some/where" 1)
-           (expect "CL_LINUX_CACHE" (default-cache wasm) "/some/where/")
+           (let ((d (default-cache wasm)))
+             (expect "CL_LINUX_CACHE: a place of its own there" (list (own) (search "/some/where/" d)) '(t 0))
+             (expect "which a cache in it is" (cache-in d wasm) d)
+             (expect "another for another layout of the state, translator and kernel"
+                     (list (equal d (let ((cl-linux.kernel::*k-layout* "0")) (default-cache wasm))) (equal d (let ((*translator-version* "0")) (default-cache wasm)))
+                           (equal d (default-cache (namestring *load-truename*))))
+                     '(nil nil nil))
+             (expect "a cache of any form" (mapcar (lambda (c) (let ((in (cache-in c wasm))) (subseq in 0 (search (kernel-digest wasm) in)))) '("a/b" "a/b/" #p"a/b/" "" "/"))
+                     '("a/b/" "a/b/" "a/b/" "./" "/"))
+             (when *m*
+               (let ((*m-path* "/gone.wasm"))
+                 (expect "of the kernel that is loaded, whatever its file is now" (search (module-digest) (default-cache "/gone.wasm")) (length "/some/where/")))))
            (when *m*
              (setf *built-in-kernel* t *m-path* wasm)
              (expect "a program's own kernel has a place of its own there" (list (own) (search "/some/where/" (default-cache wasm))) '(t 0))))
