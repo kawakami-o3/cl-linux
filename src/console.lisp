@@ -164,13 +164,15 @@
                               do (sleep 0.25)
                                  (let ((now (multiple-value-list (terminal-size))))
                                    (when (and (first now) (not (equal now last)))
-                                     (setf last now)
-                                     (ignore-errors (cmd-resize c (first now) (second now))))))))
+                                     ;; After a failure it is not known what the size is
+                                     (setf last (and (ignore-errors (cmd-resize c (first now) (second now)) t) now))
+                                     (unless (or last done) (sleep 1)))))))
                     :name "machine-shell window size")))
         (let ((code (waiting-for-program (c)
                       (setf done t)
                       (sb-thread:join-thread pump :default nil)
-                      (sb-thread:join-thread sizes :default nil)
+                      ;; It may wait for a guest that does nothing any more
+                      (sb-thread:join-thread sizes :default nil :timeout 5)
                       ;; The copy of standard input waits on in until it ends
                       (bpipe-close-write in))))
           (if escaped (+ 128 +sigkill+) code))))))

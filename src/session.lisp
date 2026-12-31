@@ -106,7 +106,7 @@
 ;;; ---- Process ----
 
 (defstruct (sprocess (:conc-name sp-))
-  conn (pid 0)
+  conn (pid 0) (pts 0)                  ; pts: the number of its terminal, if it has one
   (sent 0) (room +pipe-room+)           ; octets of standard input, counted before they are written
   (write-lock (sb-thread:make-mutex :name "session write"))
   (stdout (make-spipe)) (stderr (make-spipe))
@@ -184,7 +184,7 @@
           (let ((features (le-ref payload 2 4)))
             (unless (and (logtest features +feature-pipes+) (logtest features +feature-user+))
               (give-up (make-condition 'session-error :message "the guest's session service cannot run programs on pipes as a given user"))))
-          (setf (sp-pid p) (le-ref payload 6 4)))
+          (setf (sp-pid p) (le-ref payload 6 4) (sp-pts p) (le-ref payload 10 4)))
         (remember-session p)
         (spawn (lambda () (sp-receive p)))
         p))))
@@ -220,21 +220,16 @@
              (incf start n)))
   (length data))
 
-(defun session-resize (p rows cols)
-  (let ((v (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (le-set v 0 2 rows) (le-set v 2 2 cols)
-    (sp-write-frame p +f-resize+ v)))
-
 (defun session-close-stdin (p)
   "Close standard input. Does nothing if the program has already ended (wait reports a broken session)."
   (ignore-errors (sp-write-frame p +f-eof+ (make-array 0 :element-type '(unsigned-byte 8)))))
 
-(defvar *signal-patience* 0.1 "Seconds that a signal waits for a program to read its input, before it is sent another way")
+(defvar *signal-patience* 0.1 "Seconds that a signal or a size waits for a program to read its input, before it is sent another way")
 
-(defun session-signal (p name)
-  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it would not arrive:
-   the guest reads no further while the program does not read its standard input."
-  (let ((f (frame-bytes +f-signal+ (utf8 name))) (until (+ (now-seconds) *signal-patience*)))
+(defun sp-write-past-input (p f)
+  "Send the frame f, which is not input. nil if it is not sent, as it would not arrive: the guest reads no further while the program
+   does not read its standard input."
+  (let ((until (+ (now-seconds) *signal-patience*)))
     (labels ((fits () (or (<= (sp-sent p) (sp-room p)) (sp-finished p)))
              (taken () (let ((taken (conn-ops-taken (sp-conn p))))
                          (and taken (funcall taken (max 0 (- until (now-seconds)))))))
@@ -250,6 +245,16 @@
                     (funcall (conn-ops-write (sp-conn p)) f)
                     t)))
         (when (and (not (fits)) (>= (now-seconds) until)) (return nil))))))
+
+(defun session-signal (p name)
+  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it would not arrive."
+  (sp-write-past-input p (frame-bytes +f-signal+ (utf8 name))))
+
+(defun session-resize (p rows cols)
+  "Send the size of the program's terminal. nil if it is not sent, as it would not arrive."
+  (let ((v (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (le-set v 0 2 rows) (le-set v 2 2 cols)
+    (sp-write-past-input p (frame-bytes +f-resize+ v))))
 
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).
