@@ -391,11 +391,12 @@
       (when *net* (start-network m *net*))
       (setf *current-machine* m)
       (let ((started nil))
-        (unwind-protect (progn (start-machine snapshot) (setf started t))
+        (unwind-protect
+             (handler-case (progn (start-machine snapshot) (setf started t))
+               (error (e) (error 'linux-error :message (format nil "linux: the kernel cannot be started: ~a" e) :cause e)))
           ;; Or it would seem to run, and no other could be started
           (unless started
-            (finish-kernel (list :stopped))
-            (setf (machine-ended m) *result*)
+            (end-machine m)
             (when *net* (ignore-errors (net-close *net*))))))
       m)))
 
@@ -404,18 +405,22 @@
     (error (e) (setf *net* nil) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e)))
   (add-machine-closer m (lambda () (net-close net))))
 
+(defun end-machine (m)
+  "Stop the machine that runs now. With *machine-lock* held."
+  (stop-machine)
+  (stop-jit)
+  ;; Wait until the kernel task lets go (so the next new-machine need not wait)
+  ;; The memory goes back once no task can touch it (go-linux's Close does the same)
+  (when (wait-workers-idle) (release-memory))
+  (setf (machine-ended m) *result*))
+
 (defun machine-close (m)
   "Stop and release the machine. Running programs end too. Safe to call any number of times."
   (sb-thread:with-mutex (*machine-lock*)
     (unless (machine-closed m)
       (setf (machine-closed m) t)
       (when (and (eq m *current-machine*) (null (machine-ended m)))
-        (stop-machine)
-        (stop-jit)
-        ;; Wait until the kernel task lets go (so the next new-machine need not wait)
-        ;; The memory goes back once no task can touch it (go-linux's Close does the same)
-        (when (wait-workers-idle) (release-memory))
-        (setf (machine-ended m) *result*))))
+        (end-machine m))))
   (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m)) (shiftf (machine-closers m) nil)))
     (ignore-errors (funcall fn)))
   nil)

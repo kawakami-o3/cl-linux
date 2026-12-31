@@ -239,18 +239,34 @@
 (defvar *stop-hooks* nil "Functions called when the kernel stops (closing session output, etc.)")
 (defvar *idle-lock*) (defvar *idle*) (defvar *parked*) ; Created in the task switching section
 
+(defun error-text (e)
+  "What condition e says, or if that fails (or takes memory that is not there), of what type it is."
+  (handler-case (princ-to-string e)
+    (serious-condition () (handler-case (format nil "an error of type ~s" (type-of e))
+                            (serious-condition () "an error that cannot be told")))))
+
+(defun try-to-stop (what function)
+  "Call function, a step of the kernel's end. The others have to be done whatever fails there."
+  (handler-case (funcall function)
+    (serious-condition (e) (say-line "stopping ~a: ~a" what (error-text e)))))
+
 (defun finish-kernel (result)
   ;; The first end wins: a panic on a kernel thread can race machine-close's stop on the user's thread
   (when (null (sb-ext:compare-and-swap (symbol-value '*result*) nil result))
+    ;; host-switch-to looks at *result* after it has parked its task, and this for parked tasks after it has set *result*
+    (sb-thread:barrier (:memory))
     ;; The running task's code sees it at its next loop, if it does not enter the host first
     (setf cl-linux.kernel::**stop** t)
-    ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
-    (when *vsock* (vsock-host-close *vsock*))
-    (when *net* (ignore-errors (net-stop *net*))) ; whatever fails there, the rest has to be done
-    (dolist (f *stop-hooks*) (funcall f))
-    (retire-tasks)
-    (sb-thread:signal-semaphore *wake*)
-    (sb-thread:signal-semaphore *done*)))
+    ;; Without its last steps tasks would sleep for ever, and no other machine could start
+    (unwind-protect
+         (progn
+           ;; Same as go-linux's closeDevices: end all vsock connections and wake the waiting host-side threads
+           (when *vsock* (try-to-stop "the connections" (lambda () (vsock-host-close *vsock*))))
+           (when *net* (try-to-stop "the network" (lambda () (net-stop *net*))))
+           (dolist (f *stop-hooks*) (try-to-stop f f)))
+      (unwind-protect (retire-tasks)
+        (sb-thread:signal-semaphore *wake*)
+        (sb-thread:signal-semaphore *done*)))))
 
 ;;; ---- Interrupts (same as go-linux's internal/kernel/irq.go) ----
 ;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs. Only the thread running the
@@ -526,8 +542,13 @@
 (defvar *handoff-at* 0 "Time the last handoff woke the other task (internal-real-time)")
 (defvar *handoff-total* 0 "Total time from waking the other task until it starts running (internal-real-time units)")
 
-(defun report-error (e)
-  (format *error-output* "~&~%*** kernel thread error: ~a~%" e)
+(defun report-error (text)
+  "Write what has ended a kernel task, and where it was. Nothing if that fails, as when *error-output* is closed: the kernel has to be
+   stopped all the same, or whoever waits for it would wait for ever."
+  (handler-case (write-report text) (serious-condition () nil)))
+
+(defun write-report (text)
+  (format *error-output* "~&~%*** kernel thread error: ~a~%" text)
   (block walk
    (let ((n 0))
     (sb-debug:map-backtrace
@@ -569,13 +590,16 @@
                                (if (typep e 'sb-sys:memory-fault-error)
                                    ;; Outside the guest's RAM: its guard (init-memory)
                                    (finish-kernel (list :error "wasm trap: out of bounds memory access"))
-                                   (progn (report-error e)
-                                          (finish-kernel (list :error (princ-to-string e)))))))))
+                                   (let ((text (error-text e)))
+                                     (report-error text)
+                                     (finish-kernel (list :error text))))))))
             (funcall fn))
         (stack-dropped () nil)
         (storage-condition (e)
-          (format *error-output* "~&~%*** kernel thread error: ~a~%" e)
-          (finish-kernel (list :error (princ-to-string e))))
+          (let ((text (error-text e)))
+            (handler-case (progn (format *error-output* "~&~%*** kernel thread error: ~a~%" text) (finish-output *error-output*))
+              (serious-condition () nil))
+            (finish-kernel (list :error text))))
         (serious-condition () nil)))))
 
 (defvar *busy-workers* 0 "Number of threads running a task (after a stop, wait for 0 before the next boot)")
@@ -591,16 +615,18 @@
                (timed-wait *workers-idle* *idle-lock* until))
       t)))
 
+(defun count-task-ended ()
+  (sb-thread:with-mutex (*idle-lock*)
+    (when (zerop (decf *busy-workers*))
+      (sb-thread:condition-broadcast *workers-idle*))))
+
 (defun worker-loop (w)
   ;; When a task ends (even when the kernel stops and it is unwound), the thread returns to the idle queue and is
   ;; reused by the next machine
   (loop
     (destructuring-bind (task . fn) (worker-job w)
       (setf (worker-job w) nil)
-      (unwind-protect (run-task task fn)
-        (sb-thread:with-mutex (*idle-lock*)
-          (when (zerop (decf *busy-workers*))
-            (sb-thread:condition-broadcast *workers-idle*)))))
+      (unwind-protect (run-task task fn) (count-task-ended)))
     (sb-thread:with-mutex (*idle-lock*) (push w *idle*))
     (sb-thread:wait-on-semaphore (worker-sem w))))
 
@@ -613,16 +639,23 @@
     (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task)))))
 
 (defun spawn-task (task fn)
-  (let ((w (sb-thread:with-mutex (*idle-lock*) (incf *busy-workers*) (pop *idle*))))
-    (cond (w
-           (setf (worker-job w) (cons task fn)
-                 (task-thread task) (worker-thread w))
-           (sb-thread:signal-semaphore (worker-sem w)))
-          (t
-           (let ((w (make-worker :job (cons task fn))))
-             (incf *threads-created*)
-             (setf (worker-thread w) (sb-thread:make-thread (lambda () (worker-loop w)) :name "kernel task")
-                   (task-thread task) (worker-thread w)))))))
+  "Run fn as task on a worker's thread. If the host has no more threads, that is an error, and nothing has changed."
+  ;; An interrupt (a user's C-c, a timeout) that left this midway would leave the count of busy workers wrong for ever
+  (sb-sys:without-interrupts
+    (let ((w (sb-thread:with-mutex (*idle-lock*) (incf *busy-workers*) (pop *idle*))))
+      (cond (w
+             (setf (worker-job w) (cons task fn)
+                   (task-thread task) (worker-thread w))
+             (sb-thread:signal-semaphore (worker-sem w)))
+            (t
+             (let ((w (make-worker :job (cons task fn))) (started nil))
+               (unwind-protect
+                    (setf (worker-thread w) (sb-thread:make-thread (lambda () (worker-loop w)) :name "kernel task")
+                          (task-thread task) (worker-thread w)
+                          started t)
+                 ;; It was counted before, as the thread may end before this goes on
+                 (unless started (count-task-ended)))
+               (sb-thread:with-mutex (*idle-lock*) (incf *threads-created*))))))))
 
 (defun host-switch-to (prev next is-new prev-dead)
   (check-alive)
@@ -630,7 +663,10 @@
   (let ((self *self*))
     (setf (task-id self) prev)
     (unless (/= prev-dead 0)
-      (setf (gethash prev *parked*) self))
+      (setf (gethash prev *parked*) self)
+      ;; If the kernel has been stopped since the look above, nobody may be left to wake this task
+      (sb-thread:barrier (:memory))
+      (check-alive))
     (setf *from* prev)
     (setf *handoff-at* (get-internal-real-time))
     (if (/= is-new 0)
@@ -645,6 +681,7 @@
                              (error "task returned from ret_from_fork")))))
         (let ((nt (gethash next *parked*)))
           (unless nt
+            (check-alive)
             (error "switch to unknown task ~x" next))
           (remhash next *parked*)
           (sb-thread:signal-semaphore (task-sem nt))))
