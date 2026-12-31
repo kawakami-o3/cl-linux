@@ -1,7 +1,7 @@
 ;;;; The DNS server the guest sees at 10.0.2.3 (and .2): it answers questions for the IPv4 addresses of a name, with what the
-;;;; host's resolver says, if the network's rules allow the name (go-linux's netstack dnsQuery and egress Lookup). A name they
-;;;; do not allow does not exist for the guest, and is not asked of the host. All here runs on the network's thread, except
-;;;; what it gives to net-ask-pool.
+;;;; host's resolver says, or the network's own table (make-network's hosts), if the network's rules allow the name (go-linux's
+;;;; netstack dnsQuery and egress Lookup). A name they do not allow does not exist for the guest, and is not asked of the host.
+;;;; All here runs on the network's thread, except what it gives to net-ask-pool.
 (in-package :cl-linux)
 
 (defconstant +lookup-timeout+ 10 "Seconds until the guest hears that its question failed")
@@ -119,9 +119,15 @@
                           ((lookup-questions l) (resolve-name net l))
                           (t (forget-lookup net l)))))))
 
+(defun given-addresses (net name)
+  "The addresses the network's user gave name, nil if none."
+  (let ((hosts (network-hosts (net-rules net)))) (and hosts (gethash name hosts))))
+
 (defun resolve-name (net l)
-  "Ask the host's resolver for l's name, which the rules allow, and answer. If too many are asked for, l is dropped."
-  (cond ((>= (net-resolving net) +max-resolving+) (forget-lookup net l))
+  "Answer with the addresses of l's name, which the rules allow: those the network's user gave it, or else the host's resolver's.
+   If too many are asked for, l is dropped."
+  (cond ((given-addresses net (lookup-name l)) (finish-lookup net l 0 (given-addresses net (lookup-name l))))
+        ((>= (net-resolving net) +max-resolving+) (forget-lookup net l))
         (t (setf (gethash (lookup-name l) (net-lookups net)) l)
            (incf (net-resolving net))
            (net-ask-pool net (let ((resolve (net-resolve net))) (lambda () (funcall resolve (lookup-name l))))

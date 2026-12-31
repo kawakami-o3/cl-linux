@@ -184,9 +184,9 @@ A distribution's package manager needs root, and leave to reach its servers:
 - A name counts only if the guest looked it up at its own name server, which it uses by default. A program that brings an
   address along, or asks a name server elsewhere, is judged by the address alone.
 - **Looking a name up reaches the outside too**, and has no port: `example.com:443` permits any lookup of `example.com`. The
-  host's resolver is asked, which tells whoever runs the name's servers what was asked. With `*`, `*:443`, `*.example.com` or
-  `t`, a guest can send data out as names, and see the internal names and addresses that the host's resolver knows (though not
-  connect to them).
+  host's resolver is asked (but for [names of your own](#names-of-your-own)), which tells whoever runs the name's servers what
+  was asked. With `*`, `*:443`, `*.example.com` or `t`, a guest can send data out as names, and see the internal names and
+  addresses that the host's resolver knows (though not connect to them).
 - Patterns of addresses permit no lookups.
 
 ### Internal addresses
@@ -258,8 +258,10 @@ this process can stand in for a real one, and a guest can reach a server on the 
     (5432 "127.0.0.1:5432")      ; a server on this host
     (443 t)))                    ; where the guest wanted to; anything else is refused
 
-(cl-linux:with-machine (m :network (cl-linux:make-network :allow '("192.0.2.1" "example.com:443") :connect #'where-to))
-  (cl-linux:machine-run m '("sh" "-c" "echo guest | nc 192.0.2.1 7000") :output :string))
+(cl-linux:with-machine (m :network (cl-linux:make-network :allow '("hello.test:7000" "db.test:5432" "example.com:443")
+                                                          :hosts '(("hello.test" "192.0.2.1") ("db.test" "192.0.2.2"))
+                                                          :connect #'where-to))
+  (cl-linux:machine-run m '("sh" "-c" "echo guest | nc hello.test 7000") :output :string))
 ;; => "hello guest
 ;; ", NIL, 0
 ```
@@ -290,8 +292,19 @@ this process can stand in for a real one, and a guest can reach a server on the 
 - If the guest breaks off, or the machine is closed, reading or writing signals `connection-closed`. No other thread may use the
   stream once the function has returned.
 - `network-permits-p` tells what the rules say, and not where a connection would go.
-- Names are still looked up by the host. For a server that exists only here, use an address that is nobody's, from
-  `192.0.2.0/24`, and give it a name in the guest's `/etc/hosts` if you need one.
+- For a server that exists only here, use an address that is nobody's, from `192.0.2.0/24`, with a name from `:hosts`.
+
+### Names of your own
+
+`:hosts` gives names their addresses: `'(("db.test" "192.0.2.2") ("nas.test" "192.168.1.10"))`. The guest's name server answers
+with them, and the host's resolver is never asked for these names, also if they exist outside.
+
+- **It permits nothing.** `:allow` has to permit the name, and `:private` an internal address, as if the host had found it. What
+  they could never permit is an error.
+- In `:private`, the address with its port is best here too: `:allow '("nas.test:80") :private '("192.168.1.10:80")`.
+- With `:connect`, give each name an address of its own. A guest connects to an address: if two names share one, the connection
+  has the names of all the guest has looked up, and what is allowed for one of them is allowed for the others.
+- Names are exact, without `*`. Each has up to 15 addresses, and an address up to 16 names.
 
 ### Limits
 
