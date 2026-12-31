@@ -27,7 +27,7 @@
              (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** 0 (sb-sys:vector-sap memory) 0 *ram-bytes*))
            (list memory (copy-seq cl-linux.kernel::**globals**)))))
   (let ((without (booted nil)) (with (booted t)))
-    (check "looking for the exclusive monitor leaves memory and globals as they were" (and **monitor** (equalp without with)))))
+    (check "what is looked for before the kernel runs is found, and leaves memory and globals as they were" (and **monitor** **isa-off** (equalp without with)))))
 
 ;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
 
@@ -74,7 +74,7 @@
       (before (list (m64 (+ *cpu* **isa-off**)) (copy-seq cl-linux.kernel::**globals**))))
   (flet ((probe (&optional broken)
            (when broken (sb-int:encapsulate broken 'broken (lambda (f &rest args) (declare (ignore f args)) (error "not to be found"))))
-           (probe-kwemu (kernel-function "kw_cpu_setup") (kernel-function "kw_set_pgd") **kwemu**)
+           (probe-kwemu (lambda () (list (kernel-function "kw_cpu_setup") (kernel-function "kw_set_pgd") **kwemu**)))
            (when broken (sb-int:unencapsulate broken 'broken))
            (list **monitor** **isa-off**)))
     (check "without the word for optional instructions, the monitor is found" (and isa (equal (probe 'find-isa) '(t nil))))
@@ -354,13 +354,15 @@
 (defun isa-word () (m64 (+ *cpu* **isa-off**)))
 (defun (setf isa-word) (v) (setf (m64 (+ *cpu* **isa-off**)) v))
 (defun one-direct (w)
-  "What w does translated, if it is, with **isa** as the kernel's word says now"
+  "What w and an SVC after it do translated, if they are, with **isa** as the kernel's word says now: the event, and how
+   many instructions ran as machine code"
   (reset-code)
   (code 0 w +svc+)
   (set-pgd)
   (hot)
   (setf (pc) +code-va+)
-  (run #'direct-run 1))
+  (let ((before (stat :native)))
+    (values (run #'direct-run 100) (- (stat :native) before))))
 (defparameter *edges* '(#x8080808080808080 #x8000800080008000 #x8000000080000000 #x8000000000000000 #xffffffffffffffff
                         #x7c017c017c017c01 #x7f8000017f800001 #x7ff0000000000001)
   "The least integer of each size, -1, a signaling NaN of each precision: random values may never saturate or raise a flag.")
@@ -422,7 +424,7 @@
       (loop for (bit word name) in *isa-words*
             do (setf (isa-word) (logandc2 all (ash 1 bit)))
                (check (format nil "~a turned off is an illegal instruction" name)
-                      (and (= *illegal* (one-direct word)) (not (logbitp bit **isa**))
+                      (and (equal (multiple-value-list (one-direct word)) (list *illegal* 0)) (not (logbitp bit **isa**))
                            (loop for w in optional for at from 0 ; kwemu says which are the feature's
                                  always (let ((at (* 4 (mod at 4096))))
                                           (code at w)
@@ -430,10 +432,10 @@
                                           (eq (null (simd-kind w)) (= *illegal* (run **kwemu** 1)))))
                            (eq (null (integer-fields crc)) (= bit +isa-crc32+))))
                (setf (isa-word) all)
-               (check (format nil "and on again it is translated") (and (= +ev-budget+ (one-direct word)) (logbitp bit **isa**))))
+               (check (format nil "and on again it is translated") (equal (multiple-value-list (one-direct word)) (list +ev-syscall+ 2))))
       ;; Not known what kwemu runs, or not there on the host: they are kwemu's
       (flet ((left-p () (loop for (nil word) in *isa-words*
-                              always (let ((before (stat :native))) (and (= +ev-budget+ (one-direct word)) (= before (stat :native)) (= 0 **isa**))))))
+                              always (multiple-value-bind (event native) (one-direct word) (and (= event +ev-syscall+) (< native 2) (= 0 **isa**))))))
         (let ((off **isa-off**) (host **host-isa**))
           (check "all are translated here" (= host (logand all host) #b11011111))
           (setf **isa-off** nil)
@@ -444,15 +446,16 @@
           (one-direct crc)))))
   (let ((extra '()) (missing '()))
     (dotimes (i 512)
-      (let ((w (logior #x1ac00000 (ash (ldb (byte 3 6) i) 29) (ash (ldb (byte 6 0) i) 10) (rnd 1024) (ash (rnd 32) 16))))
-        (when (is w #x7fe0c000 #x1ac04000)
+      ;; Its registers with a home, without one, and 31
+      (dolist (g '(3 17 28 31))
+        (let ((w (logior #x1ac00000 (ash (ldb (byte 3 6) i) 29) (ash (ldb (byte 6 0) i) 10) g (ash (mod (+ g i) 32) 5) (ash (mod (* g i) 32) 16))))
           (code 0 w)
           (set-pgd)
           (setf (pc) +code-va+)
           (let ((runs (/= *illegal* (run **kwemu** 1))) (fields (integer-fields w)))
             (cond ((and fields (not runs)) (push w extra)) ((and runs (not fields)) (push w missing)))
             (unless (eq runs (plusp (translate-block +code-va+ 1 (lambda (k) (declare (ignore k)) w)))) (push w missing))))))
-    (check (format nil "CRC32: what kwemu runs is translated, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing))))
+    (check (format nil "CRC32 and those of its group: what kwemu runs is translated, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing))))
   ;; An instruction that needs FPCR or FPSR in a block that has another gets them even if it is not known to need them, and
   ;; the other hides its flags: those that need them go one by one, the others among themselves
   (let ((n (+ (length bits) (length state))) (wrong '()) (left '()) (runs 0)
@@ -1463,6 +1466,13 @@
   (setf *direct* t)
   (start-direct)
   (check "one started after another has none of its links" (and (every #'plusp before) (= 0 **nlinks** (st64 +misc-linked+)))))
+;; A kernel that has not all that is needed to look for them
+(let* ((i (kernel-function-index "kw_cpu_setup")) (name (gethash i *names*)))
+  (setf (gethash i *names*) "gone")
+  (unwind-protect (start-direct) (setf (gethash i *names*) name))
+  (check "with nothing found, one starts all the same" (and *direct-saved* (null **monitor**) (null **isa-off**)))
+  (start-direct)
+  (check "and the next finds both" (and **monitor** **isa-off**)))
 (let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
   (setf (fdefinition name) other)       ; as another kernel loaded since
   (stop-direct)

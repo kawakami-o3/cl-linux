@@ -61,7 +61,7 @@ Blocks of guest code are translated to arm64 machine code and run on the host's 
   loads and stores of several registers, `LD1` to `ST4`, among them) go to kwemu one by one: programs that use them work,
   but run slower there.
 - Cryptographic and CRC32 instructions are translated if the kernel has them turned on and macOS says that the Mac has
-  them; if not, they are kwemu's.
+  them. If not, or with a kernel where it cannot be found out, they are kwemu's.
 - Every load and store of the guest goes through a check of its address, and the machine code of each block is itself
   checked by a separate verifier (`src/verify.lisp`) before it can run. A block it refuses is left to kwemu.
 - Nothing is kept on disk; translating is quick.

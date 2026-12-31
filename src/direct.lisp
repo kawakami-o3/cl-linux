@@ -689,7 +689,7 @@
       (flet ((off-p (a bit word)
                (let ((old (r64 a)))
                  (setf (r64 a) (logandc2 old (ash 1 bit)))
-                 (prog1 (not (runs-p word)) (setf (r64 a) old)))))
+                 (unwind-protect (not (runs-p word)) (setf (r64 a) old)))))
         (let ((aes (second (first *isa-words*))))
           (when (and (<= (length candidates) 64) (runs-p aes))
             (let ((found (remove-if-not (lambda (a) (off-p a +isa-aes+ aes)) candidates)))
@@ -698,15 +698,17 @@
                                always (and (off-p (first found) bit word) (eq (logbitp bit (r64 (first found))) (runs-p word)))))
                 (- (first found) cpu)))))))))
 
-(defun probe-kwemu (cpu-setup set-pgd run)
+(defun probe-kwemu (functions)
   "Find the exclusive monitor and what optional instructions there are. A kernel where one cannot be found runs too: what
-   depends on it is kwemu's."
+   depends on it is kwemu's. functions answers the kernel's kw_cpu_setup, kw_set_pgd and kw_run."
+  (declare (type function functions))
   (setf **monitor** nil **isa-off** nil)
   (handler-case
-      (call-with-kwemu (lambda (cpu end regs code va data run)
-                         (setf **isa-off** (handler-case (find-isa cpu end code run) (error () nil))
-                               **monitor** (handler-case (find-monitor cpu end regs code va data run) (error () nil))))
-                       cpu-setup set-pgd run)
+      (apply #'call-with-kwemu
+             (lambda (cpu end regs code va data run)
+               (setf **isa-off** (handler-case (find-isa cpu end code run) (error () nil))
+                     **monitor** (handler-case (find-monitor cpu end regs code va data run) (error () nil))))
+             (funcall functions))
     (error () (setf **monitor** nil **isa-off** nil))))
 
 (defun host-isa ()
@@ -755,8 +757,8 @@
       (clear-jump)
       (flush-all)
       (setf **isa** 0 **host-isa** (host-isa))
-      (apply #'probe-kwemu (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
-                                 collect (ensure-compiled (kernel-function-index name))))
+      (probe-kwemu (lambda () (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
+                                    collect (ensure-compiled (kernel-function-index name)))))
       ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
       (loop for (i . wrap) in functions
             do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))

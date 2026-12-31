@@ -1913,6 +1913,25 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (with-test-machine (m :jit nil)
       (check "the machine after it has the kernel's interpreter again" (null *direct-saved*)))))
 
+;; The kernel's own parameter for it, which turns an instruction off while it boots
+#+(and arm64 darwin)
+(deftest test-direct-translates-what-the-kernel-turned-on "direct"
+  (flet ((features (m) (uiop:split-string (string-trim '(#\Newline) (machine-run m '("sh" "-c" "grep -m1 Features /proc/cpuinfo") :output :string)) :separator " "))
+         (isa (m) (getf (machine-jit-stats m) :isa)))
+    (with-test-machine (m :jit :direct)
+      (check "AES and CRC32 are there" (subsetp '("aes" "crc32") (features m) :test #'string=))
+      (check "and translated" (and (logbitp +isa-aes+ (isa m)) (logbitp +isa-crc32+ (isa m)))))
+    (sb-int:encapsulate 'custom-bytes 'without-aes
+                        (lambda (f name)
+                          (let ((bytes (funcall f name)))
+                            (if (string= name "unkernel.cmdline") (concatenate '(vector (unsigned-byte 8)) bytes (map 'vector #'char-code " kw.isa=-aes")) bytes))))
+    (unwind-protect
+         (with-test-machine (m :jit :direct)
+           (let ((features (features m)))
+             (check "without AES, the others are" (and (not (member "aes" features :test #'string=)) (member "crc32" features :test #'string=))))
+           (check "and translated, and it is not" (and (not (logbitp +isa-aes+ (isa m))) (logbitp +isa-crc32+ (isa m)))))
+      (sb-int:unencapsulate 'custom-bytes 'without-aes))))
+
 (defun wasm-module (body)
   "A module of the form kwemu's JIT makes, f's body (after its locals) the octets body."
   (let ((code (append '(0) body '(#x0b))))

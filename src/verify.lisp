@@ -53,8 +53,8 @@
 
 (defun integer-fields (w)
   "The register fields of a data-processing instruction on general registers, as in copy-insn (rd rn rm ra), if it is
-   one of ARMv8.0's, or a CRC32, that has no other effect than on them and the flags; else nil. Not the translator's tables: one that
-   takes a field for another, or for none, is to be found here."
+   one of ARMv8.0's, or a CRC32, that has no other effect than on them and the flags; else nil. Not the translator's
+   tables: one that takes a field for another, or for none, is to be found here."
   (declare (type word w))
   (let ((sf (logbitp 31 w)) (n (logbitp 22 w)))
     (flet ((w-size-p (&rest bits) (or sf (notany (lambda (b) (logbitp b w)) bits)))) ; those that must be 0 for W registers
