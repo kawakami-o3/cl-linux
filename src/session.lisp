@@ -23,7 +23,7 @@
 (defconstant +exited-by-signal+ 1)
 (defconstant +pipe-capacity+ (* 256 1024))
 ;;; What a program can be sent and need not read: the rest may wait in the guest, and all that is sent after it. A pipe there has 16
-;;; pages, of which small writes can leave almost half unused; a terminal keeps 4096 bytes.
+;;; pages (unless the program makes it smaller), of which small writes can leave almost half unused; a terminal keeps 4096 bytes.
 (defconstant +pipe-room+ 32768)
 (defconstant +terminal-room+ 4096)
 
@@ -39,12 +39,14 @@
 
 (defun session-fail (fmt &rest args) (error 'session-error :message (apply #'format nil fmt args)))
 
-;;; Connection: read (buf start end -> number read, 0 at the end), write (octets), close
-(defstruct conn-ops read write close)
+;;; Connection: read (buf start end -> number read, 0 at the end), write (octets), close, and taken (seconds -> whether the other end has
+;;; received all that was written, or does in that time), which may be missing
+(defstruct conn-ops read write close taken)
 
 (defun vsock-conn-ops (c)
   (make-conn-ops :read (lambda (buf start end) (vsock-read c buf :start start :end end))
                  :write (lambda (data) (vsock-write c data))
+                 :taken (lambda (timeout) (vsock-taken-p c timeout))
                  :close (lambda () (handler-case (vsock-close c) (vsock-error () nil)))))
 
 (defun conn-read-full (conn n)
@@ -227,17 +229,27 @@
   "Close standard input. Does nothing if the program has already ended (wait reports a broken session)."
   (ignore-errors (sp-write-frame p +f-eof+ (make-array 0 :element-type '(unsigned-byte 8)))))
 
+(defvar *signal-patience* 0.1 "Seconds that a signal waits for a program to read its input, before it is sent another way")
+
 (defun session-signal (p name)
-  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it might not arrive:
+  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it would not arrive:
    the guest reads no further while the program does not read its standard input."
-  (let ((f (frame-bytes +f-signal+ (utf8 name))))
-    (flet ((may-wait () (and (> (sp-sent p) (sp-room p)) (not (sp-finished p)))))
-      ;; A writer that comes to wait may have the lock
-      (loop (when (may-wait) (return nil))
-            (sb-thread:with-mutex ((sp-write-lock p) :timeout 0.01)
-              (unless (may-wait)
-                (funcall (conn-ops-write (sp-conn p)) f)
-                (return t)))))))
+  (let ((f (frame-bytes +f-signal+ (utf8 name))) (until (+ (now-seconds) *signal-patience*)))
+    (labels ((fits () (or (<= (sp-sent p) (sp-room p)) (sp-finished p)))
+             (taken () (let ((taken (conn-ops-taken (sp-conn p))))
+                         (and taken (funcall taken (max 0 (- until (now-seconds)))))))
+             ;; The guest receives nothing while it has input that the program does not take: so if it receives a frame of nothing after
+             ;; all the rest, it has none
+             (reads-on () (and (taken)
+                               (progn (funcall (conn-ops-write (sp-conn p)) (frame-bytes +f-data+ (make-array 0 :element-type '(unsigned-byte 8))))
+                                      (taken)))))
+      (loop
+        ;; A writer that waits for the program may have the lock
+        (sb-thread:with-mutex ((sp-write-lock p) :timeout 0.01)
+          (return (when (or (fits) (reads-on))
+                    (funcall (conn-ops-write (sp-conn p)) f)
+                    t)))
+        (when (and (not (fits)) (>= (now-seconds) until)) (return nil))))))
 
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).
