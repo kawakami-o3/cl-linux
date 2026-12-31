@@ -62,16 +62,12 @@
       (vsock-reset (guest-connection-conn c))
       (ignore-errors (vsock-close (guest-connection-conn c)))))
 
-(defun guest-connection-close-write (c)
-  "Send what was written, then tell the guest the host sends no more: its reader gets the end of the input. Reading
-   goes on."
+(defmethod guest-connection-close-write ((c guest-connection))
   (finish-output c)
   (handler-case (vsock-close-write (guest-connection-conn c))
     (vsock-error (e) (error (vsock-failure c e)))))
 
-(defun guest-connection-set-timeout (c &key (read nil read-p) (write nil write-p))
-  "Give reading or writing a time limit, in seconds from now (nil: none). Past it, the read or write signals
-   deadline-exceeded."
+(defmethod guest-connection-set-timeout ((c guest-connection) &key (read nil read-p) (write nil write-p))
   (flet ((at (s) (and s (+ (now-seconds) s))))
     (apply #'vsock-set-deadline (guest-connection-conn c)
            (append (and read-p (list :read (at read))) (and write-p (list :write (at write)))))))

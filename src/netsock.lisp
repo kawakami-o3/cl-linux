@@ -143,6 +143,8 @@
 (defstruct served
   "What a connection's end over a pair of sockets does not tell, unlike a reset: set before that side closes its socket."
   (cut nil)                             ; the guest did not get to its end
+  (said nil)                            ; the function has closed its sending side: what it said is all, but it may go on reading
+  (tell nil)                            ; called if it fails after that, as the network's thread then no longer looks at the socket
   (outcome nil)                         ; how it ended for the function: :end, if the guest has to get all it said, or :failed
   (writing nil))                        ; a write of the function has begun, and did not end if it is not under way
 
@@ -268,7 +270,8 @@
   (let* ((c (link-tcp l))
          (fd (if (or (eq target t) (consp target))
                  (multiple-value-call #'open-connection (target-address net target (tcp-ip c) (tcp-port c)))
-                 (serve-connection net target (setf (link-served l) (make-served))
+                 (serve-connection net target
+                                   (setf (link-served l) (make-served :tell (lambda () (net-post net (lambda () (link-served-failed net l))))))
                                    (format nil "tcp ~a:~d" (ipv4-string (tcp-ip c)) (tcp-port c))))))
     (cond (fd (setf (link-fd l) fd (link-state l) :connecting
                     (link-deadline l) (+ (net-now net) +connect-timeout+)))
@@ -284,6 +287,18 @@
 (defun link-heard-p (l)
   "Whether l's function has returned, or closed its stream: what it said is all, and it wants nothing more."
   (and (link-served l) (eq (served-outcome (link-served l)) :end)))
+
+(defun link-end-p (l n)
+  "Whether n, no bytes read of the remote, is the end of what it had to say, and no failure."
+  (let ((served (link-served l)))
+    (if served
+        ;; Linux tells of a failure when a function did not read all
+        (or (link-heard-p l) (and (eql n 0) (served-said served) (null (served-outcome served))))
+        (eql n 0))))
+
+(defun link-served-failed (net l)
+  "l's function has failed after it closed its sending side. A guest that waits for nothing more would never hear of it."
+  (guarding (net l) (when (eq (link-state l) :open) (link-fail net l))))
 
 (defun link-write (net l)
   "Give the remote what it takes of the guest's bytes, and then the guest's end."
@@ -328,8 +343,8 @@
                  (case n
                    (:again (return))
                    ((:failed 0)
-                    ;; After a failure it is no end of what the remote had to say. Linux tells of one when a function did not read all
-                    (if (and (not (link-broken l)) (if (link-served l) (link-heard-p l) (eql n 0)))
+                    ;; After a failure it is no end of what the remote had to say
+                    (if (and (not (link-broken l)) (link-end-p l n))
                         (net-deliver net (tcp-end c))
                         (link-fail net l t))
                     (return))

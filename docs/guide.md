@@ -113,7 +113,8 @@ process and with its permissions. What it returns is the exit status.
 None of these needs the machine to have a network.
 
 - `machine-dial` gives a Lisp stream to an address of the guest: tcp, unix, and udp with `datagram-send` and
-  `datagram-receive`. `with-guest-connection` closes it.
+  `datagram-receive`. `with-guest-connection` closes it. `guest-connection-close-write` ends only the sending side, and
+  `guest-connection-set-timeout` limits how long reads and writes may take.
 - `machine-wait-for` waits for a server of the guest.
 - `machine-publish` makes an address of the guest reachable on the host, as `docker run -p` does.
   `with-published-port` ends that.
@@ -284,10 +285,20 @@ this process can stand in for a real one, and a guest can reach a server on the 
 - A function that serves gets a stream for bytes and characters, on a thread of its own; it knows no more of the connection unless
   the one that returned it is a closure over `d`. When it returns, what it wrote is sent and the connection ends; what it did not
   read is dropped. If it fails, closes the stream with `:abort t`, or a write was left in the middle, as by a timeout, the guest
-  sees the connection break off. It cannot end its own side and go on reading.
+  sees the connection break off.
+- `(guest-connection-close-write stream)` ends only the function's side: the guest gets the end of its input, and the function goes on
+  reading. Writing after it is an error. If the function fails after it, the guest may not notice, as when it has ended, too: to tell the guest how
+  things went, read all first.
 - 128 such functions run at a time for a machine, also counting those whose guest has gone but that have not returned: while these
   take all the places, new connections wait. Each takes two file descriptors.
-- Reading and writing wait as long as the guest makes them wait. Once the guest has ended, a function that reads nothing of what is
+- Reading and writing wait as long as the guest makes them wait, unless `(guest-connection-set-timeout stream :read 10 :write 10)`
+  gives them a limit, in seconds from that call; `nil` takes it away. It counts for reads and writes that begin after the call.
+  - Past it, a read that would wait signals `deadline-exceeded`. Reading may go on with a new limit, but what a `read-line` had taken by
+    then is lost.
+  - So does any write, and the guest sees the connection break off in the end. What you write is sent when it is flushed or the function
+    returns: set a new limit after a long computation.
+- One thread may read while another writes, but only one may write (or close the sending side), and one read.
+- Once the guest has ended, a function that reads nothing of what is
   left for 5 minutes loses the connection.
 - If the guest breaks off, or the machine is closed, reading or writing signals `connection-closed`. No other thread may use the
   stream once the function has returned.

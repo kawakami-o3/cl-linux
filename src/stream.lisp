@@ -41,6 +41,17 @@
    it would wait or this cannot be told.")
   (:method ((s octet-stream)) nil))
 
+(defgeneric guest-connection-close-write (c)
+  (:documentation "Send what was written, then tell the guest that no more comes: its reader gets the end of the input. Reading
+   goes on. c is a connection of machine-dial's, or the stream a function of make-network's connect gets. Repeated, it is an error
+   (connection-closed) for the former alone."))
+
+(defgeneric guest-connection-set-timeout (c &key read write)
+  (:documentation "Give reading or writing a time limit, in seconds from now (nil: none); one that is not given stays as it is.
+   Past it, a read that has nothing to take, or a write that is not done, signals deadline-exceeded. Reading may go on with a new
+   limit, without what the read that failed had taken; after a write, part of what was written is missing. c is as for
+   guest-connection-close-write; a read or write under way takes a new limit for a connection of machine-dial's alone."))
+
 (defconstant +octet-stream-buffer+ 65536)
 
 (defmethod stream-element-type ((s octet-stream)) '(unsigned-byte 8))
