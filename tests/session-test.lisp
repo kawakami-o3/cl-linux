@@ -2,6 +2,7 @@
 ;;;; fake (like net.Pipe: closing one end makes the other read the end, and writes fail).
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/session-test.lisp
 (in-package :cl-linux)
+(use-new-state)                         ; the sessions remember their kernel's
 
 (defvar *fails* 0)
 (defun expect (name got want)

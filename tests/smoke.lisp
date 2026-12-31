@@ -4,6 +4,7 @@
 
 (defparameter *wasm* (default-wasm))
 (defparameter *cache-dir* (default-cache))
+(use-new-state)
 (instantiate *wasm* *cache-dir*)
 
 (defun fn (name)

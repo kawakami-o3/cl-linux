@@ -10,6 +10,7 @@
 
 ;;; Guest memory: mmap 1MiB (16 pages) and use it
 (defparameter *test-pages* 16)
+(use-new-state)
 (setf cl-linux.kernel::**mem** (sb-posix:mmap nil (* *test-pages* 65536)
                                  (logior sb-posix:prot-read sb-posix:prot-write)
                                  (logior sb-posix:map-private sb-posix:map-anon) -1 0)

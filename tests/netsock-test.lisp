@@ -3,6 +3,7 @@
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/netsock-test.lisp
 (require :sb-bsd-sockets)
 (in-package :cl-linux)
+(load (merge-pathnames "machine-net.lisp" *load-truename*))
 (load (merge-pathnames "tcp-guest.lisp" *load-truename*))
 (load (merge-pathnames "net-rounds.lisp" *load-truename*))
 
@@ -307,7 +308,7 @@
     (setf (net-count net) +busy-frames+) (peer-write peer (noise 100000))
     (rounds-until net (lambda () (tcp-held c))) (round-of net)
     (expect "held back, and the guest is to say when it has room" (list (tcp-held c) (net-waiting net) (net-to-guest net)) '(t t nil))
-    (let ((*net* net))
+    (with-the-net (net)
       (setf (net-to-guest net) (loop repeat 1100 collect (make-octets 14)) (net-tail net) (last (net-to-guest net)) (net-count net) 1100)
       (loop repeat 75 do (net-dev-recv 0 0)) (expect "not yet" (list (net-count net) (net-in net) (net-waiting net)) '(1025 nil t))
       (net-dev-recv 0 0) (expect "now" (list (net-count net) (length (net-in net)) (net-waiting net)) '(1024 1 nil))

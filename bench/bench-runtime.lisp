@@ -4,8 +4,8 @@
 (in-package :cl-linux)
 
 (defparameter *wasm* (default-wasm))
-(defvar *m* (read-module *wasm*))
-(defvar *names* (function-names *m*))
+(setf *m* (read-module *wasm*))
+(setf *names* (function-names *m*))
 (defun find-fn (name) (loop for k being the hash-keys of *names* using (hash-value v) when (string= v name) return k))
 (defun fn-struct (name) (aref (module-funcs *m*) (- (find-fn name) (module-num-imported-funcs *m*))))
 
@@ -24,6 +24,7 @@
             :generic (count-of "GENERIC-")
             :alloc (count-of "ALLOC-TRAMP")))))
 
+(use-new-state)
 (let ((sap (sb-posix:mmap nil (* 64 1024 1024) (logior sb-posix:prot-read sb-posix:prot-write)
                           (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
   (setf cl-linux.kernel::**mem** sap))

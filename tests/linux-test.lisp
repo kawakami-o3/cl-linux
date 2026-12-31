@@ -1765,7 +1765,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (check (format nil "the heap does not grow with each machine (~,3f MiB a machine)" grown) (< grown 0.05)))
     (check "a closed machine's memory is a guard: touching it faults"
            ;; The read's value is used, or the compiler drops the read
-           (typep (failure (print (m8 16) (make-broadcast-stream))) 'sb-sys:memory-fault-error))))
+           (typep (failure (print (sb-sys:sap-ref-8 (first *spare-memory*) 16) (make-broadcast-stream))) 'sb-sys:memory-fault-error))))
 
 (deftest test-guest-floats-never-trap "robust"
   (with-test-machine (m)
@@ -1809,16 +1809,17 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     ;; A kernel task that loops without entering the host, as a corrupted kernel might: in the shape of the
     ;; translated code, a loop whose way back to its head looks at the stop
     (let ((looping (sb-thread:make-semaphore)))
-      (spawn-task (make-task :id -7)
-                  (lambda ()
-                    (sb-thread:signal-semaphore looping)
-                    (let ((n 0)) (tagbody again (incf n) (cl-linux.kernel::loop-check) (go again)))))
+      (with-state ((machine-state m))
+        (spawn-task (make-task :id -7)
+                    (lambda ()
+                      (sb-thread:signal-semaphore looping)
+                      (let ((n 0)) (tagbody again (incf n) (cl-linux.kernel::loop-check) (go again))))))
       (sb-thread:wait-on-semaphore looping)
       (let ((t0 (get-internal-real-time)))
         (machine-close m)
         (check "machine-close stops it, and the next machine can start"
                (and (< (- (get-internal-real-time) t0) (* 5 internal-time-units-per-second))
-                    (zerop *busy-workers*)
+                    (zerop (ks-busy-workers (machine-state m)))
                     (with-test-machine (m2) (string= (machine-run m2 '("echo" "next") :output :string)
                                                      (format nil "next~%")))))))))
 
@@ -1836,13 +1837,13 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (deftest test-kernel-faults-stop-the-machine-not-the-process "robust"
   (with-test-machine (m)
     (machine-run m '("true"))
-    (spawn-task (make-task :id -8) (lambda () (labels ((deeper (n) (1+ (deeper (1+ n))))) (deeper 0))))
+    (with-state ((machine-state m)) (spawn-task (make-task :id -8) (lambda () (labels ((deeper (n) (1+ (deeper (1+ n))))) (deeper 0)))))
     (check "a recursion with no end: the machine stops with an error"
            (loop repeat 500 until (machine-stopped-p m) do (sleep 0.02)
                  finally (return (eq (first (machine-result m)) :error)))))
   (with-test-machine (m)
     (machine-run m '("true"))
-    (spawn-task (make-task :id -9) (lambda () (m32 (+ *ram-bytes* 4096))))
+    (with-state ((machine-state m)) (spawn-task (make-task :id -9) (lambda () (m32 (+ *ram-bytes* 4096)))))
     (check "an access outside the guest's RAM: a trap, and the machine stops"
            (loop repeat 500 until (machine-stopped-p m) do (sleep 0.02)
                  finally (return (equal (machine-result m) '(:error "wasm trap: out of bounds memory access")))))))
@@ -1890,19 +1891,20 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         do (with-test-machine (m)
              (machine-run m '("true"))
              (with-errors-to (stream)
-               (spawn-task (make-task :id -10) error)
+               (with-state ((machine-state m)) (spawn-task (make-task :id -10) error))
                (let ((r (result-soon m)))
                  (check (format nil "~a: the machine ends, and says why" what)
                         (and (eq (first r) :error) (search reason (second r) :test #'char-equal) t))
                  (when (eq what "an error that cannot be printed")
-                   (wait-workers-idle)
+                   (with-state ((machine-state m)) (wait-workers-idle))
                    (let ((said (get-output-stream-string stream)))
                      (check "its type and where it was are written" (and (search "UNTELLABLE" said) (search "panic text" said) t)))))))
            (check-next-machine what)))
 
 (deftest test-no-more-threads "robust"
-  (labels ((without-idle (function)
-           (wait-workers-idle)
+  (labels ((busy () "How many threads run a task of the kernel started last." (if *last-booted* (ks-busy-workers *last-booted*) 0))
+           (without-idle (function)
+             (kernel-busy-p)
            (let ((idle (sb-thread:with-mutex (*idle-lock*) (shiftf *idle* nil))))
              (unwind-protect (funcall function)
                (sb-thread:with-mutex (*idle-lock*) (setf *idle* (append idle *idle*))))))
@@ -1922,7 +1924,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                          (let ((e (failure (machine-close (boot-machine)))))
                            (check "no thread for the kernel: a linux-error that says so"
                                   (and (typep e 'linux-error) (search "OS thread" (princ-to-string e)) t)))))
-    (check "nothing is counted as running" (zerop *busy-workers*))
+    (check "nothing is counted as running" (zerop (busy)))
     (check-next-machine "no thread for the kernel")
     (with-errors-to ((make-broadcast-stream))
       (without-threads 12 (lambda ()
@@ -1930,7 +1932,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                               (failure (machine-run m '("true")))
                               (check "no thread for a later task: the machine ends with an error"
                                      (eq (first (result-soon m)) :error))))))
-    (check "nothing is counted as running then" (zerop *busy-workers*))
+    (check "nothing is counted as running then" (zerop (busy)))
     (check-next-machine "no thread for a later task")
     ;; As a user's C-c, or a timeout, that comes while the kernel's thread is made
     (let ((interrupted nil))
@@ -1945,7 +1947,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
            (let ((m (catch 'enough (boot-machine))))
              (check "left as the kernel's thread is made: no machine" (null m))
              (when m (machine-close m))))))
-      (check "it was left there, and nothing is counted as running" (and interrupted (wait-workers-idle 5) (zerop *busy-workers*))))
+      (check "it was left there, and nothing is counted as running" (and interrupted (null (kernel-busy-p)) (zerop (busy)))))
     (check-next-machine "left as the kernel's thread is made")))
 
 (deftest test-the-end-is-reached-whatever-fails "robust"
@@ -1955,21 +1957,21 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (let ((*stop-hooks* (list* (lambda () (error "a hook fails")) (lambda () (error 'storage-condition)) *stop-hooks*))
             (*error-output* said))
         (machine-close m))
-      (check "steps of the end that fail: the tasks end" (zerop *busy-workers*))
+      (check "steps of the end that fail: the tasks end" (zerop (ks-busy-workers (machine-state m))))
       (check "and the failure is written" (search "a hook fails" (get-output-stream-string said))))
     (check-next-machine "steps of the end that fail"))
   ;; A task that has just seen that the machine runs, when another thread stops it, and then gives way to another task
   (with-test-machine (m)
     (machine-run m '("true"))
-    (let ((task (make-task :id -11)) (looked nil))
+    (let ((task (with-state ((machine-state m)) (make-task :id -11))) (looked nil))
       (with-changed (check-alive (lambda (f)
                                    (funcall f)
                                    (when (and (eq *self* task) (not looked))
                                      (setf looked t)
                                      (finish-kernel (list :stopped)))))
-        (spawn-task task (lambda () (host-switch-to -11 -12 1 0)))
+        (with-state ((machine-state m)) (spawn-task task (lambda () (host-switch-to -11 -12 1 0))))
         (result-soon m)
-        (check "stopped as a task gives way: no task sleeps for ever" (and (wait-workers-idle 3) looked)))
+        (check "stopped as a task gives way: no task sleeps for ever" (and (with-state ((machine-state m)) (wait-workers-idle 3)) looked)))
       ;; For the tests after this one, if it did
       (sb-thread:signal-semaphore (task-sem task))))
   (check-next-machine "stopped as a task gives way"))
@@ -2150,6 +2152,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                  (error () nil))))
   (with-test-machine (m :jit t)
     (machine-run m '("true"))
+   (with-state ((machine-state m))
     (let* ((n (length cl-linux.kernel::**table**)) (slot (1- n)))
       (check "only kwemu's slots, the table's last 1024, are taken"
              (and (jit-slot-usable-p (- n 1024)) (jit-slot-usable-p (1- n))
@@ -2160,7 +2163,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (jit-host-free slot)
         (check "a free puts back kwemu's stub, compiled (not the stub that compiles itself on its first call)"
                (and (eq (svref cl-linux.kernel::**table** slot) stub)
-                    (gethash (gethash slot *slot-funcs*) *compiled*)))))))
+                    (gethash (gethash slot *slot-funcs*) *compiled*))))))))
 
 ;;; ---- console (M3) ----
 
@@ -2380,7 +2383,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
            (let ((p (pty-lisp `((setf *network-wait* ,wait)
                                 (sb-thread:make-thread (lambda () (sleep 100) (sb-ext:exit :code 1 :abort t))) ; a limit of the test's own
                                 (let* ((net nil) (start (now-seconds)))
-                                  (sb-int:encapsulate 'wait-for-network 'test (lambda (f m) (setf net (and *net* t)) (funcall f m)))
+                                  (sb-int:encapsulate 'wait-for-network 'test (lambda (f m) (setf net (and (machine-net m) t)) (funcall f m)))
                                   (let ((why (run-console :memory-bytes ,(* 128 1024 1024) :network '("a.test") ,@args)))
                                     (format t "~&console-ended (~(~s~) ~d ~a ~a)~%" (first why) (round (- (now-seconds) start)) net
                                             (and (find "console network" (sb-thread:list-all-threads) :key #'sb-thread:thread-name :test #'equal) t))
@@ -2408,13 +2411,14 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (loop repeat (* 100 seconds) do (let ((v (funcall test))) (when v (return v))) (sleep 0.01)))
 
 (deftest test-guest-looks-names-up "net"
-  (let* ((asked nil)
+  (let* ((asked nil) (state nil)
          (*resolve-host* (lambda (name) (sb-thread:with-mutex (*asked-lock*) (push name *asked*))
                            (cond ((string= name "two.example.com") (list #x5db8d822 #xcb007107))
                                  ((string= name "broken.example.com") (error "no server")))))
          (*network* '("*.example.com" "*.internal.test")))
     (setf *asked* nil)
     (with-test-machine (m)
+      (setf state (machine-state m))
       (flet ((nslookup (name) (output m (format nil "nslookup ~a 2>&1; echo status $?" name))))
         (let ((r (nslookup "TWO.example.com")))
           (check "a name that is allowed" (and (search "93.184.216.34" r) (search "203.0.113.7" r) (search (nl "status 0") r))))
@@ -2427,9 +2431,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (setf asked (remove-duplicates *asked* :test #'string=))
       (check "the host was asked for the allowed names alone"
              (equal (sort asked #'string<) '("broken.example.com" "none.example.com" "two.example.com")))
-      (check "their addresses are known by them" (equal (address-names (net-resolved *net*) #xcb007107) '("two.example.com")))
+      (check "their addresses are known by them" (equal (address-names (net-resolved (machine-net m)) #xcb007107) '("two.example.com")))
       (check "one thread carries it" (= (network-threads) 1)))
-    (check "which ends with the machine" (and (zerop (network-threads)) (null *net*)))))
+    (check "which ends with the machine" (and (zerop (network-threads)) (null (ks-net state))))))
 
 (deftest test-network-ends-while-a-lookup-waits "net"
   (let* ((gate (sb-thread:make-semaphore)) (reached (sb-thread:make-semaphore)) (done (sb-thread:make-semaphore))
@@ -2437,7 +2441,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
          (m (let ((*resolve-host* (lambda (name) (declare (ignore name)) (sb-thread:signal-semaphore reached) (sb-thread:wait-on-semaphore gate)
                                     (sb-thread:signal-semaphore done) (list 1))))
               (boot-machine)))
-         (net *net*))
+         (net (machine-net m)))
     (cmd-start (machine-command m "nslookup" "slow.test"))
     (check "the lookup is under way" (sb-thread:wait-on-semaphore reached :timeout 30))
     (let ((start (now-seconds)))
@@ -2448,16 +2452,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (sb-thread:signal-semaphore gate 10)
         (check "the lookup ends once the next machine runs" (sb-thread:wait-on-semaphore done :timeout 30))
         (check "which it does not reach" (search "93.184.216.34" (output m "nslookup slow.test")))
-        (check "nor the ended one" (and (null (net-in net)) (not (eq net *net*))))))))
+        (check "nor the ended one" (and (null (net-in net)) (not (eq net (machine-net m)))))))))
 
 (deftest test-network-ends-with-a-machine-that-ends-itself "net"
-  (let* ((*network* (make-network)) (m (boot-machine)) (net *net*))
+  (let* ((*network* (make-network)) (m (boot-machine)) (net (machine-net m)))
     (failure (machine-exec m '("sh" "-c" "poweroff -f") :timeout 60))
     (check "the machine stops" (wait-for 30 (lambda () (machine-stopped-p m))))
     (check "and its network, without machine-close" (wait-for 10 (lambda () (zerop (network-threads)))))
     (check "which leaves no pipe" (null (net-wake-in net)))
     (machine-close m)
-    (check "machine-close clears it" (null *net*))))
+    (check "machine-close clears it" (null (ks-net (machine-state m))))))
 
 (defun loopback-server (serve)
   "A server on this host's loopback that calls serve with each connection's stream, on a thread of its own: its port, and a
@@ -2494,7 +2498,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (defun md5 (octets) (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-sequence octets) 'list)))
 (defun count-lines (what text) (loop with at = 0 for i = (search what text :start2 at) while i count t do (setf at (1+ i))))
 (defun count-fds () (loop for fd below 1000 count (ignore-errors (sb-posix:fcntl fd sb-posix:f-getfd))))
-(defun network-connections () (hash-table-count (net-tcps *net*)))
+(defun network-connections (m) (hash-table-count (net-tcps (machine-net m))))
 (defparameter *example* (lambda (name) (when (search "example.com" name) (list (if (search "inside" name) #x0a000001 #x5db8d822)))) "A resolver")
 
 (deftest test-guest-connects-where-it-may "net"
@@ -2513,7 +2517,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
             (check "a name of a private address" (search "refused" (get-url "http://inside.example.com/")))
             (check "went to the allowed ones alone" (equal (reverse went) '((#x5db8d822 80) (#x5db8d822 8080))))
             (check "and came there" (and (= (length requests) 2) (search "GET /x " (first requests)))))
-          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
+          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections m))))))))))
 
 (deftest test-guest-transfers "net"
   (let* ((down (some-bytes 16000000)) (sum (md5 down)) (got nil) (lock (sb-thread:make-mutex))
@@ -2537,7 +2541,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
           (check "one that comes to four that never end gets its share"
                  (search "[got 1000]" (output m "for i in 1 2 3 4; do (echo -n e | nc 93.184.216.34 80 > /dev/null) & done; sleep 0.5
                                                  r=$(head -c 1000 /dev/zero | (echo -n u; cat) | timeout 10 nc 93.184.216.34 80); killall nc; echo \"[$r]\"")))
-          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections))))))))))
+          (check "no connection is left" (wait-for 5 (lambda () (zerop (network-connections m))))))))))
 
 (defun only-example (d) (destination-matches-p d "www.example.com:80"))
 (deftest test-network-argument "net"
@@ -2600,7 +2604,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
              (with-test-machine (m)
                (flet ((say (host port text) (output m (format nil "echo ~a | nc -u -w 2 ~a ~d 2>&1; true" text host port))))
                  (check "there and back" (search "hello" (say "www.example.com" 7 "hello")))
-                 (check "one flow for it" (= 1 (hash-table-count (net-flows *net*))))
+                 (check "one flow for it" (= 1 (hash-table-count (net-flows (machine-net m)))))
                  (check "as much as a datagram takes" (progn (output m "head -c 1472 /dev/zero | nc -u -w 1 93.184.216.34 7 | wc -c") (member 1472 sizes)))
                  (check "nobody there: told at once" (let ((start (now-seconds))) (output m "echo x | nc -u -w 20 93.184.216.34 9; true") (< (- (now-seconds) start) 10)))
                  (let ((n (length sizes)))
@@ -2622,7 +2626,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
               for n from 1
               do (let ((m (boot-machine)))
                    (cmd-start (machine-command m "sh" "-c" "nc 93.184.216.34 80 > /dev/null < /dev/zero"))
-                   (check "the guest is busy" (wait-for 20 (lambda () (plusp (network-connections)))))
+                   (check "the guest is busy" (wait-for 20 (lambda () (plusp (network-connections m)))))
                    (sleep 0.2) (funcall end m)
                    (check (format nil "~a: the remote sees the connection end" how) (wait-for 10 (lambda () (= n (length ends)))))))
         (check "no fd is left" (wait-for 10 (lambda () (<= (count-fds) fds))))
@@ -2633,19 +2637,91 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
             (let ((start (now-seconds))) (machine-close m) (check "the machine does not wait for it" (< (- (now-seconds) start) 4))))
           (with-test-machine (m)
             (sb-thread:signal-semaphore gate) (sleep 0.1)
-            (check "its answer connects nothing, and the next machine connects" (and (zerop (network-connections)) (string= (output m "nc 93.184.216.34 80 < /dev/null | head -c 5 | wc -c") (nl "5"))))
+            (check "its answer connects nothing, and the next machine connects" (and (zerop (network-connections m)) (string= (output m "nc 93.184.216.34 80 < /dev/null | head -c 5 | wc -c") (nl "5"))))
             (check "a port nobody listens at" (search "refused" (output m "wget -O- http://93.184.216.34:81/ 2>&1; true")))))))))
 
 (deftest test-bad-network-boots-nothing "net"
-  (let ((before *current-machine*))
-    (check "a bad pattern" (typep (failure (new-machine :network '("*."))) 'linux-error))
-    (check "no thread to be had"
-           (let ((*network* (make-network)))
-             (sb-int:encapsulate 'net-start 'test (lambda (f net) (declare (ignore f net)) (error "no thread")))
-             (unwind-protect (let ((e (failure (new-machine :network *network*)))) (and (typep e 'linux-error) (search "linux: network: no thread" (princ-to-string e))))
-               (sb-int:unencapsulate 'net-start 'test))))
-    (check "no machine is left that seems to run" (and (eq before *current-machine*) (null *net*))))
+  (check "a bad pattern" (typep (failure (new-machine :network '("*."))) 'linux-error))
+  (check "no thread to be had"
+         (let ((*network* (make-network)))
+           (sb-int:encapsulate 'net-start 'test (lambda (f net) (declare (ignore f net)) (error "no thread")))
+           (unwind-protect (let ((e (failure (new-machine :network *network*)))) (and (typep e 'linux-error) (search "linux: network: no thread" (princ-to-string e))))
+             (sb-int:unencapsulate 'net-start 'test))))
+  (check "no machine is left that seems to run" (and (null (kernel-busy-p)) (zerop (network-threads))))
   (with-test-machine (m) (check "the next one starts" (string= (output m "echo ok") (nl "ok")))))
+
+(deftest test-an-ended-machine-does-not-reach-the-next "robust"
+  ;; It is left as it is, with what its user still has of it, and another one runs
+  (let* ((*network* (make-network)) (old (boot-machine :jit t)) (sink (make-obuf)) (cat (machine-command old "cat")) (in (cmd-stdin-pipe cat)) (net (machine-net old)))
+    (setf (cmd-stdout cat) (obuf-sink sink))
+    (cmd-start cat) (bpipe-write in (utf8 "for the old one"))
+    (failure (machine-exec old '("sh" "-c" "poweroff -f") :timeout 60))
+    (check "it stops by itself" (wait-for 30 (lambda () (machine-stopped-p old))))
+    (let ((how (machine-result old)))
+      (with-test-machine (m :jit t)
+        (output m "true")
+        (let ((sessions (ks-sessions (machine-state m))))
+          (check "its programs have ended" (typep (failure (cmd-wait cat :timeout 20)) 'machine-stopped))
+          (check "to signal one reaches nothing of the next one's"
+                 (progn (failure (cmd-signal cat +sigkill+)) (equal sessions (ks-sessions (machine-state m)))))
+          (check "nor started" (typep (failure (machine-exec old '("touch" "/tmp/reached"))) 'machine-stopped))
+          (check "nor typed on its console" (typep (failure (machine-console-input old (nl "touch /tmp/reached"))) 'machine-stopped))
+          (check "nor can it be saved" (typep (failure (machine-snapshot old)) 'machine-stopped))
+          (check "the kernel cannot be loaded anew under the one that runs" (typep (failure (load-kernel)) 'linux-error))
+          (check "nor connected to" (typep (failure (machine-dial old "tcp" "127.0.0.1:1")) 'linux-error))
+          (let ((raised '()))
+            (with-changed (raise-irqs (lambda (f bits) (push (current-state) raised) (funcall f bits)))
+              (loop while (net-to-guest net) do (pop (net-to-guest net)))
+              (setf (net-count net) 0)
+              (net-deliver net (list (make-octets 14))))
+            (check "a frame for it does not interrupt the next one" (not (member (machine-state m) raised))))
+          (check "it is not the one whose JIT is counted" (typep (failure (machine-jit-stats old)) 'linux-error))
+          (check "how it ended is still told" (equal how (machine-result old)))
+          (check "and that it has" (search "stopped" (princ-to-string old)))
+          (machine-close old)
+          (check "closing it leaves the next as it is" (and (equal sessions (ks-sessions (machine-state m))) (null (machine-result m)) (equal how (machine-result old)))))
+        (check "which runs on" (string= (output m "test -e /tmp/reached || echo untouched; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i") (nl "untouched" "20000")))
+        (check "and has its JIT" (plusp (getf (machine-jit-stats m) :installed)))))))
+
+(deftest test-what-a-machine-held-is-given-back "robust"
+  (with-test-machine (m) (output m "true"))
+  (let* ((image (format nil "~a/disk.img" (temp-dir "held"))) (before nil)
+         ;; Not all open files: a collection meanwhile closes some that earlier tests left
+         (held (lambda ()
+                 (let ((ino (sb-posix:stat-ino (sb-posix:stat image))))
+                   (list (loop for fd below 1000 count (eql ino (ignore-errors (sb-posix:stat-ino (sb-posix:fstat fd))))) (length *spare-memory*))))))
+    (with-open-file (s image :direction :output :element-type '(unsigned-byte 8)) (write-sequence (make-octets 65536) s))
+    (setf before (funcall held))
+    (check "the one reservation is free" (equal before '(0 1)))
+    (with-test-machine (m :image image)
+      (check "a machine has it, and its disk" (equal (funcall held) (list (1+ (first before)) 0))))
+    (check "closed, it gives back both" (equal (funcall held) before))
+    (flet ((fails (what name)
+             (check (format nil "~a: no machine" what)
+                    (typep (unwind-protect (progn (sb-int:encapsulate name 'test (lambda (f &rest args) (declare (ignore f args)) (error "made up")))
+                                                  (failure (boot-machine :image image)))
+                             (sb-int:unencapsulate name 'test))
+                           'error))
+             (check "and nothing is held" (equal (funcall held) before))))
+      (check "an image that is not there" (typep (failure (boot-machine :image "/nonexistent.img")) 'linux-error))
+      (check "and nothing is held" (equal (funcall held) before))
+      (fails "the devices fail" 'init-devices)
+      (fails "the start fails" 'start-machine)
+      (let ((*network* (make-network))) (fails "the network fails" 'net-start)))
+    ;; The start is interrupted once the kernel runs, and so is giving back what it had
+    (unwind-protect
+         (progn (sb-int:encapsulate 'start-machine 'test (lambda (f &rest args) (apply f args) (throw 'left nil)))
+                (sb-int:encapsulate 'net-close 'test (lambda (f net) (funcall f net) (throw 'left nil)))
+                (let ((*network* (make-network))) (catch 'left (boot-machine :image image))))
+      (sb-int:unencapsulate 'start-machine 'test)
+      (sb-int:unencapsulate 'net-close 'test))
+    (check "left twice, no kernel runs and nothing is held" (and (null (kernel-busy-p)) (equal (funcall held) before)))
+    (let ((m (boot-machine :image image)))
+      (failure (machine-exec m '("sh" "-c" "poweroff -f") :timeout 60))
+      (check "one that ends by itself and is left" (wait-for 30 (lambda () (machine-stopped-p m))))
+      (with-test-machine (m2) (check "the next has the reservation, and the disk is closed" (equal (funcall held) (list (first before) 0))))
+      (machine-close m)
+      (check "closed after that one, it gives nothing back twice" (equal (funcall held) before)))))
 
 (deftest test-no-network-unless-asked-for "net"
   (with-test-machine (m)
@@ -2919,7 +2995,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (check "a bad program" (typep (failure (restore-test-machine s :programs (list (make-program :path "bin/tool" :run #'identity)))) 'linux-error))
         (let ((e (failure (restore-test-machine s :mounts (list (make-mount :path "/tmp/file" :fs d))))))
           (check "one the guest cannot make" (and (typep e 'linux-error) (search "mount /tmp/file" (princ-to-string e)))))
-        (check "the machine is closed then" (machine-stopped-p *current-machine*))
+        (check "the machine is closed then" (ks-result *last-booted*))
         (with-restored-test-machine (m s :mounts (list (make-mount :path "/work" :fs d)))
           (check "the next is good" (string= (output m "cat /work/name /tmp/file") (nl "text" "file"))))))))
 
@@ -2940,7 +3016,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (output m "setsid sh -c 'echo $$ > /tmp/stopped; kill -STOP $$' >/dev/null 2>&1 & sleep 0.2")
       (check "one closed meanwhile" (typep (close-amid m 0.2) 'machine-stopped)))
     (loop for delay in '(0 0 0.001 0.002 0.003 0.004 0.006 0.01)
-          do (let ((m (boot-machine)))
+          ;; Every other one with an image, which is read for the snapshot and closed with the machine
+          for image = nil then (if image nil (sb-ext:posix-getenv "LINUX_TEST_IMAGE"))
+          do (let ((m (apply #'boot-machine (and image (list :image image)))))
                (output m "true")
                (let ((r (close-amid m delay)))
                  (check (format nil "closed ~d ms into it: ~(~a~)" (* 1000 delay) (type-of r)) (typep r '(or snapshot machine-stopped)))
@@ -2994,7 +3072,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                                                                              (funcall f bits)
                                                                                              (when (logtest bits (ash 1 +irq-snapshot+)) (throw 'out :left))))
                                                       (unwind-protect (machine-snapshot m) (sb-int:unencapsulate 'raise-irqs 'test)))))
-                 (check "nothing is asked for any more" (null *snapshot-request*))
+                 (check "nothing is asked for any more" (null (ks-snapshot-request (machine-state m))))
                  (let ((e (progn (sb-int:encapsulate 'map-area 'test (lambda (f bytes) (declare (ignore f bytes)) (error "no memory")))
                                  (unwind-protect (failure (machine-snapshot m)) (sb-int:unencapsulate 'map-area 'test)))))
                    (check "no memory for it" (and (typep e 'linux-error) (search "no memory" (princ-to-string e)))))
@@ -3951,6 +4029,10 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
+
+;; This thread and those of the pool never had one: whoever asks for it there took it for a machine's (state-test.lisp)
+(check "nothing was written to the state that is nobody's"
+       (nobodys-state-untouched-p))
 
 (format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)

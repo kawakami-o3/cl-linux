@@ -12,6 +12,7 @@
   (format t "~&~:[FAIL~;ok  ~] ~a~%" ok name))
 
 ;;; Guest memory: 1 MiB
+(use-new-state)
 (setf cl-linux.kernel::**mem** (sb-posix:mmap nil (* 16 65536)
                                               (logior sb-posix:prot-read sb-posix:prot-write)
                                               (logior sb-posix:map-private sb-posix:map-anon) -1 0)

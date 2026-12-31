@@ -339,8 +339,7 @@
    and compile functions as they are called. Call it before a machine is started; it does nothing while one runs. check is called
    several times a second meanwhile and may leave."
   (sb-thread:with-mutex (*machine-lock*)
-    (unless (or (and *current-machine* (null (machine-result *current-machine*)))
-                (and *result* (not (wait-workers-idle))))
+    (unless (kernel-busy-p)
       (stop-direct)                     ; its functions are in the place of some of the kernel's
       (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
       (setf *cache* (if cache (cache-in cache wasm) (default-cache wasm)))

@@ -14,6 +14,7 @@
                (:file "rt")
                (:file "translate")
                (:file "vsock")
+               (:file "kernel-state")
                (:file "host")
                (:file "net")
                (:file "jit")

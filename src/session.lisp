@@ -107,6 +107,7 @@
 
 (defstruct (sprocess (:conc-name sp-))
   conn (pid 0) (pts 0)                  ; pts: the number of its terminal, if it has one
+  state                                 ; its kernel's (kernel-state)
   (sent 0) (room +pipe-room+)           ; octets of standard input, counted before they are written
   (write-lock (sb-thread:make-mutex :name "session write"))
   (stdout (make-spipe)) (stderr (make-spipe))
@@ -148,9 +149,9 @@
 
 (defun utf8 (s) (sb-ext:string-to-octets s :external-format :utf-8))
 
-(defun session-start (conn args &key env dir (user "") terminal)
+(defun session-start (conn args &key env dir (user "") terminal (state (current-state)))
   "Open a session on conn and run args. From here on, conn belongs to the process. terminal is (rows cols
-   term) or nil (pipes)."
+   term) or nil (pipes); state is the kernel-state of the kernel that conn leads to."
   (flet ((give-up (c) (ignore-errors (funcall (conn-ops-close conn))) (error c)))
     (when (null args) (give-up (make-condition 'session-error :message "no program to run")))
     (let ((open (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
@@ -170,7 +171,7 @@
           (dolist (kv env) (option (logior +opt-env+ +opt-critical+) kv))
           (dolist (a args) (option (logior +opt-arg+ +opt-critical+) a))
           (when (and dir (plusp (length dir))) (option (logior +opt-cwd+ +opt-critical+) dir))))
-      (let ((p (make-sprocess :conn conn :room (if terminal +terminal-room+ +pipe-room+))))
+      (let ((p (make-sprocess :conn conn :state state :room (if terminal +terminal-room+ +pipe-room+))))
         (handler-case (sp-write-frame p +f-open+ (coerce open 'octets))
           (error (e) (give-up e)))
         (multiple-value-bind (typ payload) (handler-case (read-frame conn) (error (e) (give-up e)))
@@ -282,10 +283,10 @@
 
 ;;; Running sessions. Close their outputs when the kernel stops (so the receiving thread does not stay stuck
 ;;; on unread output; vsock connections are closed when the kernel stops, and receiving ends there)
-(defvar *sessions* nil)
-(defvar *sessions-lock* (sb-thread:make-mutex :name "sessions"))
-(defun remember-session (p) (sb-thread:with-mutex (*sessions-lock*) (push p *sessions*)))
-(defun forget-session (p) (sb-thread:with-mutex (*sessions-lock*) (setf *sessions* (delete p *sessions*))))
+(defun remember-session (p)
+  (with-state ((sp-state p)) (sb-thread:with-mutex (*sessions-lock*) (push p *sessions*))))
+(defun forget-session (p)
+  (with-state ((sp-state p)) (sb-thread:with-mutex (*sessions-lock*) (setf *sessions* (delete p *sessions*)))))
 (defun close-sessions-on-stop ()
   (dolist (p (sb-thread:with-mutex (*sessions-lock*) (copy-list *sessions*)))
     (spipe-close (sp-stdout p) (make-condition 'session-closed))
@@ -294,28 +295,29 @@
 
 ;;; ---- Running on the machine (go-linux's dialSession and Exec) ----
 
-(defun dial-session (&key (timeout 60))
-  "Connect to the guest's session service. If it is not up yet (connection refused), retry every 2ms."
-  (let ((until (+ (now-seconds) timeout)))
-    (when *result* (session-fail "the machine stopped: ~s" *result*))
-    (loop
-      (handler-case (return (vsock-dial *vsock* +session-port+ :timeout (max 0.001 (- until (now-seconds)))))
-        (vsock-error (e)
-          (case (vsock-error-kind e)
-            (:refused (when *result* (session-fail "the machine stopped: ~s" *result*))
-                      (when (>= (now-seconds) until) (error e))
-                      (sleep 0.002))
-            (:closed (session-fail "the machine stopped: ~s" *result*))
-            (t (error e))))))))
+(defun dial-session (state &key (timeout 60))
+  "Connect to the session service of the kernel that state is of. If it is not up yet (connection refused), retry every 2ms."
+  (with-state (state)
+    (let ((until (+ (now-seconds) timeout)))
+      (when *result* (session-fail "the machine stopped: ~s" *result*))
+      (loop
+        (handler-case (return (vsock-dial *vsock* +session-port+ :timeout (max 0.001 (- until (now-seconds)))))
+          (vsock-error (e)
+            (case (vsock-error-kind e)
+              (:refused (when *result* (session-fail "the machine stopped: ~s" *result*))
+                        (when (>= (now-seconds) until) (error e))
+                        (sleep 0.002))
+              (:closed (session-fail "the machine stopped: ~s" *result*))
+              (t (error e)))))))))
 
 (defun exec (args &key env dir (user "") stdin (timeout 60) run-timeout binary)
-  "Run args in the guest and return (values stdout stderr exit-status). Output is strings (UTF-8). stdin is a
+  "Run args in the guest of the kernel whose state is the present one and return (values stdout stderr exit-status). Output is strings (UTF-8). stdin is a
    string or bytes. timeout covers connecting to the service; run-timeout (seconds, nil means no limit) covers
    until the program ends. If binary is true, output is returned as bytes. Output is read on separate threads
    from the start (unread output stalls the stream). Standard input is also written on a separate thread, and
    failing to write it is ignored (same as go-linux's Cmd; a program that ends without reading all its input
    is not a failure)."
-  (let ((p (session-start (vsock-conn-ops (dial-session :timeout timeout)) args :env env :dir dir :user user))
+  (let ((p (session-start (vsock-conn-ops (dial-session (current-state) :timeout timeout)) args :env env :dir dir :user user :state (current-state)))
         (done nil))
     (unwind-protect
          (let ((out (spawn (lambda () (handler-case (spipe-read-all (sp-stdout p)) (error (e) e)))))

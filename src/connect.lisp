@@ -121,7 +121,7 @@
     (loop
       (check-live m)
       (when (past-p deadline) (error 'deadline-exceeded))
-      (handler-case (return (vsock-dial *vsock* +forward-port+ :timeout (remaining deadline)))
+      (handler-case (return (vsock-dial (ks-vsock (machine-state m)) +forward-port+ :timeout (remaining deadline)))
         (vsock-error (e)
           (case (vsock-error-kind e)
             (:refused

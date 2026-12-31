@@ -233,7 +233,8 @@
   "Type data (a string, as UTF-8, or octets) on the machine's console: the shell of the console reads it. What the
    console writes goes to new-machine's console."
   (check-live m)
-  (queue-input (if (stringp data) (utf8 data) (coerce data '(simple-array (unsigned-byte 8) (*)))))
+  (let ((octets (if (stringp data) (utf8 data) (coerce data '(simple-array (unsigned-byte 8) (*))))))
+    (with-state ((machine-state m)) (queue-input octets)))
   nil)
 
 (defun network-waiter (m)

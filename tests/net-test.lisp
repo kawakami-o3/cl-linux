@@ -3,6 +3,7 @@
 ;;;; sbcl --non-interactive --load scripts/load.lisp --load tests/net-test.lisp
 ;;;; NET_TEST_SEED gives other random frames.
 (in-package :cl-linux)
+(load (merge-pathnames "machine-net.lisp" *load-truename*))
 
 (defvar *fails* 0)
 (defvar *checks* 0)
@@ -54,7 +55,7 @@
 ;;; ---- The queue for the guest ----
 (let ((net (make-net)) (old nil))
   (net-deliver net (list (make-octets 14) (make-octets 15))) (setf old (net-to-guest net))
-  (let ((*net* net)) (net-dev-recv 0 0) (expect "a frame taken holds on to none behind it" (list (length old) (net-count net) (net-dev-rx-len)) '(1 1 15))
+  (with-the-net (net) (net-dev-recv 0 0) (expect "a frame taken holds on to none behind it" (list (length old) (net-count net) (net-dev-rx-len)) '(1 1 15))
     (net-dev-recv 0 0) (net-deliver net (list (make-octets 16))) (expect "and the queue goes on" (list (net-count net) (net-dev-rx-len)) '(1 16))))
 
 ;;; ---- Checksum ----
@@ -183,7 +184,8 @@
 
 ;;; ---- The queue ----
 (defun irq-p () (prog1 (logbitp +irq-net+ *pending-irqs*) (setf *pending-irqs* 0)))
-(let* ((net (make-net)) (*net* net) (old (make-net)))
+(let ((net (make-net)) (old (make-net)))
+ (with-the-net (net)
   (setf *pending-irqs* 0)
   (net-deliver net nil)
   (expect "no frames, no interrupt" (irq-p) nil)
@@ -201,7 +203,7 @@
   (net-dev-recv 0 0)
   (expect "and loses the newest" (be16 (car (last (net-to-guest net))) 0) 4094)
   (loop until (zerop (net-dev-recv 0 0)))
-  (expect "emptied, it counts none" (net-count net) 0))
+  (expect "emptied, it counts none" (net-count net) 0)))
 
 ;;; ---- The device, on 1 MiB of guest memory ----
 (defparameter *pages* 16)
@@ -211,13 +213,14 @@
 (defparameter *end* (* *pages* 65536))
 (defun put-at (at bytes) (copy-in at (octets bytes)) at)
 
-(let ((*net* nil))
+(with-the-net (nil)
   (expect "without a network there is no device" (net-dev-init 4096) -1)
   (expect "and nothing comes or goes" (list (net-dev-send 4096 64) (net-dev-rx-len) (net-dev-recv 4096 64)) '(64 0 0)))
 (defun send (net at len)
   "net-dev-send, and what the network's thread, which these tests do without, does then."
   (prog1 (net-dev-send at len) (net-work net nil)))
-(let* ((net (make-net)) (*net* net) (ping (guest-frame +dns-ip+ 1 (echo 64))) (n (length ping)))
+(let* ((net (make-net)) (ping (guest-frame +dns-ip+ 1 (echo 64))) (n (length ping)))
+ (with-the-net (net)
   (expect "the probe" (list (net-dev-init 4096) (copy-out 4096 6)) (list 0 *guest-mac*))
   (expect "a probe that ends outside the memory" (list (net-dev-init (- *end* 5)) (net-dev-init -6)) '(-1 -1))
   (put-at 8192 ping)
@@ -254,7 +257,7 @@
     (sb-int:unencapsulate 'net-handle 'test)
     (expect "a failure costs the frame, and is said three times" (count #\Newline said) 3))
   (send net 8192 n)
-  (expect "the next frame is answered" (net-dev-recv 0 0) n))
+  (expect "the next frame is answered" (net-dev-recv 0 0) n)))
 
 (format t "~&net: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)

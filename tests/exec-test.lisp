@@ -15,9 +15,12 @@
 
 (defparameter *wasm* (default-wasm))
 (defparameter *cache-dir* (default-cache))
-(let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
-  (when (and spec (plusp (length spec))) (attach-disks spec)))
-(instantiate *wasm* *cache-dir*)
+(defun next-kernel ()
+  (use-new-state)
+  (let ((spec (sb-ext:posix-getenv "BOOT_DISKS")))
+    (when (and spec (plusp (length spec))) (attach-disks spec)))
+  (instantiate *wasm* *cache-dir*))
+(next-kernel)
 ;; Console output goes to a file (kept apart from the test output)
 (setf *console* (open (format nil "~a/exec-test-console.log" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp")))
                       :direction :output :if-exists :supersede))
@@ -81,7 +84,7 @@
   ;; Another machine can be started in the same process (go-linux restarts for each test)
   (handler-case
       (progn
-        (instantiate *wasm* *cache-dir*)
+        (next-kernel)
         (setf *console* (make-broadcast-stream))
         (start-machine)
         (expect "a second machine in the same process" (exec '("echo" "again")) (format nil "again~%"))

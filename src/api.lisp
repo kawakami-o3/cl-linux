@@ -251,7 +251,7 @@
 
 (defmethod print-object ((m machine) stream)
   (printing (m stream)
-    (format stream "~:[running~;stopped~]" (or (machine-closed m) (machine-ended m)))))
+    (format stream "~:[running~;stopped~]" (or (machine-closed m) (machine-result m)))))
 
 (defmethod print-object ((c cmd) stream)
   (printing (c stream)

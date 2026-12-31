@@ -1,6 +1,7 @@
 ;;;; Boot the kernel from _start.
 ;;;; sbcl --load scripts/load.lisp --load scripts/boot.lisp
 (in-package :cl-linux)
+(use-new-state)
 
 (defparameter *wasm* (default-wasm))
 (defparameter *cache-dir* (default-cache))
