@@ -224,6 +224,27 @@
   (let ((w (rf-writer fs)))
     (expect-refusal "a content too large" "too large" (store-content w (make-node) (octets-source (octets-of "")) (expt 2 44)))
     (dolist (size '(8202 4106)) (expect-refusal "a content that ends early" "early" (store-content w (make-node) (octets-source (make-array 4101 :element-type '(unsigned-byte 8))) size)))))
+;;; An interrupt at any moment leaves no descriptor open
+(flet ((fds () (loop for i below 1024 count (handler-case (sb-posix:fcntl i sb-posix:f-getfd) (error () nil))))
+       (thrown-out-of (fn seconds)
+         "Have a thread call fn again and again, and throw it out after seconds."
+         (let* ((ready (sb-thread:make-semaphore))
+                (thread (sb-thread:make-thread (lambda () (catch 'out (sb-thread:signal-semaphore ready) (loop (funcall fn)))))))
+           (sb-thread:wait-on-semaphore ready) (sleep seconds)
+           (sb-thread:interrupt-thread thread (lambda () (throw 'out nil)))
+           (sb-thread:join-thread thread :default nil :timeout 60))))
+  (random-hex 8)
+  (let ((before (fds)))
+    (loop repeat 300 do (thrown-out-of (lambda () (random-hex 8)) (random 0.0005)))
+    (expect "interrupts of random-hex leave no descriptors" (- (fds) before) 0)
+    ;; Just when the writer's file has been opened
+    (sb-int:encapsulate 'open-nameless-file 'interrupted
+                        (lambda (f directory)
+                          (prog1 (funcall f directory) (sb-thread:interrupt-thread sb-thread:*current-thread* (lambda () (throw 'out :thrown))))))
+    (unwind-protect (expect "an interrupt of a writer" (catch 'out (with-erofs-writer (w (make-broadcast-stream) *dir*) w)) :thrown)
+      (sb-int:unencapsulate 'open-nameless-file 'interrupted))
+    (expect "leaves none" (- (fds) before) 0)))
+
 (expect "a writer needs a directory for its file" (and (failure (call-with-erofs-writer #'identity (make-broadcast-stream) (format nil "~a/missing" *dir*))) t) t)
 (let* ((path (format nil "~a/image" *dir*)) (size (finish (dir-of "a" (dir-of)) :label "a label")) (whole (with-open-file (in path :element-type '(unsigned-byte 8)) (file-length in))))
   (flet ((size-of (octets) (let ((p (format nil "~a/other" *dir*)))

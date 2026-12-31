@@ -288,6 +288,14 @@ echo listening; wait"))
         do (destructuring-bind (code seconds &optional p errors) (signalled (list "run" *shell* "trap 'echo stopping; exit 9' TERM; echo ready; while :; do sleep 0.1; done") (list signal))
              (expect name (list code (< seconds 5) (and p (rest-of-output p)) (and errors (from-utf8 (file-octets errors)))) (list 9 t (lines "stopping") "")))))
 
+;; What runs without an image's program ends itself: its machine too
+(defcase "signals of the console"
+  (loop for (signal name want) in '((2 "an interrupt" 130) (15 "SIGTERM" 143))
+        do (multiple-value-bind (p errors) (start '("console" "--memory" "64"))
+             (loop for c = (read-char (sb-ext:process-output p) nil) until (member c '(nil #\#)))
+             (sb-ext:process-kill p signal)
+             (expect name (list (ended p 10) (from-utf8 (file-octets errors))) (list want "")))))
+
 (defcase "a second signal"
   (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "trap 'echo stopping' TERM; echo ready; while :; do sleep 0.1; done") '(2 2))
     (declare (ignore more))

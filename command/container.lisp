@@ -263,7 +263,6 @@
   (check-signals)
   ;; Whatever is wrong is told when the machine starts
   (handler-case (compile-kernel :check #'check-signals)
-    (sb-sys:interactive-interrupt () (leave 130)) ; of commands that do not note signals
     (error () nil))
   (check-signals))
 

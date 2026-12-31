@@ -62,6 +62,8 @@ What differs from docker:
 
 - Ctrl-C and SIGTERM stop the program as `docker stop` does: it gets the image's stop signal and, if it has not ended ten seconds later, or at
   a second signal, SIGKILL. A third one ends `cl-linux` at once. With `-t`, Ctrl-C is a key of the program's.
+- `cl-linux [options] PROGRAM` and `cl-linux console` end at once at Ctrl-C (which is the guest's on a terminal) or SIGTERM, with 128 and the signal's
+  number, and the machine with them.
 - Before the program runs, and in the other commands, a signal (once `cl-linux` itself has loaded) ends the command with 128 and the signal's number, and leaves no half-made files.
 - `run` ends with the program's exit code, or 128 and the number of the signal that ended it; 125 if it could not run it, 2 for wrong usage and 141
   if nobody reads the output any more. The other commands end with 1 if they fail.

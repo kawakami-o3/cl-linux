@@ -59,12 +59,15 @@
       (when (and fd (null stream)) (ignore-errors (sb-posix:close fd))))))
 
 (defun call-with-erofs-writer (fn out directory)
-  (let ((rests (open-nameless-file directory)))
-    (unwind-protect
-         (let ((w (%make-erofs-writer :out out :rests rests)))
-           (write-zeros w +erofs-block+)
-           (funcall fn w))
-      (ignore-errors (close rests :abort t)))))
+  ;; An interrupt may come only where the file is closed after it
+  (sb-sys:without-interrupts
+    (let ((rests (open-nameless-file directory)))
+      (unwind-protect
+           (sb-sys:with-local-interrupts
+             (let ((w (%make-erofs-writer :out out :rests rests)))
+               (write-zeros w +erofs-block+)
+               (funcall fn w)))
+        (ignore-errors (close rests :abort t))))))
 
 (defmacro with-erofs-writer ((w out directory) &body body)
   "Run body with w bound to a writer of an image to out, a stream of octets of a new file, at its start. directory is where a
