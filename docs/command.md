@@ -3,7 +3,8 @@
 `ros install kawakami-o3/cl-linux` installs it. It needs the environment variables `UNKERNEL_WASM` and, for containers' images,
 `GO_LINUX_GUEST_END` ([requirements](../README.md#requirements)).
 
-The first run compiles the kernel, which takes a minute or more; `[compile ...]` lines on standard error show how it goes. Later ones start in seconds.
+The first run compiles the part of the kernel that most programs need, which takes about ten seconds on half of the processors (`CL_LINUX_JOBS`
+sets another number of them). Other parts are compiled when they are first used; `[compile ...]` lines on standard error show the large ones.
 
 ## Programs of the guest
 
@@ -77,7 +78,7 @@ cl-linux bundle -o cl-linux-bin                                   # this command
 ```
 
 `bundle -o FILE [options] IMAGE [ARG...]` makes an executable that does what `cl-linux run [options] IMAGE [ARG...]` would. It holds the kernel, the image and SBCL, and
-needs no `UNKERNEL_WASM`, `GO_LINUX_GUEST_END`, Roswell or cache. Without an image it is the command, which starts faster than by Roswell. Making one takes some ten seconds, and a minute more if the kernel has not run on this computer yet.
+needs no `UNKERNEL_WASM`, `GO_LINUX_GUEST_END`, Roswell or cache. Without an image it is the command, which starts faster than by Roswell. Making one takes some ten seconds, and ten more if the kernel has not run on this computer yet.
 
 - All arguments of the executable are the program's; if there are any, they replace ARG... It has no options of its own.
 - The options are read at each start: `-v ./site:...` is a directory where it is started, `-e NAME` has the value of that time.

@@ -42,14 +42,10 @@
   (unless sb-ext:*posix-argv* (complain "the arguments are not UTF-8") (uiop:quit 2 nil))
   (let ((*package* (find-package :cl-user)) (argv (rest sb-ext:*posix-argv*)))
     (if size
-        (uiop:quit (call-with-signals (lambda () (run-image (append options '("image") (or argv args)) (lambda () (own-image size))))) nil)
+        (uiop:quit (catch 'leave (run-image (append options '("image") (or argv args)) (lambda () (own-image size)))) nil)
         (apply #'main argv))))
 
 ;;; ---- Making it ----
-
-(defun check-signals ()
-  "Leave the command if a signal has come."
-  (when (car *signals*) (leave (+ 128 (first (car *signals*))))))
 
 (defun call-in-child (what fn)
   "Call fn in a fork of this process, and wait for its end; an error if that is not one with 0, which fn returning means."
@@ -143,6 +139,7 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
            (setf made t)
            ;; Open from now on: the cache may let go of the file meanwhile
            (when image (setf fd (sb-posix:open (image-file-path image) sb-posix:o-rdonly)))
+           (compile-first)
            (warm-up-in-child options image)
            (load-kernel :jit (eq t (jit-option options)) :before-each #'check-signals)
            (check-signals)

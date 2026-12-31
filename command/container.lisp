@@ -1,6 +1,6 @@
 ;;;; The commands of containers' images: run, pull, images, rmi and save.
 ;;;;
-;;;; Each runs on a thread of its own, and the one that called only waits for it and for signals. A signal's handler runs in the midst of
+;;;; Each runs on a thread of its own (run on two, one after the other: see run-image), and the one that called only waits for it and for signals. A signal's handler runs in the midst of
 ;;;; whatever thread it stops, where hardly anything is safe to do, so it only notes the signal. What a signal asks for may block (a
 ;;;; signal to a program that does not read its input waits as long as the input does), so it is done on other threads still.
 (in-package :cl-linux/command)
@@ -14,6 +14,10 @@
 (defvar *job*)
 
 (defvar *signals* (list '()) "Its first: the signals that have come, the latest first")
+
+(defun check-signals ()
+  "Leave the command if a signal has come."
+  (when (car *signals*) (leave (+ 128 (first (car *signals*))))))
 
 (defun note-signals (&rest more)
   (dolist (number (list* sb-unix:sigint sb-unix:sigterm more))
@@ -245,7 +249,26 @@
   (guest-end-bytes))
 
 (defun run-image (argv &optional own-image)
-  "own-image: a function that returns the image, whatever name argv has for it."
+  "The command run, on the main thread. own-image: a function that returns the image, whatever name argv has for it."
+  (let* ((program nil) (code (call-with-signals (lambda ()
+                                                  (let ((it (image-program argv own-image)))
+                                                    (cond ((functionp it) (setf program it) 0)
+                                                          (t it)))))))
+    (cond ((null program) code)
+          (t (compile-first)
+             (call-with-signals program)))))
+
+(defun compile-first ()
+  "Have the kernel compiled, if it never was: in forks, so while this process has one thread, and once it is known that a machine will run."
+  (check-signals)
+  ;; Whatever is wrong is told when the machine starts
+  (handler-case (compile-kernel :check #'check-signals)
+    (sb-sys:interactive-interrupt () (leave 130)) ; of commands that do not note signals
+    (error () nil))
+  (check-signals))
+
+(defun image-program (argv own-image)
+  "A function to call to run what argv says, once all that can be wrong with it is known and the image is there; or an exit code."
   (multiple-value-bind (options rest) (read-options argv (if own-image (cons :output *run-options*) *run-options*))
     (unless rest (usage))
     (let ((name (first rest)) (args (rest rest)) (ports (mapcar #'parse-port (getf options :publish)))
@@ -255,12 +278,15 @@
         (lambda ()
           (check-kernel)
           (let ((image (if own-image (funcall own-image) (oci :ensure-image name))))
-            (call-with-mounts
-             (lambda (mounts)
-               (with-machine (m :image image :memory-bytes (* 1024 1024 (getf options :memory 512)) :env env :work-dir (getf options :directory)
-                                :user (getf options :user) :mounts mounts :network network :jit jit)
-                 (run-program m options args ports)))
-             volumes)))))))
+            (lambda ()
+              (failing-with 125
+                (lambda ()
+                  (call-with-mounts
+                   (lambda (mounts)
+                     (with-machine (m :image image :memory-bytes (* 1024 1024 (getf options :memory 512)) :env env :work-dir (getf options :directory)
+                                      :user (getf options :user) :mounts mounts :network network :jit jit)
+                       (run-program m options args ports)))
+                   volumes))))))))))
 
 (defun run-program (m options args ports)
   "Run the image's program on this process's standard input and output: its exit code."

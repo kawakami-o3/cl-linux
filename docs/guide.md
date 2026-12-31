@@ -5,6 +5,7 @@ The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requ
 `GO_LINUX_GUEST_END` too.
 
 - [Machines](#machines)
+- [The first start](#the-first-start)
 - [Running programs](#running-programs)
 - [Mounts](#mounts)
 - [Copying files, and the guest's files from the host](#copying-files-and-the-guests-files-from-the-host)
@@ -40,6 +41,14 @@ machine runs at a time in a process.
 | `:network` | What the guest may reach outside: [The guest's network](#the-guests-network). Without it, nothing |
 | `:console` | A stream for the kernel's console output (discarded by default) |
 | `:jit` | Makes the guest's programs faster: [JITs](jit.md) |
+
+## The first start
+
+The kernel is translated and compiled on each computer, its functions as they are first called: the first machine takes about a minute to
+start. `(cl-linux:compile-kernel)`, called before it, compiles those that most machines need in several processes at once, in about ten
+seconds, and does nothing if they are there. It forks this process, which SBCL can do only while there is one thread: in a script, or in
+SBCL's own REPL, but not under SLIME or Sly. It returns whether the functions are there now; machines start in any case. `:jobs` is the
+number of processes, by default half of the processors and at most 8, or what `CL_LINUX_JOBS` says.
 
 ## Running programs
 
@@ -145,7 +154,7 @@ needs no setup.
 
 Internal addresses are refused in all of these but the last. A pattern of addresses that could permit nothing, or one that cannot be
 read, is an error. `new-machine` waits until the guest's network is up: a fraction of a second, but about a minute when a kernel is run
-for the first time.
+for the first time without [`compile-kernel`](#the-first-start).
 
 A distribution's package manager needs root, and leave to reach its servers:
 

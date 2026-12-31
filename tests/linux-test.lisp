@@ -3399,7 +3399,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
     (unwind-protect
          (let ((n 0))
            (check "the functions it has" (<= 3000 (load-kernel :before-each (lambda () (incf n)))))
-           (check "told of each" (>= n 1000))
+           (check "told meanwhile" (plusp n))
            (setf *guest-end-bytes* (and *guest-end-bytes* (copy-seq *guest-end-bytes*)))
            (mapc #'sb-posix:unsetenv variables)
            (check "an image without the variables" (string= (with-test-machine (m :image image) (sh m "echo ran")) (nl "ran")))

@@ -30,17 +30,23 @@
 (defun func-of (i) (aref (module-funcs *m*) (- i (module-num-imported-funcs *m*))))
 (defun fname-of (i) (or (gethash i *names*) (format nil "F~d" i)))
 
+(defun function-size (i) (let ((f (func-of i))) (- (func-body-end f) (func-body-start f))))
+
+(defun write-function (i s)
+  "Write function i, translated, to the stream s."
+  (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
+    (declare (ignore unsupported))
+    ;; Each a form of its own: the compiler lets go of one before the next
+    (dolist (f (append pieces (list form)))
+      (prin1 f s)
+      (terpri s))))
+
 (defun write-source (i path)
   (with-open-file (s path :direction :output :if-exists :supersede :external-format :utf-8)
     (with-standard-io-syntax
       (let ((*package* (find-package :cl-linux.kernel)) (*print-readably* nil))
         (format s "(in-package :cl-linux.kernel)~%")
-        (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
-          (declare (ignore unsupported))
-          ;; Each a form of its own: the compiler lets go of one before the next
-          (dolist (f (append pieces (list form)))
-            (prin1 f s)
-            (terpri s)))))))
+        (write-function i s)))))
 
 (defun compile-to-cache (i)
   "Translate function i and write its fasl to the cache. Returns the elapsed seconds."
@@ -49,8 +55,7 @@
          (src (format nil "~aF~d.~a.lisp" *cache* i tag))
          (tmp (format nil "~aF~d.~a.fasl" *cache* i tag))
          (fasl (format nil "~aF~d.fasl" *cache* i))
-         (f (func-of i))
-         (size (- (func-body-end f) (func-body-start f)))
+         (size (function-size i))
          (t0 (get-internal-real-time)))
     (write-source i src)
     (let ((sb-c::*constraint-propagate* (<= size *cp-limit*))
@@ -65,15 +70,17 @@
 (defun say-compiling (control &rest args)
   "Write a line on how compiling goes; not on a raw terminal, where a program of the guest has the screen."
   (when (and *trace-compile* (not *raw-terminal*))
-    (format *error-output* "~&[~?]~%" control args)
-    (finish-output *error-output*)))
+    ;; Nobody may read it any more
+    (ignore-errors
+     (format *error-output* "~&[~?]~%" control args)
+     (finish-output *error-output*))))
 
 (defun compile-in-memory (i)
   "Translate function i and define it, without a file."
   (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
     (declare (ignore unsupported))
     (let ((*package* (find-package :cl-linux.kernel)) (sb-ext:*evaluator-mode* :compile)
-          (sb-c::*constraint-propagate* (<= (- (func-body-end (func-of i)) (func-body-start (func-of i))) *cp-limit*))
+          (sb-c::*constraint-propagate* (<= (function-size i) *cp-limit*))
           (*error-output* (make-broadcast-stream)) (*standard-output* (make-broadcast-stream)))
       (handler-bind ((warning #'muffle-warning))
         (mapc #'eval (append pieces (list form)))))))
@@ -82,8 +89,7 @@
   (unless (gethash i *compiled*)
     (let ((fasl (format nil "~aF~d.fasl" *cache* i)))
       (unless (probe-file fasl)
-        (let* ((f (func-of i))
-               (size (- (func-body-end f) (func-body-start f))))
+        (let ((size (function-size i)))
           (when (> size 4000) (say-compiling "compile ~a (~d bytes)..." (fname-of i) size))
           (if *cache-closed*
               (compile-in-memory i)
@@ -936,12 +942,14 @@
   (install-stubs))
 
 (defun preload (cache-dir &optional (before-each (constantly nil)))
-  "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number loaded."
+  "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number of functions loaded."
   (setf *cache* cache-dir)
-  (let ((n 0))
+  (funcall before-each)
+  (load-first-functions)
+  (let ((n (hash-table-count *compiled*)))
     (loop for f across (module-funcs *m*)
           for i = (func-index f)
-          when (probe-file (format nil "~aF~d.fasl" cache-dir i))
+          when (and (not (gethash i *compiled*)) (file-there-p (small-fasl i)))
             do (funcall before-each) (ensure-compiled i) (incf n))
     n))
 
@@ -993,9 +1001,9 @@
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
    program's own: machines need no file of it any more, nor does a core or an executable that is saved now
    (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
-   programs need, is loaded too if the variable is set. Compiled are the functions that machines on this computer have
-   used so far; the others still are when they are first used. before-each is called before each of them is loaded, which takes
-   seconds in all, and may leave. Returns how many there are."
+   programs need, is loaded too if the variable is set. Compiled are the functions that compile-kernel has
+   compiled and those that machines on this computer have used so far; the others still are when they are first used. before-each is called
+   many times while they are loaded, which may take seconds, and may leave. Returns how many there are."
   (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
     (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))
@@ -1022,6 +1030,9 @@
     (when (< v *task-stack-bytes*)
       (setf (sb-alien:extern-alien "thread_control_stack_size" (sb-alien:unsigned 32)) *task-stack-bytes*))))
 
+(defun cache-writable-p ()
+  (ignore-errors (ensure-directories-exist *cache*) (sb-posix:access (string-right-trim "/" *cache*) sb-posix:w-ok) t))
+
 (defun instantiate (wasm-path cache-dir)
   ;; If the core already has the module loaded, use it (its functions are loaded too)
   (unless (and *m* (equal *m-path* wasm-path))
@@ -1045,9 +1056,10 @@
   (ensure-task-stack-size)
   (setf (fill-pointer *panic-text*) 0)
   ;; A program that has its kernel in it also runs where it can write nothing
-  (setf *cache-closed* (and *built-in-kernel*
-                            (not (ignore-errors (ensure-directories-exist *cache*) (sb-posix:access (string-right-trim "/" *cache*) sb-posix:w-ok) t))))
-  (unless *cache-closed* (ensure-directories-exist *cache*))
+  (setf *cache-closed* (and *built-in-kernel* (not (cache-writable-p))))
+  (unless *cache-closed*
+    (ensure-directories-exist *cache*)
+    (load-first-functions))
   (init-memory)
   (init-globals)
   ;; Jobs of the JIT on the last boot's table must not reach this one's
