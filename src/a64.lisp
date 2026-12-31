@@ -81,6 +81,7 @@
 (defconstant +isa-sha1+ 2)
 (defconstant +isa-sha2+ 3)
 (defconstant +isa-crc32+ 4)
+(defconstant +isa-lse+ 5)
 (defconstant +isa-sha512+ 6)
 (defconstant +isa-sha3+ 7)
 (declaim (type (unsigned-byte 16) **isa**))
@@ -125,6 +126,7 @@
 (defun ubfx (d n lsb width) (put (logior #xd3400000 (ash lsb 16) (ash (+ lsb width -1) 10) (ash n 5) d)))
 (defun page-offset (d n) (put (logior #x92402c00 (ash n 5) d))) ; AND Xd, Xn, #0xfff
 (defun insert-page-offset (d n) (put (logior #xb3402c00 (ash n 5) d))) ; BFXIL Xd, Xn, #0, #12
+(defun align-down (d n scale) (put (logior #x92400000 (ash (- 64 scale) 16) (ash (- 63 scale) 10) (ash n 5) d))) ; AND Xd, Xn, #~(2^scale - 1)
 (defun mov-reg (d m) (put (logior #xaa0003e0 (ash m 16) d)))
 (defun mov-const (d v)
   (let ((first t))
@@ -581,7 +583,7 @@
   (str-imm 3 +t2+ +t1+ 0))
 
 (defun dc-zva (rt)
-  (put (logior #x927ae400 (ash (load-reg-zr rt +t3+) 5) +t0+)) ; AND Xd, Xn, #~63
+  (align-down +t0+ (load-reg-zr rt +t3+) 6)
   (tlb-check t 6)
   (insert-page-offset +t1+ +t0+)
   (loop for off from 0 below 64 by 16 do (stp-x +zr+ +zr+ +t1+ off)))
@@ -637,22 +639,44 @@
         (:post (add-const +t0+ +t0+ imm) (set-reg rn +t0+)))
       :next)))
 
+(defun aligned-address (rn scale write)
+  "The guest's register rn in t0. What is no multiple of 2^scale leaves as a miss does; filling the TLB does not help it,
+   and then it is kwemu's."
+  (add-imm +t0+ (load-reg rn +t3+) 0)
+  (when (plusp scale)
+    (ubfx +t2+ +t0+ 0 scale)
+    (cbnz-x +t2+)
+    (let ((k **k**) (pc (insn-pc)))
+      (later (lambda ()
+               (str-imm 3 +t0+ +st+ +misc-va+)
+               (exit-at pc (exit-word +exit-miss+ :refund (- **n** k) :size scale :write write)))))))
+
+(defun atomic (w)
+  "LDADD and its like, SWP, CAS: the host's own instruction at the host's address. All need to write, a CAS that does not
+   store too, so none touches a page with translations. As kwemu's, they leave the exclusive monitor alone. CASP is
+   kwemu's, and LDAPR, which not every kwemu runs."
+  (let* ((size (bits w 31 30)) (rs (bits w 20 16)) (rn (bits w 9 5)) (rt (bits w 4 0))
+         (cas (is w #x3fa07c00 #x08a07c00)))
+    (when (and (feature-p +isa-lse+)
+               (or cas (is w #x3f208c00 #x38200000) (is w #x3f20fc00 #x38208000)))
+      (aligned-address rn size t)
+      (tlb-check t size)
+      (insert-page-offset +t1+ +t0+)
+      ;; It is aligned: this changes nothing, but is what the verifier sees. On an address that is not, the host's may fault
+      (when (plusp size) (align-down +t1+ +t1+ size))
+      (let ((s (load-reg-zr rs +t2+))
+            (r (cond (cas (load-reg-zr rt +t3+)) ((= rt 31) +zr+) (t (dest-reg rt +t3+)))))
+        (put (dpb s (byte 5 16) (dpb +t1+ (byte 5 5) (dpb r (byte 5 0) w))))
+        (let ((g (if cas rs rt))) (unless (= g 31) (finish-reg g (if cas s r)))))
+      :next)))
+
 (defun exclusive (w)
   "LDXR, STXR, their pairs, LDAR, STLR and the like. There is one CPU: they are plain accesses, but for the monitor, which
    is kwemu's own. So whatever is left to kwemu, every fault among it, finds the monitor as this code left it."
   (let* ((size (bits w 31 30)) (ordered (logbitp 23 w)) (load (logbitp 22 w)) (pair (logbitp 21 w))
          (rs (bits w 20 16)) (rn (bits w 9 5)) (rt (bits w 4 0)) (rt2 (bits w 14 10))
          (scale (if pair (1+ size) size)))
-    (labels ((aligned ()
-               ;; What is not leaves as a miss does; filling the TLB does not help it, and then it is kwemu's
-               (add-imm +t0+ (load-reg rn +t3+) 0)
-               (when (plusp scale)
-                 (ubfx +t2+ +t0+ 0 scale)
-                 (cbnz-x +t2+)
-                 (let ((k **k**) (pc (insn-pc)))
-                   (later (lambda ()
-                            (str-imm 3 +t0+ +st+ +misc-va+)
-                            (exit-at pc (exit-word +exit-miss+ :refund (- **n** k) :size scale :write (not load))))))))
+    (labels ((aligned () (aligned-address rn scale (not load)))
              (plain ()
                (access w :offset :load load :pair pair :size size
                          :form (logior (if pair (ash (logand size 1) 31) (ash size 30)) (if load (ash 1 22) 0))))
@@ -729,7 +753,8 @@
       :next)))
 
 (defun load-store (w)
-  (cond ((is w #x3f000000 #x08000000) (exclusive w))
+  (cond ((or (is w #x3fa07c00 #x08a07c00) (is w #x3f200c00 #x38200000)) (atomic w))
+        ((is w #x3f000000 #x08000000) (exclusive w))
         ((is w #xbe000000 #x0c000000) (load-store-structure w))
         ((is w #x3b000000 #x18000000) (load-literal w))
         ((is w #x38000000 #x28000000) (load-store-pair w))
