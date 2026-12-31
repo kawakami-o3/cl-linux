@@ -1028,11 +1028,13 @@
   machine process waiter exited (closed nil))
 
 (defun random-hex (n)
-  ;; Not a type that the defaults may have: there is no /dev/urandom.lisp
-  (with-open-file (in (make-pathname :type :unspecific :defaults "/dev/urandom") :element-type '(unsigned-byte 8))
-    (let ((b (make-array n :element-type '(unsigned-byte 8))))
-      (read-sequence b in)
-      (format nil "~(~{~2,'0x~}~)" (coerce b 'list)))))
+  (let ((b (make-array n :element-type '(unsigned-byte 8))))
+    ;; An interrupt while it is opened or closed would leave it open. Reading it does not wait
+    (sb-sys:without-interrupts
+      ;; Not a type that the defaults may have: there is no /dev/urandom.lisp
+      (with-open-file (in (make-pathname :type :unspecific :defaults "/dev/urandom") :element-type '(unsigned-byte 8))
+        (read-sequence b in)))
+    (format nil "~(~{~2,'0x~}~)" (coerce b 'list))))
 
 (defun machine-fs (m &key timeout)
   "Open the machine's file system. It starts a guest process, which takes about as long as an exec and lives until

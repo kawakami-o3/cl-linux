@@ -28,6 +28,12 @@
                   (+ 128 (exec-result-signal r))
                   (exec-result-exit-code r))))))))
 
+(defun end-at-signals ()
+  "Have Ctrl-C and SIGTERM end this process as SBCL's own SIGTERM does, which leaves what runs in order, but with 128 and the signal's number."
+  (dolist (number (list sb-unix:sigint sb-unix:sigterm))
+    (let ((code (+ 128 number)))
+      (sb-sys:enable-interrupt number (lambda (&rest what) (declare (ignore what)) (sb-ext:exit :code code))))))
+
 (defun run (argv)
   "Do what argv says: the exit code, and whether this process is to end with it at once, as threads may be left that do not end."
   (let ((image-command (cdr (assoc (first argv) '(("run" . run-image) ("pull" . pull) ("images" . images) ("rmi" . rmi) ("save" . save))
@@ -35,7 +41,8 @@
     (cond ((eq image-command 'run-image) (values (catch 'leave (run-image (rest argv))) t))
           (image-command (values (call-with-signals (lambda () (funcall image-command (rest argv)))) t))
           ((equal (first argv) "bundle") (values (catch 'leave (failing-with 1 (lambda () (bundle (rest argv))))) t))
-          (t (catch 'leave
+          (t (end-at-signals)
+             (catch 'leave
                (handler-case (if (equal (first argv) "console") (console (rest argv)) (program argv))
                  ;; Any error, not only a linux-error: a kernel that is not there is one of files
                  (error (e) (complain e) 1)))))))
