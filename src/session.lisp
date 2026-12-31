@@ -22,6 +22,10 @@
 (defconstant +feature-user+ 4 "OPENED features: honors USER")
 (defconstant +exited-by-signal+ 1)
 (defconstant +pipe-capacity+ (* 256 1024))
+;;; What a program can be sent and need not read: the rest may wait in the guest, and all that is sent after it. A pipe there has 16
+;;; pages, of which small writes can leave almost half unused; a terminal keeps 4096 bytes.
+(defconstant +pipe-room+ 32768)
+(defconstant +terminal-room+ 4096)
 
 ;;; kind: :protocol (the guest refused or broke the protocol; go-linux's ProtocolError), :eof (the connection
 ;;; ended), :unexpected-eof (ended in the middle of a frame), :too-long (does not fit in a frame), :closed
@@ -101,6 +105,7 @@
 
 (defstruct (sprocess (:conc-name sp-))
   conn (pid 0)
+  (sent 0) (room +pipe-room+)           ; octets of standard input, counted before they are written
   (write-lock (sb-thread:make-mutex :name "session write"))
   (stdout (make-spipe)) (stderr (make-spipe))
   (done (sb-thread:make-semaphore)) (finished nil)
@@ -119,6 +124,7 @@
 (defun sp-write-frame (p typ payload &optional (start 0) (end (length payload)))
   (let ((f (frame-bytes typ payload start end)))
     (sb-thread:with-mutex ((sp-write-lock p))
+      (when (= typ +f-data+) (incf (sp-sent p) (- end start)))
       (funcall (conn-ops-write (sp-conn p)) f))))
 
 (defun known-from-guest-p (typ) (member typ (list +f-opened+ +f-data+ +f-exit+ +f-error+ +f-stderr+)))
@@ -162,7 +168,7 @@
           (dolist (kv env) (option (logior +opt-env+ +opt-critical+) kv))
           (dolist (a args) (option (logior +opt-arg+ +opt-critical+) a))
           (when (and dir (plusp (length dir))) (option (logior +opt-cwd+ +opt-critical+) dir))))
-      (let ((p (make-sprocess :conn conn)))
+      (let ((p (make-sprocess :conn conn :room (if terminal +terminal-room+ +pipe-room+))))
         (handler-case (sp-write-frame p +f-open+ (coerce open 'octets))
           (error (e) (give-up e)))
         (multiple-value-bind (typ payload) (handler-case (read-frame conn) (error (e) (give-up e)))
@@ -222,8 +228,16 @@
   (ignore-errors (sp-write-frame p +f-eof+ (make-array 0 :element-type '(unsigned-byte 8)))))
 
 (defun session-signal (p name)
-  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names."
-  (sp-write-frame p +f-signal+ (utf8 name)))
+  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it might not arrive:
+   the guest reads no further while the program does not read its standard input."
+  (let ((f (frame-bytes +f-signal+ (utf8 name))))
+    (flet ((may-wait () (and (> (sp-sent p) (sp-room p)) (not (sp-finished p)))))
+      ;; A writer that comes to wait may have the lock
+      (loop (when (may-wait) (return nil))
+            (sb-thread:with-mutex ((sp-write-lock p) :timeout 0.01)
+              (unless (may-wait)
+                (funcall (conn-ops-write (sp-conn p)) f)
+                (return t)))))))
 
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).

@@ -658,22 +658,33 @@
             (error (stopped-condition m))
             (error 'linux-error :message (format nil "linux: ~a" e) :cause e))))))
 
-(defun cmd-signal (c sig)
-  "Send a signal to the running program (named ones only; real-time signals cannot be sent)."
+(defun %cmd-signal (c sig deadline)
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (let ((name (signal-name sig)))
     (unless name (lerror "linux: ~a cannot be sent to a program" (signal-string sig)))
-    (session-call c #'session-signal name)
+    ;; Behind input that the program may never read it would not arrive: another session sends it then. It fails if the program has
+    ;; just ended
+    (unless (session-call c #'session-signal name)
+      (prepare-guest (cmd-machine c) "send a signal"
+                     (list "sh" "-c" "kill -\"$1\" \"$2\"" "sh" (princ-to-string sig) (princ-to-string (sp-pid (cmd-process c))))
+                     :deadline deadline :may-fail t))
     nil))
+
+(defun cmd-signal (c sig)
+  "Send a signal to the running program (named ones only; real-time signals cannot be sent). It arrives also if the program does not
+   read its standard input, and then maybe before what was written there."
+  (%cmd-signal c sig nil))
 
 (defun cmd-stop (c &key timeout)
   "Same as docker stop: send SIGTERM, or the stop signal of the machine's container image, and wait for the end;
    SIGKILL when timeout is reached. Returns the same as Wait."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
-  (cmd-signal c (stop-signal (cmd-machine c)))
-  (unless (wait-done (cmd-process c) timeout)
-    (cmd-signal c +sigkill+))
-  (%cmd-wait c nil))
+  (let ((deadline (deadline-from timeout)))
+    (handler-case (%cmd-signal c (stop-signal (cmd-machine c)) deadline)
+      (deadline-exceeded () nil))
+    (unless (wait-done (cmd-process c) (remaining deadline))
+      (cmd-signal c +sigkill+))
+    (%cmd-wait c nil)))
 
 (defun cmd-resize (c rows cols)
   "Report the terminal window size (the program receives SIGWINCH)."
