@@ -589,8 +589,8 @@
   "Check an access of 2^size bytes at t0, and leave the host address of its page in t1. An entry is found by the first
    byte's page and tagged with the last one's, so an access of two pages always misses. The second way is looked at out
    of line; a miss of both leaves the block, before anything of the instruction happened.
-   While the processor speculates past the check, t1 is another entry's page or 0, and the access stays in that page:
-   it never reaches an address of the guest's choice."
+   While the processor speculates past the check, t1 is another entry's page or 0, and the access starts in that page
+   and ends at most 63 bytes past it: it never reaches an address of the guest's choice."
   (let ((off (+ +tlb+ (if write 16 0))) (access 0) (k **k**) (pc (insn-pc)))
     (flet ((way (off)
              (ubfx +t1+ +t0+ 12 +tlb-bits+)
@@ -696,8 +696,41 @@
                  (patch done **pos**))))
            :next)))))
 
+(defun structure-bytes (w)
+  "The bytes that LD1 ... LD4 or ST1 ... ST4 loads or stores; nil for any other word, those of later architectures among
+   them (LDAP1, STL1)"
+  (let ((q (logbitp 30 w)) (size (bits w 11 10)))
+    (when (and (is w #xbe000000 #x0c000000) (or (logbitp 23 w) (= (bits w 20 16) 0)))
+      (if (logbitp 24 w)
+          ;; One element of each register, or one for all of its elements
+          (let ((scale (case (bits w 15 14)
+                         (0 0)
+                         (1 (and (not (logbitp 10 w)) 1))
+                         (2 (cond ((= size 0) 2) ((and (= size 1) (not (logbitp 12 w))) 3)))
+                         (t (and (logbitp 22 w) (not (logbitp 12 w)) size)))))
+            (and scale (ash (+ 1 (bits w 21 21) (* 2 (bits w 13 13))) scale)))
+          (let* ((op (bits w 15 12)) (registers (case op ((0 2) 4) ((4 6) 3) ((8 10) 2) (7 1))))
+            (and registers (not (logbitp 21 w))
+                 (or q (< size 3) (member op '(2 6 7 10))) ; only LD1 and ST1 have registers of one element
+                 (* registers (if q 16 8))))))))
+
+(defun load-store-structure (w)
+  "The host's instruction has the V registers of the guest's, but the address is in t1, and writing it back is done here.
+   The check is of a power of 2: 3 registers near a page's end may go to kwemu though all of them are in the page."
+  (let ((bytes (structure-bytes w)) (rn (bits w 9 5)) (rm (bits w 20 16)))
+    (when bytes
+      (add-imm +t0+ (load-reg rn +t3+) 0)
+      (tlb-check (not (logbitp 22 w)) (integer-length (1- bytes)))
+      (insert-page-offset +t1+ +t0+)
+      (put (dpb +t1+ (byte 5 5) (logandc2 w #x009f0000))) ; no writeback, no Rm
+      (when (logbitp 23 w)
+        (if (= rm 31) (add-imm +t0+ +t0+ bytes) (add-reg +t0+ +t0+ (load-reg rm +t2+) 0))
+        (set-reg rn +t0+))
+      :next)))
+
 (defun load-store (w)
   (cond ((is w #x3f000000 #x08000000) (exclusive w))
+        ((is w #xbe000000 #x0c000000) (load-store-structure w))
         ((is w #x3b000000 #x18000000) (load-literal w))
         ((is w #x38000000 #x28000000) (load-store-pair w))
         ((or (is w #x3b000000 #x38000000) (is w #x3b000000 #x39000000)) (load-store-one w))))

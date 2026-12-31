@@ -6,7 +6,8 @@
 ;;;;  - its loads and stores are: the state's words listed in state-access; the interrupt word and the exclusive monitor,
 ;;;;    through their pointers there; and the guest's memory, in the page of a TLB entry (one for stores, for a store),
 ;;;;    at the address's offset in its page, once the entry's tag matched the pages of the access's first and last bytes.
-;;;;    A processor that speculates past the match stays in a page some entry has, or in the empty entry's page 0;
+;;;;    A processor that speculates past the match starts in a page some entry has, or in the empty entry's page 0, and
+;;;;    ends at most 63 bytes past it;
 ;;;;  - it goes nowhere but to its own words, the stubs, and through a link slot of its own;
 ;;;;  - what the guest can see (its registers, memory and flags, the pc a block leaves at) is made of what came from there,
 ;;;;    and of constants: never a host address;
@@ -104,9 +105,28 @@
          (case (bits w 14 11) ((1 3) '(nil :r nil nil)) ((5 7) '(:w nil nil nil)) (t '(nil nil nil nil)))
          '(nil nil nil nil)))))
 
+(defun structure-form (w)
+  "Of LD1 ... LD4, ST1 ... ST4 at t1, with no writeback: whether it is a load, and all of its bytes"
+  (declare (type word w))
+  (let ((load (logbitp 22 w)) (register (if (logbitp 30 w) 16 8)) (size (bits w 11 10)) (s (logbitp 12 w)))
+    (flet ((form (bytes) (when bytes (values :structure load bytes t))))
+      (cond ((/= (bits w 9 5) +t1+) nil)
+            ((is w #xbfbf0000 #x0c000000) ; registers
+             (form (case (bits w 15 12)
+                     (#b0111 register) (#b1010 (* 2 register)) (#b0110 (* 3 register)) (#b0010 (* 4 register)) ; LD1, ST1
+                     ((#b1000 #b0100 #b0000)    ; LD2, LD3, LD4: not of one element each
+                      (unless (and (= register 8) (= size 3)) (* (- 4 (ash (bits w 15 12) -2)) register))))))
+            ((is w #xbf9f0000 #x0d000000) ; elements
+             (let ((elements (1+ (logior (ash (bits w 13 13) 1) (bits w 21 21)))))
+               (form (case (bits w 15 14)
+                       (#b00 elements)
+                       (#b01 (when (evenp size) (* 2 elements)))
+                       (#b10 (case size (0 (* 4 elements)) (1 (unless s (* 8 elements)))))
+                       (#b11 (when (and load (not s)) (* elements (ash 1 size)))))))))))) ; LD1R ... LD4R
+
 (defun access-form (w)
   "Of a load or store of the guest's memory at t1 + t2 or, for a pair, at t1: whether it is a load, the log2 of one
-   register's bytes, whether the registers are V ones; nil for any other instruction."
+   register's bytes (for a structure, all of its bytes), whether the registers are V ones; nil for any other instruction."
   (declare (type word w))
   (let ((v (logbitp 26 w)) (size (bits w 31 30)))
     (cond ((is w #x3b3ffc00 (logior #x38206800 (ash +t2+ 16)))
@@ -118,7 +138,8 @@
            (let ((load (logbitp 22 w)))
              (cond (v (unless (= size 3) (values :pair load (+ 2 size) t)))
                    ((= size 1) (when load (values :pair t 2 nil))) ; LDPSW
-                   ((/= size 3) (values :pair load (if (= size 2) 3 2) nil))))))))
+                   ((/= size 3) (values :pair load (if (= size 2) 3 2) nil)))))
+          (t (structure-form w)))))
 
 ;;; By word of the block. Kept from one to the next, as **w** is: made anew for each they would bring the collector on
 (declaim (type (simple-array fixnum (8192)) **next** **other** **given-at** **order**) (type (simple-vector 8192) **fp-at**)
@@ -265,15 +286,19 @@
                ((and (is x #xffc00000 #xf9000000) (member (ash (bits x 21 10) 3) '(#.+misc-tpidr+ #.+misc-va+))) (need-guest i rt))
                (t (refuse i "an access of the state that is not a block's")))))
          (guest-access (i x kind load size v)
-           (let* ((page (aref cur 1)) (rt (bits x 4 0)) (rt2 (bits x 14 10)) (bytes (ash 1 size)))
-             (if (eq kind :one)
-                 (unless (and (= (bits x 9 5) +t1+) (kind-p page :checked) (eql (value-at page) (address))
-                              (= (aref cur 2) (value :offset :at (value-at page))))
-                   (refuse i "an access at no address that was checked"))
-                 (let ((off (* bytes (bits x 21 15))))
-                   (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a pair at no address that was checked"))
-                   (unless (or (= off 0) (and (not load) (not v) (= size 3) (= rt rt2 31))) (refuse i "a pair further on"))
-                   (setf bytes (+ off (* 2 bytes)))))
+           (let* ((page (aref cur 1)) (rt (bits x 4 0)) (rt2 (bits x 14 10)) (bytes (if (eq kind :structure) size (ash 1 size))))
+             (ecase kind
+               (:one
+                (unless (and (= (bits x 9 5) +t1+) (kind-p page :checked) (eql (value-at page) (address))
+                             (= (aref cur 2) (value :offset :at (value-at page))))
+                  (refuse i "an access at no address that was checked")))
+               (:pair
+                (let ((off (* bytes (bits x 21 15))))
+                  (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a pair at no address that was checked"))
+                  (unless (or (= off 0) (and (not load) (not v) (= size 3) (= rt rt2 31))) (refuse i "a pair further on"))
+                  (setf bytes (+ off (* 2 bytes)))))
+               (:structure
+                (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a structure at no address that was checked"))))
              (unless (eq (logbitp 0 (value-entry page)) (not load)) (refuse i "a TLB entry for another kind of access"))
              (unless (<= bytes (1+ (value-k page))) (refuse i "more bytes than were checked"))
              (when (and load (eq kind :pair) (= rt rt2)) (refuse i "a pair into one register"))
