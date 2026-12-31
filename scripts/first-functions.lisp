@@ -1,7 +1,7 @@
 ;;;; Write src/first.lisp: the names of the kernel's functions that common uses of a machine call, for compile-kernel.
 ;;;; To be run again when the kernel changes; with an image of Alpine Linux (cl-linux save -o alpine.img alpine:3.22), and OpenSSL's
-;;;; openssl in PATH, which is the server of a package index over TLS. No other host is contacted. What compile-kernel
-;;;; made in CL_LINUX_CACHE stays in the list: with an empty directory there, which takes five minutes, it holds only what is called
+;;;; openssl in PATH, which is the server of a package index over TLS. No other host is contacted. What is in one
+;;;; file in CL_LINUX_CACHE (first-*.fasl, more-*.fasl) stays in the list: with an empty directory there, which takes five minutes, it holds only what is called
 ;;;; now. A few functions are called only if time passes just so, and are missing then.
 ;;;;   UNKERNEL_WASM=... GO_LINUX_GUEST_END=... IMAGE=alpine.img sbcl --non-interactive --load scripts/load.lisp --load scripts/first-functions.lisp
 (in-package :cl-linux)
