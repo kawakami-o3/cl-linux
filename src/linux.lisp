@@ -441,6 +441,7 @@
 (defstruct (cmd (:constructor %make-cmd))
   machine args env dir user terminal stdin stdout stderr
   process (copies nil) (copy-err nil) (copy-lock (sb-thread:make-mutex :name "cmd copy")) (started nil)
+  (resize-lock (sb-thread:make-mutex :name "cmd resize"))
   own-stdin own-stdout own-stderr) ; the Cmd's own pipes (made by StdinPipe etc.)
 
 (defun machine-command (m name &rest args)
@@ -658,32 +659,40 @@
             (error (stopped-condition m))
             (error 'linux-error :message (format nil "linux: ~a" e) :cause e))))))
 
+(defparameter *of-a-session*
+  "{ read -r stat < \"/proc/$1/stat\"; } 2>/dev/null || exit 0
+stat=${stat##*) ? }
+{ read -r parent < \"/proc/${stat%% *}/comm\"; } 2>/dev/null || exit 0
+[ \"$parent\" = kwtty ] || exit 0
+"
+  "Ends unless the process $1 is a session's program: once such a one has ended, its number, and its terminal's, may be another's.")
+
+(defparameter *signal-program* "kill -\"$2\" \"$1\" || [ ! -e \"/proc/$1\" ]" "Sends the process $1 signal $2.")
+
+(defparameter *resize-program*
+  "/run/kw-lower/bin/stty -F \"/dev/pts/$2\" rows \"$3\" cols \"$4\" || [ ! -e \"/proc/$1\" ]"
+  "Gives the terminal $2 of the process $1 $3 rows and $4 columns. stty is not the last command, for which the shell might make way: it
+   leads its session, and a leader that opens a terminal can become the terminal's owner.")
+
 (defun %cmd-signal (c sig deadline)
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (let ((name (signal-name sig)))
     (unless name (lerror "linux: ~a cannot be sent to a program" (signal-string sig)))
     (unless (session-call c #'session-signal name)
-      (signal-by-another-session c sig deadline))
+      (by-another-session c "send a signal" *signal-program* (list sig) deadline))
     nil))
 
-(defparameter *signal-program*
-  "{ read -r stat < \"/proc/$2/stat\"; } 2>/dev/null || exit 0
-set -- \"$1\" \"$2\" ${stat##*) }
-{ read -r parent < \"/proc/$4/comm\"; } 2>/dev/null || exit 0
-[ \"$parent\" = kwtty ] || exit 0
-kill -\"$1\" \"$2\" || [ ! -e \"/proc/$2\" ]"
-  "Sends signal $1 to the process $2, if that is a session's program: once such a one has ended, its number may be another's.")
-
-(defun signal-by-another-session (c sig deadline)
-  "Send c's program a signal that would wait behind its input. Nothing if it has ended."
+(defun by-another-session (c what program args deadline)
+  "Do to c's program what would wait behind its input: run program, with the program's process and args. Nothing if it has ended."
   (let* ((p (cmd-process c)) (pid (sp-pid p)))
     ;; The last session with this number is the one that has it
     (when (eq p (sb-thread:with-mutex (*sessions-lock*) (find pid *sessions* :key #'sp-pid)))
-      (handler-case (prepare-guest (cmd-machine c) "send a signal"
-                                   (list "/run/kw-lower/bin/sh" "-c" *signal-program* "sh" (princ-to-string sig) (princ-to-string pid))
+      (handler-case (prepare-guest (cmd-machine c) what
+                                   (list* "/run/kw-lower/bin/sh" "-c" (concatenate 'string *of-a-session* program) "sh"
+                                          (mapcar #'princ-to-string (cons pid args)))
                                    :deadline deadline)
         (linux-error (e) (error e))
-        (error (e) (error 'linux-error :message (format nil "linux: send a signal: ~a" e) :cause e))))))
+        (error (e) (error 'linux-error :message (format nil "linux: ~a: ~a" what e) :cause e))))))
 
 (defun cmd-signal (c sig)
   "Send a signal to the running program (named ones only; real-time signals cannot be sent). It arrives also if the program does not
@@ -703,10 +712,16 @@ kill -\"$1\" \"$2\" || [ ! -e \"/proc/$2\" ]"
     (%cmd-wait c nil)))
 
 (defun cmd-resize (c rows cols)
-  "Report the terminal window size (the program receives SIGWINCH)."
+  "Report the terminal window size (the program receives SIGWINCH). It arrives also if the program does not read its input; a size of 0
+   does not then, and it is deadline-exceeded if the guest cannot do it in a minute
+   (not counting earlier calls, which come first)."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (unless (cmd-terminal c) (lerror "linux: the Cmd's program runs on no terminal"))
-  (session-call c #'session-resize rows cols)
+  ;; One at a time: the two ways take unlike times, and the last size is to stay
+  (sb-thread:with-mutex ((cmd-resize-lock c))
+    (unless (session-call c #'session-resize rows cols)
+      (by-another-session c "resize the terminal" *resize-program* (list (sp-pts (cmd-process c)) (ldb (byte 16 0) rows) (ldb (byte 16 0) cols))
+                          (deadline-from 60))))
   nil)
 
 ;;; ---- Exec ----

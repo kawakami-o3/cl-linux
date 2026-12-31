@@ -60,7 +60,7 @@
 (defun g-open (g) (eql (g-receive g) +f-open+))
 (defun opened-payload (features pid)
   (let ((v (make-array 14 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (le-set v 0 2 1) (le-set v 2 4 features) (le-set v 6 4 pid) v))
+    (le-set v 0 2 1) (le-set v 2 4 features) (le-set v 6 4 pid) (le-set v 10 4 (+ pid 1000)) v))
 (defun g-opened (g pid) (and (g-open g) (g-send g +f-opened+ 0 (opened-payload (logior +feature-pipes+ +feature-user+) pid))))
 (defun g-hung-up-p (g)
   "Whether the host hung up: reading from the guest end returns the end."
@@ -116,6 +116,7 @@
                                    (g-send g +f-stderr+ 0 (bytes "err"))
                                    (g-send g +f-exit+ +flag-critical+ (coerce #(0 3) 'octets)))))))
   (expect "PID" (sp-pid p) 7)
+  (expect "terminal" (sp-pts p) 1007)
   (expect "unknown frames are passed over"
           (list (text (spipe-read-all (sp-stdout p))) (text (spipe-read-all (sp-stderr p))) (session-wait p))
           '("out" "err" (:signaled nil :code 3))))
@@ -141,17 +142,19 @@
                         (when (g-opened g 10)
                           (loop (multiple-value-bind (typ payload) (g-receive g)
                                   (unless typ (return))
-                                  (push (list typ (length payload) (if (= typ +f-data+) "" (text payload))) frames)
+                                  (push (list typ (length payload) (cond ((= typ +f-data+) "") ((= typ +f-resize+) (coerce payload 'list)) (t (text payload)))) frames)
                                   (when (= typ +f-eof+) (return))))
                           (setf frames (nreverse frames))
                           (sb-thread:signal-semaphore got)
                           (g-send g +f-exit+ 0 (coerce #(0 0) 'octets)))))))
   (expect "a signal" (session-signal p "TERM") t)
+  (expect "a size" (session-resize p 300 80) t)
   (expect "write" (session-write p (make-array (+ #x10000 10) :element-type '(unsigned-byte 8) :initial-element 0)) (+ #x10000 10))
   (expect "a signal that would wait behind it is not sent" (session-signal p "INT") nil)
+  (expect "nor a size" (session-resize p 24 80) nil)
   (session-close-stdin p)
   (sb-thread:wait-on-semaphore got :timeout 10)
-  (expect "frames the guest got" frames (list (list +f-signal+ 4 "TERM") (list +f-data+ #xffff "") (list +f-data+ 11 "") (list +f-eof+ 0 "")))
+  (expect "frames the guest got" frames (list (list +f-signal+ 4 "TERM") (list +f-resize+ 8 '(44 1 80 0 0 0 0 0)) (list +f-data+ #xffff "") (list +f-data+ 11 "") (list +f-eof+ 0 "")))
   (expect "wait" (session-wait p) '(:signaled nil :code 0)))
 
 ;;; TestSendingFailsWhenItCannot
