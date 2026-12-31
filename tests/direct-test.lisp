@@ -114,7 +114,8 @@
     (#x1fe00c00 #x1a400000 conditional-compare) (#x3fe00800 #x1a800000 conditional-select)
     (#x7fe0c000 #x1ac00000 two-sources) (#x7fffe000 #x5ac00000 one-source) (#x7f000000 #x1b000000 three-sources)
     (#x3b000000 #x39000000 load-store-unsigned) (#x3b200000 #x38000000 load-store-9) (#x3b200c00 #x38200800 load-store-register)
-    (#x3a000000 #x28000000 load-store-pair) (#x3f000000 #x08000000 exclusive) (#xbf000000 #x0c000000 structures)
+    (#x3a000000 #x28000000 load-store-pair) (#x3f000000 #x08000000 exclusive) (#xbf000000 #x0c000000 structures) (#xbf000000 #x0d000000 elements)
+    (#xbfbf0000 #x0c000000 structures-at) (#xbf9f0000 #x0d000000 elements-at)
     (#x3b000000 #x18000000 load-literal) (#x9f20fc00 #x0e201c00 simd-logical) (#xbfe0fc00 #x0e000c00 dup)
     (#x9f200400 #x0e200400 simd-three-same) (#xdf200400 #x5e200400 simd-scalar-three-same)
     (#x9f3e0c00 #x0e200800 simd-two-misc) (#xdf3e0c00 #x5e200800 simd-scalar-two-misc)
@@ -234,10 +235,11 @@
                           (aref *a* i) (aref *b* i))))
 
 (defvar *shown* 0)
-(defun compare (words budget &optional (translated #'direct-run))
-  "Run words at +code-va+ by kwemu and translated; true when both do the same."
+(defun compare (words budget &optional (translated #'direct-run) (prepare (lambda ())))
+  "Run words at +code-va+ by kwemu and translated; true when both do the same. prepare may change the registers."
   (apply #'code 0 words)
   (random-regs)
+  (funcall prepare)
   (setf (pc) +code-va+)
   (dotimes (i 16) (setf (m64 (+ +data-lin+ (* 8 (rnd 4096)))) (rnd (ash 1 64))))
   (save *before*)
@@ -456,6 +458,50 @@
             (cond ((and fields (not runs)) (push w extra)) ((and runs (not fields)) (push w missing)))
             (unless (eq runs (plusp (translate-block +code-va+ 1 (lambda (k) (declare (ignore k)) w)))) (push w missing))))))
     (check (format nil "CRC32 and those of its group: what kwemu runs is translated, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing))))
+  ;; LD1 ... LD4, ST1 ... ST4: bits 30 and 24-10
+  (let ((extra '()) (missing '()) (unchecked '()) (miscounted '()) (wrong '()) (left '()) (runs 0) (accepted '()))
+    (loop for from below (ash 1 16) by 4096
+          do (let ((words (loop for i from from below (+ from 4096)
+                                collect (logior #x0c000000 (ash (ldb (byte 1 15) i) 30) (ash (ldb (byte 15 0) i) 10) (rnd 1024)))))
+               (apply #'code 0 words)
+               (set-pgd)
+               (loop for w in words for at from +code-va+ by 4
+                     do (random-regs)
+                        (setf (reg (bits w 9 5)) +data-va+ (pc) at)
+                        (let ((runs (/= *illegal* (run **kwemu** 1))) (bytes (structure-bytes w)))
+                          (cond ((and bytes (not runs)) (push w extra)) ((and runs (not bytes)) (push w missing)))
+                          ;; What the base moved by: the bytes, as kwemu counts them
+                          (when (and bytes (logbitp 23 w) (= (bits w 20 16) 31) (/= (reg (bits w 9 5)) (+ +data-va+ bytes))) (push w miscounted))
+                          (when bytes (push w accepted))
+                          ;; The verifier's own reading of what is emitted for it
+                          (unless (logbitp 23 w)
+                            (let ((emitted (dpb +t1+ (byte 5 5) w)))
+                              (unless (equal (multiple-value-list (access-form emitted))
+                                             (if bytes (list :structure (logbitp 22 w) bytes t) '(nil)))
+                                (push w unchecked))))))))
+    (check (format nil "LD1 ... ST4: what kwemu runs is translated, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing)))
+    (check (format nil "and the verifier reads them alike~{ ~8,'0x~}" unchecked) (null unchecked))
+    (check (format nil "their bytes are those kwemu counts~{ ~8,'0x~}" miscounted) (null miscounted))
+    ;; No two pages next to each other for the guest are so for the host: an access past the end of one is seen
+    (dotimes (i 8) (map-page (+ +data-va+ (* i 4096)) (+ +data-lin+ (* 4096 (mod (* 3 i) 8))) (case i (5 +ro+) (6 0) (t +rw+))))
+    ;; Rn and Rm with a home, without one, and sp; where all is in one page nothing may be left to kwemu
+    (dolist (w accepted)
+      (let* ((bytes (structure-bytes w)) (checked (ash 1 (integer-length (1- bytes)))))
+        (dolist (place '(:in :end :fits :across :anywhere))
+          (let* ((rn (pick '(0 7 17 28 30 31))) (w (dpb rn (byte 5 5) w)) (w (if (zerop (rnd 3)) (dpb (+ 29 (rnd 3)) (byte 5 0) w) w)) (rm (bits w 20 16))
+                 (page (* 4096 (if (eq place :anywhere) (rnd 7) (if (eq place :across) (rnd 6) (rnd 5)))))
+                 (va (+ +data-va+ page (ecase place (:in (rnd (- 4097 64))) (:end (- 4096 checked)) (:fits (- 4096 bytes)) (:across (- 4097 (max 2 bytes))) (:anywhere (rnd 4096)))))
+                 (before (stat :native)))
+            (incf runs)
+            (unless (compare (list w +svc+) 100 #'direct-run
+                             (lambda ()
+                               (when (and (< rm 31) (zerop (rnd 2))) (setf (reg rm) (rnd 128)))
+                               (setf (reg rn) va)))
+              (pushnew w wrong))
+            (when (and (member place '(:in :end)) (/= (- (stat :native) before) 2)) (pushnew w left))))))
+    (check (format nil "all ~d as kwemu, in ~d runs~@[; not ~{~8,'0x~^ ~}~]" (length accepted) runs (subseq wrong 0 (min 8 (length wrong)))) (and accepted (null wrong)))
+    (reset-maps)
+    (check (format nil "and none by kwemu in one page~@[; but ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left)))
   ;; An instruction that needs FPCR or FPSR in a block that has another gets them even if it is not known to need them, and
   ;; the other hides its flags: those that need them go one by one, the others among themselves
   (let ((n (+ (length bits) (length state))) (wrong '()) (left '()) (runs 0)
@@ -587,6 +633,12 @@
 (go-at +code-va+)
 (check "a page the kernel wrote while it was mapped elsewhere only" (= (reg 3) 2))
 
+(defun left-load (rn) "LDP X9, X9, [Xn]: kwemu runs it, and it has no translation" (logior #xa9402409 (ash rn 5)))
+(clean)
+(code 0 (left-load 2) +svc+)
+(setf (reg 2) +data-va+)
+(let ((kwemu (stat :kwemu)))
+  (check "a pair's load of one register twice runs, and by kwemu" (and (= (go-at +code-va+) +ev-syscall+) (= (- (stat :kwemu) kwemu) 1))))
 (flet ((self-changing (translated)
          ;; The first store makes the second, into a page with translations
          (clean)
@@ -595,7 +647,7 @@
          (code #x1000 (mov 5 1) +svc+)
          (go-at (+ +code-va+ #x1000))
          (if translated                 ; SWP, or STR
-             (code 0 #xb821805f #x4e20d400 #x4e20d400 +svc+)
+             (code 0 #xb821805f (left-load 2) (left-load 2) +svc+)
              (code 0 #xb9000041 #xd503201f #xd503201f +svc+))
          (setf (reg 1) #xb9000083 (reg 2) (+ +data-va+ 8) (reg 3) (mov 5 2) (reg 4) (+ +data-va+ #x1000) (pc) +code-va+)
          (if translated (direct) (progn (fill **entries** 0) (run #'direct-run 100)))
@@ -868,6 +920,15 @@
 (let ((status (reg 2)))
   (go-at (+ +code-va+ #x100))
   (check "an exclusive store into translated code is seen" (and (= status 0) (= (reg 5) 2))))
+(clean)
+(map-page (+ +data-va+ 4096) +code-lin+ +rw+)
+(code #x100 (mov 5 1) +svc+)
+(go-at (+ +code-va+ #x100))
+(code #x1000 #x0d008025 +svc+)          ; ST1 {V5.S}[0], [X1]
+(setf (reg 1) (+ +data-va+ 4096 #x100) (m64 (+ +regs+ 288 (* 16 5))) (mov 5 2))
+(go-at (+ +code-va+ #x1000))
+(go-at (+ +code-va+ #x100))
+(check "and an ST1" (= (reg 5) 2))
 (clean)
 ;; So is a compare-and-swap that also acquires, though it has a load's bit: kwemu runs both
 (loop for (name word) in '(("CASA" #x88e67c28) ("CASPA" #x08667c28)) ; W6 (and W7) for W8 (and W9) at X1
@@ -1185,6 +1246,38 @@
       (hand "one register at the offset of another address"
             (mov-reg +t0+ 2) (tlb-check nil 3) (wrong (mov-reg +t0+ 3)) (page-offset +t2+ +t0+) (ldr-at-t1 5))
       (hand "a pair at the page's start" (mov-reg +t0+ 2) (tlb-check nil 4) (right (insert-page-offset +t1+ +t0+)) (ldp-at-t1 5 6))
+      (flet ((ld1 (registers &optional (rn +t1+)) (put (logior #x4c400000 (ash (ecase registers (1 7) (2 10) (3 6) (4 2)) 12) (ash rn 5) 5)))
+             (st1-element (scale) (put (logior #x0d000000 (ash (ecase scale (0 0) (2 #x80) (3 #x84)) 8) (ash +t1+ 5) 5))))
+        (hand "a structure at a page checked for another address"
+              (mov-reg +t0+ 2) (tlb-check nil 6) (wrong (mov-reg +t0+ 3)) (insert-page-offset +t1+ +t0+) (ld1 4))
+        (hand "a structure at the page's start" (mov-reg +t0+ 2) (tlb-check nil 6) (right (insert-page-offset +t1+ +t0+)) (ld1 4))
+        (hand "one of more registers than were checked"
+              (mov-reg +t0+ 2) (tlb-check nil 5) (insert-page-offset +t1+ +t0+) (wrong (ld1 3)) (right (ld1 2)))
+        (hand "one register more than was checked"
+              (mov-reg +t0+ 2) (tlb-check nil 4) (insert-page-offset +t1+ +t0+) (wrong (ld1 2)) (right (ld1 1)))
+        (hand "one that stores at a page checked for loads"
+              (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (st1-element 0)) (right (ld1 4)))
+        ;; Every one of them, with a check of half the bytes
+        (let ((n 0) (wrong '()))
+          (dotimes (i (ash 1 10))
+            (let* ((w (logior #x0c000005 (ash (ldb (byte 1 9) i) 30) (ash (ldb (byte 1 8) i) 24) (ash (ldb (byte 1 7) i) 22)
+                              (ash (ldb (byte 1 6) i) 21) (ash (ldb (byte 6 0) i) 10)))
+                   (bytes (structure-bytes w)))
+              (when bytes
+                (let ((size (integer-length (1- bytes))))
+                  (flet ((refused (size)
+                           (by-hand (lambda () (mov-reg +t0+ 2) (tlb-check (not (logbitp 22 w)) size) (insert-page-offset +t1+ +t0+) (put (dpb +t1+ (byte 5 5) w))))))
+                    (incf n)
+                    (when (or (refused size) (and (plusp size) (not (refused (1- size))))) (push w wrong)))))))
+          (check (format nil "all ~d structures with the check of their bytes, and with no less~{ ~8,'0x~}" n wrong) (and (= n 378) (null wrong))))
+        (hand "a larger element than was checked"
+              (mov-reg +t0+ 2) (tlb-check t 2) (insert-page-offset +t1+ +t0+) (wrong (st1-element 3)) (right (st1-element 2)))
+        (hand "a structure at an address of the guest's"
+              (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (ld1 4 2)) (right (ld1 4)))
+        (hand "one that moves its address"
+              (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (put (logior #x4cdf2005 (ash +t1+ 5)))) (right (ld1 4)))
+        (hand "one with a register to move it by, and none of its other bits"
+              (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (put (logior #x4c432005 (ash +t1+ 5)))) (right (ld1 4))))
       (hand "a pair of loads further on" (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (ldp-at-t1 5 6 16)) (right (ldp-at-t1 5 6)))
       (hand "a zeroing store past what was checked"
             (mov-reg +t0+ 2) (tlb-check t 6) (insert-page-offset +t1+ +t0+) (wrong (stp-x +zr+ +zr+ +t1+ 64)) (right (stp-x +zr+ +zr+ +t1+ 48)))
@@ -1310,7 +1403,7 @@
   (go-at (+ +code-va+ #x2000))
   (sb-int:unencapsulate 'verify-block 'refuse)
   (sb-int:encapsulate 'verify-block 'refuse (lambda (f &rest args) (declare (ignore f args)) '(0 "a test")))
-  (code 0 #x14000400 #x4c407020 #x4c407020 #x4c407020) ; b +0x1000; ld1 {v0.16b}, [x1]
+  (code 0 #x14000400 (left-load 1) (left-load 1) (left-load 1)) ; b +0x1000
   (code #x1000 #xd503201f #xb9000022 #x140003fe)       ; nop; str w2, [x1]; b to the page of the code
   (setf (reg 1) (+ +code-va+ #x2000) (reg 2) (mov 5 2))
   (go-at +code-va+)
