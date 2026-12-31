@@ -658,22 +658,49 @@
             (error (stopped-condition m))
             (error 'linux-error :message (format nil "linux: ~a" e) :cause e))))))
 
-(defun cmd-signal (c sig)
-  "Send a signal to the running program (named ones only; real-time signals cannot be sent)."
+(defun %cmd-signal (c sig deadline)
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
   (let ((name (signal-name sig)))
     (unless name (lerror "linux: ~a cannot be sent to a program" (signal-string sig)))
-    (session-call c #'session-signal name)
+    (unless (session-call c #'session-signal name)
+      (signal-by-another-session c sig deadline))
     nil))
+
+(defparameter *signal-program*
+  "{ read -r stat < \"/proc/$2/stat\"; } 2>/dev/null || exit 0
+set -- \"$1\" \"$2\" ${stat##*) }
+{ read -r parent < \"/proc/$4/comm\"; } 2>/dev/null || exit 0
+[ \"$parent\" = kwtty ] || exit 0
+kill -\"$1\" \"$2\" || [ ! -e \"/proc/$2\" ]"
+  "Sends signal $1 to the process $2, if that is a session's program: once such a one has ended, its number may be another's.")
+
+(defun signal-by-another-session (c sig deadline)
+  "Send c's program a signal that would wait behind its input. Nothing if it has ended."
+  (let* ((p (cmd-process c)) (pid (sp-pid p)))
+    ;; The last session with this number is the one that has it
+    (when (eq p (sb-thread:with-mutex (*sessions-lock*) (find pid *sessions* :key #'sp-pid)))
+      (handler-case (prepare-guest (cmd-machine c) "send a signal"
+                                   (list "/run/kw-lower/bin/sh" "-c" *signal-program* "sh" (princ-to-string sig) (princ-to-string pid))
+                                   :deadline deadline)
+        (linux-error (e) (error e))
+        (error (e) (error 'linux-error :message (format nil "linux: send a signal: ~a" e) :cause e))))))
+
+(defun cmd-signal (c sig)
+  "Send a signal to the running program (named ones only; real-time signals cannot be sent). It arrives also if the program does not
+   read its standard input, and then maybe before what was written there."
+  (%cmd-signal c sig nil))
 
 (defun cmd-stop (c &key timeout)
   "Same as docker stop: send SIGTERM, or the stop signal of the machine's container image, and wait for the end;
-   SIGKILL when timeout is reached. Returns the same as Wait."
+   SIGKILL when timeout is reached. Returns the same as Wait. For a program that does not read its input both are sent another way:
+   then a timeout of 0 may leave no time for the first, and it is deadline-exceeded if the guest cannot send SIGKILL in a minute."
   (unless (cmd-process c) (lerror "linux: Cmd not started"))
-  (cmd-signal c (stop-signal (cmd-machine c)))
-  (unless (wait-done (cmd-process c) timeout)
-    (cmd-signal c +sigkill+))
-  (%cmd-wait c nil))
+  (let ((deadline (deadline-from timeout)))
+    (handler-case (%cmd-signal c (stop-signal (cmd-machine c)) deadline)
+      (deadline-exceeded () nil))
+    (unless (wait-done (cmd-process c) (remaining deadline))
+      (%cmd-signal c +sigkill+ (deadline-from 60)))
+    (%cmd-wait c nil)))
 
 (defun cmd-resize (c rows cols)
   "Report the terminal window size (the program receives SIGWINCH)."

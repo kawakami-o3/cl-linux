@@ -299,9 +299,11 @@ echo listening; wait"))
     (expect "is killed after ten seconds" (list code (< 9 seconds 16)) '(137 t))))
 
 (defcase "input that is not read"
-  (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "echo ready; while :; do sleep 0.1; done") '(2 2) :input "/dev/zero" :pause 1)
-    (declare (ignore more))
-    (expect "a second signal ends a program that does not read its input" (list code (< seconds 7)) '(137 t))))
+  (loop for (what script signals want) in '(("a signal ends a program that does not read its input" "echo ready; while :; do sleep 0.1; done" (15) 143)
+                                            ("a second one ends it too if the first does not" "trap '' TERM; echo ready; while :; do sleep 0.1; done" (2 2) 137))
+        do (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* script) signals :input "/dev/zero" :pause 1)
+             (declare (ignore more))
+             (expect what (list code (< seconds 7)) (list want t)))))
 
 (defcase "output that is not read"
   (destructuring-bind (code seconds &rest more) (signalled (list "run" *shell* "echo ready; exec yes") '(15) :pause 1)

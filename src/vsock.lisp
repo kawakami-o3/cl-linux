@@ -374,6 +374,18 @@
                      (incf start n)))))
     t))
 
+(defun vsock-taken-p (c timeout)
+  "Whether the guest's program at the other end has received all that was sent, or does within timeout seconds. True too of a connection
+   that is at its end, as nothing waits there."
+  (sb-thread:with-mutex ((vc-lock c))
+    (let* ((now (now-seconds)) (until (+ now timeout)) (ask now))
+      (loop (when (or (vc-closed c) (vc-err c) (vc-peer-recv-done c) (= (vc-tx-cnt c) (vc-peer-fwd-cnt c))) (return t))
+            (setf now (now-seconds))
+            (when (>= now until) (return nil))
+            ;; Its answer has the guest's count
+            (when (>= now ask) (vc-send c +vs-credit-request+ 0 nil) (setf ask (+ now 0.005)))
+            (vc-wait c (min ask until))))))
+
 (defun vsock-close-write (c)
   "Tell the guest the host will send no more (the guest's reader sees end of file). Reading can continue."
   (sb-thread:with-mutex ((vc-lock c))

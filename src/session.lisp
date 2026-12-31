@@ -22,6 +22,10 @@
 (defconstant +feature-user+ 4 "OPENED features: honors USER")
 (defconstant +exited-by-signal+ 1)
 (defconstant +pipe-capacity+ (* 256 1024))
+;;; What a program can be sent and need not read: the rest may wait in the guest, and all that is sent after it. A pipe there has 16
+;;; pages (unless the program makes it smaller), of which small writes can leave almost half unused; a terminal keeps 4096 bytes.
+(defconstant +pipe-room+ 32768)
+(defconstant +terminal-room+ 4096)
 
 ;;; kind: :protocol (the guest refused or broke the protocol; go-linux's ProtocolError), :eof (the connection
 ;;; ended), :unexpected-eof (ended in the middle of a frame), :too-long (does not fit in a frame), :closed
@@ -35,12 +39,14 @@
 
 (defun session-fail (fmt &rest args) (error 'session-error :message (apply #'format nil fmt args)))
 
-;;; Connection: read (buf start end -> number read, 0 at the end), write (octets), close
-(defstruct conn-ops read write close)
+;;; Connection: read (buf start end -> number read, 0 at the end), write (octets), close, and taken (seconds -> whether the other end has
+;;; received all that was written, or does in that time), which may be missing
+(defstruct conn-ops read write close taken)
 
 (defun vsock-conn-ops (c)
   (make-conn-ops :read (lambda (buf start end) (vsock-read c buf :start start :end end))
                  :write (lambda (data) (vsock-write c data))
+                 :taken (lambda (timeout) (vsock-taken-p c timeout))
                  :close (lambda () (handler-case (vsock-close c) (vsock-error () nil)))))
 
 (defun conn-read-full (conn n)
@@ -101,6 +107,7 @@
 
 (defstruct (sprocess (:conc-name sp-))
   conn (pid 0)
+  (sent 0) (room +pipe-room+)           ; octets of standard input, counted before they are written
   (write-lock (sb-thread:make-mutex :name "session write"))
   (stdout (make-spipe)) (stderr (make-spipe))
   (done (sb-thread:make-semaphore)) (finished nil)
@@ -119,6 +126,7 @@
 (defun sp-write-frame (p typ payload &optional (start 0) (end (length payload)))
   (let ((f (frame-bytes typ payload start end)))
     (sb-thread:with-mutex ((sp-write-lock p))
+      (when (= typ +f-data+) (incf (sp-sent p) (- end start)))
       (funcall (conn-ops-write (sp-conn p)) f))))
 
 (defun known-from-guest-p (typ) (member typ (list +f-opened+ +f-data+ +f-exit+ +f-error+ +f-stderr+)))
@@ -162,7 +170,7 @@
           (dolist (kv env) (option (logior +opt-env+ +opt-critical+) kv))
           (dolist (a args) (option (logior +opt-arg+ +opt-critical+) a))
           (when (and dir (plusp (length dir))) (option (logior +opt-cwd+ +opt-critical+) dir))))
-      (let ((p (make-sprocess :conn conn)))
+      (let ((p (make-sprocess :conn conn :room (if terminal +terminal-room+ +pipe-room+))))
         (handler-case (sp-write-frame p +f-open+ (coerce open 'octets))
           (error (e) (give-up e)))
         (multiple-value-bind (typ payload) (handler-case (read-frame conn) (error (e) (give-up e)))
@@ -221,9 +229,27 @@
   "Close standard input. Does nothing if the program has already ended (wait reports a broken session)."
   (ignore-errors (sp-write-frame p +f-eof+ (make-array 0 :element-type '(unsigned-byte 8)))))
 
+(defvar *signal-patience* 0.1 "Seconds that a signal waits for a program to read its input, before it is sent another way")
+
 (defun session-signal (p name)
-  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names."
-  (sp-write-frame p +f-signal+ (utf8 name)))
+  "Send a signal by name (without SIG, e.g. TERM). The guest ignores unknown names. nil if it is not sent, as it would not arrive:
+   the guest reads no further while the program does not read its standard input."
+  (let ((f (frame-bytes +f-signal+ (utf8 name))) (until (+ (now-seconds) *signal-patience*)))
+    (labels ((fits () (or (<= (sp-sent p) (sp-room p)) (sp-finished p)))
+             (taken () (let ((taken (conn-ops-taken (sp-conn p))))
+                         (and taken (funcall taken (max 0 (- until (now-seconds)))))))
+             ;; The guest receives nothing while it has input that the program does not take: so if it receives a frame of nothing after
+             ;; all the rest, it has none
+             (reads-on () (and (taken)
+                               (progn (funcall (conn-ops-write (sp-conn p)) (frame-bytes +f-data+ (make-array 0 :element-type '(unsigned-byte 8))))
+                                      (taken)))))
+      (loop
+        ;; A writer that waits for the program may have the lock
+        (sb-thread:with-mutex ((sp-write-lock p) :timeout 0.01)
+          (return (when (or (fits) (reads-on))
+                    (funcall (conn-ops-write (sp-conn p)) f)
+                    t)))
+        (when (and (not (fits)) (>= (now-seconds) until)) (return nil))))))
 
 (defun wait-done (p &optional timeout)
   "Wait for receiving to finish. Any number of threads may wait (on wakeup it re-signals for the next waiter).

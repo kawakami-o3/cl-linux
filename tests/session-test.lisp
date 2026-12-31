@@ -146,11 +146,12 @@
                           (setf frames (nreverse frames))
                           (sb-thread:signal-semaphore got)
                           (g-send g +f-exit+ 0 (coerce #(0 0) 'octets)))))))
+  (expect "a signal" (session-signal p "TERM") t)
   (expect "write" (session-write p (make-array (+ #x10000 10) :element-type '(unsigned-byte 8) :initial-element 0)) (+ #x10000 10))
-  (session-signal p "TERM")
+  (expect "a signal that would wait behind it is not sent" (session-signal p "INT") nil)
   (session-close-stdin p)
   (sb-thread:wait-on-semaphore got :timeout 10)
-  (expect "frames the guest got" frames (list (list +f-data+ #xffff "") (list +f-data+ 11 "") (list +f-signal+ 4 "TERM") (list +f-eof+ 0 "")))
+  (expect "frames the guest got" frames (list (list +f-signal+ 4 "TERM") (list +f-data+ #xffff "") (list +f-data+ 11 "") (list +f-eof+ 0 "")))
   (expect "wait" (session-wait p) '(:signaled nil :code 0)))
 
 ;;; TestSendingFailsWhenItCannot

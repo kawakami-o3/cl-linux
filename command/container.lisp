@@ -1,8 +1,8 @@
 ;;;; The commands of containers' images: run, pull, images, rmi and save.
 ;;;;
 ;;;; Each runs on a thread of its own (run on two, one after the other: see run-image), and the one that called only waits for it and for signals. A signal's handler runs in the midst of
-;;;; whatever thread it stops, where hardly anything is safe to do, so it only notes the signal. What a signal asks for may block (a
-;;;; signal to a program that does not read its input waits as long as the input does), so it is done on other threads still.
+;;;; whatever thread it stops, where hardly anything is safe to do, so it only notes the signal. What a signal asks for may block, as
+;;;; the guest has to answer, so it is done on other threads still.
 (in-package :cl-linux/command)
 
 ;;; ---- Signals ----
@@ -179,7 +179,7 @@
            (kill ()
            (unless (ending-killed ending)
              (setf (ending-killed ending) (now))
-             ;; Its own session may be held up by input that the program does not read. This goes by another
+             ;; The image's other programs end with it
              (thread "kill the image's programs" (lambda () (machine-kill-image-programs m :timeout +grace+)))
              (thread "kill the program" (lambda () (send +sigkill+))))))
     (lambda (times)
