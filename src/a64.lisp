@@ -74,6 +74,18 @@
 (sb-ext:defglobal **stub-dispatch** 0)
 (sb-ext:defglobal **stub-fp-load** 0)
 (sb-ext:defglobal **monitor** nil)      ; whether +misc-resv+ is known (find-monitor): else exclusives are kwemu's
+;; Instructions that the kernel can turn off, or that a kwemu does not know: bits of unkernel's KW_ISA_*. Those kwemu runs
+;; now and the host has are translated; none, when it is not known what kwemu runs (find-isa)
+(defconstant +isa-aes+ 0)
+(defconstant +isa-pmull+ 1)
+(defconstant +isa-sha1+ 2)
+(defconstant +isa-sha2+ 3)
+(defconstant +isa-crc32+ 4)
+(defconstant +isa-sha512+ 6)
+(defconstant +isa-sha3+ 7)
+(declaim (type (unsigned-byte 16) **isa**))
+(sb-ext:defglobal **isa** 0)
+(defun feature-p (bit) (declare (type (integer 0 15) bit)) (logbitp bit **isa**))
 (sb-ext:defglobal **block-pc** 0)
 (sb-ext:defglobal **k** 0)              ; the instruction being translated
 (sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
@@ -290,7 +302,10 @@
       ((= op2 4) (unless (or (logbitp 29 w) (logbitp 11 w)) (copy-insn w :w :r t nil))) ; conditional select
       ((= op2 6)
        (cond ((logbitp 29 w) nil)
-             ((not (logbitp 30 w)) (when (member opcode '(2 3 8 9 10 11)) (copy-insn w :w :r t nil)))
+             ((not (logbitp 30 w))
+              (when (or (member opcode '(2 3 8 9 10 11))
+                        (and (<= 16 opcode 23) (= sf (if (= (logand opcode 3) 3) 1 0)) (feature-p +isa-crc32+))) ; CRC32, CRC32C
+                (copy-insn w :w :r t nil)))
              ((/= (bits w 20 16) 0) nil)
              ((or (<= opcode 2) (= opcode 4) (= opcode 5) (and (= opcode 3) (= sf 1))) (copy-insn w :w :r nil nil))))
       ((logbitp 3 op2)                  ; three sources
@@ -330,7 +345,18 @@
 
 ;;; ---- AdvSIMD ----
 ;;; What is here must be what kwemu runs, no more: the host knows newer instructions that the guest must see as illegal.
-;;; Left to kwemu: the cryptographic ones, 64-bit PMULL, SDOT and UDOT (the kernel can turn them off).
+;;; The cryptographic ones and 64-bit PMULL depend on what kwemu has turned on (feature-p). Left to kwemu: SDOT and UDOT.
+
+(defun crypto-feature (w)
+  "The feature a cryptographic instruction belongs to, 64-bit PMULL among them; nil for any other word"
+  (let ((op (bits w 14 12)))
+    (cond ((is w #xffffcc00 #x4e284800) +isa-aes+)                                 ; AESE, AESD, AESMC, AESIMC
+          ((is w #xffe08c00 #x5e000000) (case op ((0 1 2 3) +isa-sha1+) ((4 5 6) +isa-sha2+))) ; SHA1C ... SHA256SU1
+          ((is w #xffff8c00 #x5e280800) (case op ((0 1) +isa-sha1+) (2 +isa-sha2+))) ; SHA1H, SHA1SU1, SHA256SU0
+          ((is w #xbfe0fc00 #x0ee0e000) +isa-pmull+)
+          ((is w #xffe0f000 #xce608000) (if (= (bits w 11 10) 3) +isa-sha3+ +isa-sha512+)) ; RAX1; SHA512H, H2, SU1
+          ((is w #xfffffc00 #xcec08000) +isa-sha512+)                              ; SHA512SU0
+          ((or (is w #xffc08000 #xce000000) (is w #xffe00000 #xce800000)) +isa-sha3+)))) ; EOR3, BCAX; XAR
 
 (defmacro with-simd-fields ((w) &body body)
   "scalar, q, u, sz, size: the fields of w; (sizes MASK): whether the elements' size is one of MASK's bits, and not
@@ -450,7 +476,8 @@
   (flet ((vector-or-scalar (mask value)
            (or (is w (logior mask #x90000000) value)
                (is w (logior mask #xd0000000) (logior value #x50000000)))))
-    (cond ((not (is w #x8e000000 #x0e000000)) nil)
+    (cond ((crypto-feature w) (and (feature-p (crypto-feature w)) :bits))
+          ((not (is w #x8e000000 #x0e000000)) nil)
           ((vector-or-scalar #x0f200400 #x0e200400) (simd-three-same w))
           ((vector-or-scalar #x0f3e0c00 #x0e300800) (simd-across w))
           ((vector-or-scalar #x0f3e0c00 #x0e200800) (simd-two-misc w))

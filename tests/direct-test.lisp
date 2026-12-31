@@ -27,7 +27,7 @@
              (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** 0 (sb-sys:vector-sap memory) 0 *ram-bytes*))
            (list memory (copy-seq cl-linux.kernel::**globals**)))))
   (let ((without (booted nil)) (with (booted t)))
-    (check "looking for the exclusive monitor leaves memory and globals as they were" (and **monitor** (equalp without with)))))
+    (check "what is looked for before the kernel runs is found, and leaves memory and globals as they were" (and **monitor** **isa-off** (equalp without with)))))
 
 ;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
 
@@ -69,6 +69,19 @@
   ;; Data: five pages read and written, one only read, one unmapped, one more
   (dotimes (i 8) (map-page (+ +data-va+ (* i 4096)) (+ +data-lin+ (* i 4096)) (case i (5 +ro+) (6 0) (t +rw+)))))
 
+;; What of kwemu's cannot be found does not keep the other from being found
+(let ((monitor (list **resv-off** **resv-size-off**)) (isa **isa-off**)
+      (before (list (m64 (+ *cpu* **isa-off**)) (copy-seq cl-linux.kernel::**globals**))))
+  (flet ((probe (&optional broken)
+           (when broken (sb-int:encapsulate broken 'broken (lambda (f &rest args) (declare (ignore f args)) (error "not to be found"))))
+           (probe-kwemu (lambda () (list (kernel-function "kw_cpu_setup") (kernel-function "kw_set_pgd") **kwemu**)))
+           (when broken (sb-int:unencapsulate broken 'broken))
+           (list **monitor** **isa-off**)))
+    (check "without the word for optional instructions, the monitor is found" (and isa (equal (probe 'find-isa) '(t nil))))
+    (check "and the other way round" (equal (probe 'find-monitor) (list nil isa)))
+    (check "neither, if there is no trying kwemu" (equal (probe 'call-with-kwemu) '(nil nil)))
+    (check "both, where they were" (and (equal (probe) (list t isa)) (equal monitor (list **resv-off** **resv-size-off**))))
+    (check "nothing of the guest's changed by it" (equalp before (list (m64 (+ *cpu* isa)) cl-linux.kernel::**globals**)))))
 (setf (m64 *cpu*) 0 (m64 (+ *cpu* 16)) 0)
 (reset-maps)
 (set-pgd)
@@ -111,6 +124,9 @@
     (#x9fe08400 #x0e000400 simd-copy) (#xffe0fc00 #x5e000400 simd-scalar-copy) (#xbfe0ec00 #x0e002c00 smov-umov)
     (#xffe0fc00 #x4e001c00 ins-general) (#xbfe08c00 #x0e000000 table) (#xbf208c00 #x0e000800 permute)
     (#xbfe08400 #x2e000000 extract-bytes) (#xff20fc00 #x7e202c00 uqsub)
+    (#xffffcc00 #x4e284800 aes) (#xffe08c00 #x5e000000 sha-three) (#xffff8c00 #x5e280800 sha-two) (#xbfe0fc00 #x0ee0e000 pmull-64)
+    (#xffe0f000 #xce608000 sha512-three) (#xfffffc00 #xcec08000 sha512-two) (#xffc08000 #xce000000 eor3-bcax)
+    (#xffe00000 #xce800000 xar) (#xff000000 #xce000000 cryptographic) (#x7fe0e000 #x1ac04000 crc32)
     (#x9ff80400 #x0f000400 movi) (#x7f20fc00 #x1e200000 fp-general) (#xff207c00 #x1e204000 fp-one)
     (#xff200c00 #x1e200c00 fcsel) (#xff201fe0 #x1e201000 fmov-immediate)
     (#x3b204c00 #x38204800 load-store-extended) (#x3f204c00 #x38204800 load-store-extended-x)
@@ -253,7 +269,8 @@
              (incf bad wrong)
              (when (member (third form) '(fp-three fp-two fp-one-sd fp-compare fp-conditional-compare fp-integer
                                           mrs-fpcr-fpsr msr-fpcr-fpsr load-exclusive store-exclusive load-exclusive-pair
-                                          store-exclusive-pair load-acquire store-release clrex dc-zva))
+                                          store-exclusive-pair load-acquire store-release clrex dc-zva
+                                          aes sha-three sha-two pmull-64 sha512-three sha512-two eor3-bcax xar crc32))
                (check (format nil "~(~a~) are translated" (third form)) (> translated 0)))
              (check (format nil "~(~a~): ~d of ~d instructions as kwemu (~d translated)" (third form) (- n wrong) n translated)
                     (zerop wrong))))
@@ -331,9 +348,21 @@
 
 (defvar *illegal* (progn (code 0 0) (set-pgd) (setf (pc) +code-va+) (run **kwemu** 1)) "The event of an illegal instruction")
 (defun not-translated-p (w)
-  "AdvSIMD that kwemu runs and is left to it: the cryptographic ones, 64-bit PMULL, SDOT and UDOT."
-  (or (is w #xff3e0c00 #x4e280800) (is w #xff208c00 #x5e000000) (is w #xff3e0c00 #x5e280800)
-      (is w #xbfe0fc00 #x0ee0e000) (is w #x9fe0fc00 #x0e809400) (is w #x9fc0f400 #x0f80e000)))
+  "AdvSIMD that a kwemu may run and is left to it: SDOT and UDOT."
+  (or (is w #x9fe0fc00 #x0e809400) (is w #x9fc0f400 #x0f80e000)))
+(defun stat (name) (getf (direct-stats) name))
+(defun isa-word () (m64 (+ *cpu* **isa-off**)))
+(defun (setf isa-word) (v) (setf (m64 (+ *cpu* **isa-off**)) v))
+(defun one-direct (w)
+  "What w and an SVC after it do translated, if they are, with **isa** as the kernel's word says now: the event, and how
+   many instructions ran as machine code"
+  (reset-code)
+  (code 0 w +svc+)
+  (set-pgd)
+  (hot)
+  (setf (pc) +code-va+)
+  (let ((before (stat :native)))
+    (values (run #'direct-run 100) (- (stat :native) before))))
 (defparameter *edges* '(#x8080808080808080 #x8000800080008000 #x8000000080000000 #x8000000000000000 #xffffffffffffffff
                         #x7c017c017c017c01 #x7f8000017f800001 #x7ff0000000000001)
   "The least integer of each size, -1, a signaling NaN of each precision: random values may never saturate or raise a flag.")
@@ -368,7 +397,7 @@
                         (setf (m32 (+ +regs+ 268)) 0 (m32 (+ +regs+ 272)) 0 (pc) at)
                         (let ((runs (/= (run **kwemu** 1) *illegal*)) (kind (simd-kind w)))
                           (cond ((and kind (not runs)) (pushnew w extra))
-                                ((and kind (not-translated-p w)) (pushnew w optional))
+                                ((and (= round 0) kind (crypto-feature w)) (push w optional))
                                 ((and runs (not kind) (not (not-translated-p w))) (pushnew w missing))
                                 ((and (eq kind :bits) (/= 0 (m32 (+ +regs+ 272)))) (pushnew w changing)))
                           (when (= round 0) (case kind (:bits (push w bits)) (:state (push w state)))))
@@ -381,12 +410,52 @@
     (loop for from below (ash 1 18) by 4096
           do (judge (loop for i from from below (+ from 4096) for w = (word i)
                           unless (and (logbitp 28 w) (not (logbitp 30 w))) collect w)))
+    ;; The other cryptographic ones: bits 23-10
+    (loop for from below (ash 1 14) by 4096
+          do (judge (loop for i from from below (+ from 4096) collect (logior #xce000000 (ash i 10) (rnd 1024)))))
     (none "no AdvSIMD word is translated that kwemu refuses" extra)
-    (none "nor one that the kernel can turn off" optional)
     (none "every other AdvSIMD word kwemu runs is translated" missing)
     (none "no AdvSIMD word thought to leave FPSR alone changes it" changing)
     (none "no word with bit 31 is taken for AdvSIMD"
-          (loop for i below (ash 1 18) for w = (logior (word i) (ash 1 31)) when (simd-kind w) collect w)))
+          (loop for i below (ash 1 18) for w = (logior (word i) (ash 1 31)) when (and (/= (ash w -24) #xce) (simd-kind w)) collect w))
+    ;; What the kernel turns off is an illegal instruction again, and nothing else is
+    (let ((all (isa-word)) (crc #x1ac24020))
+      (check (format nil "~d words are of features the kernel can turn off" (length optional)) (= (length optional) 4520))
+      (loop for (bit word name) in *isa-words*
+            do (setf (isa-word) (logandc2 all (ash 1 bit)))
+               (check (format nil "~a turned off is an illegal instruction" name)
+                      (and (equal (multiple-value-list (one-direct word)) (list *illegal* 0)) (not (logbitp bit **isa**))
+                           (loop for w in optional for at from 0 ; kwemu says which are the feature's
+                                 always (let ((at (* 4 (mod at 4096))))
+                                          (code at w)
+                                          (setf (pc) (+ +code-va+ at))
+                                          (eq (null (simd-kind w)) (= *illegal* (run **kwemu** 1)))))
+                           (eq (null (integer-fields crc)) (= bit +isa-crc32+))))
+               (setf (isa-word) all)
+               (check (format nil "and on again it is translated") (equal (multiple-value-list (one-direct word)) (list +ev-syscall+ 2))))
+      ;; Not known what kwemu runs, or not there on the host: they are kwemu's
+      (flet ((left-p () (loop for (nil word) in *isa-words*
+                              always (multiple-value-bind (event native) (one-direct word) (and (= event +ev-syscall+) (< native 2) (= 0 **isa**))))))
+        (let ((off **isa-off**) (host **host-isa**))
+          (check "all are translated here" (= host (logand all host) #b11011111))
+          (setf **isa-off** nil)
+          (check "with no word of kwemu's, they are left to it" (left-p))
+          (setf **isa-off** off **host-isa** 0)
+          (check "and so they are on a host that has none" (left-p))
+          (setf **host-isa** host)
+          (one-direct crc)))))
+  (let ((extra '()) (missing '()))
+    (dotimes (i 512)
+      ;; Its registers with a home, without one, and 31
+      (dolist (g '(3 17 28 31))
+        (let ((w (logior #x1ac00000 (ash (ldb (byte 3 6) i) 29) (ash (ldb (byte 6 0) i) 10) g (ash (mod (+ g i) 32) 5) (ash (mod (* g i) 32) 16))))
+          (code 0 w)
+          (set-pgd)
+          (setf (pc) +code-va+)
+          (let ((runs (/= *illegal* (run **kwemu** 1))) (fields (integer-fields w)))
+            (cond ((and fields (not runs)) (push w extra)) ((and runs (not fields)) (push w missing)))
+            (unless (eq runs (plusp (translate-block +code-va+ 1 (lambda (k) (declare (ignore k)) w)))) (push w missing))))))
+    (check (format nil "CRC32 and those of its group: what kwemu runs is translated, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing))))
   ;; An instruction that needs FPCR or FPSR in a block that has another gets them even if it is not known to need them, and
   ;; the other hides its flags: those that need them go one by one, the others among themselves
   (let ((n (+ (length bits) (length state))) (wrong '()) (left '()) (runs 0)
@@ -407,7 +476,7 @@
       (dolist (w state) (try (list w)))
       (loop while bits do (try (loop repeat 5 while bits collect (pop bits)))))
     (check (format nil "all ~d AdvSIMD words translated as kwemu, in ~d runs~@[; not the blocks of ~{~8,'0x~^ ~}~]" n runs (subseq wrong 0 (min 8 (length wrong))))
-           (and (= n 39475) (null wrong)))
+           (and (= n (+ 39475 4520)) (null wrong)))
     (check (format nil "and none of it by kwemu~@[; the blocks of ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left)))
   (format t "~&     ~,1f s~%" (/ (- (get-internal-real-time) t0) 1e6)))
 
@@ -421,7 +490,6 @@
   (setf (m64 (+ *cpu* 16)) 0)
   (set-pgd))
 (defun go-at (pc &optional (budget 1000)) (setf (pc) pc) (direct budget))
-(defun stat (name) (getf (direct-stats) name))
 
 (clean)
 (code 0 (mov 1 5) +svc+)
@@ -1035,6 +1103,9 @@
             ("it in a V register" (#x9e670020) ,(lambda () (change (one-of #xfffffc00 #x9e670000) (rn +st+))))
             ("it in both halves of one" (#x4e080c20) ,(lambda () (change (one-of #xfffffc00 #x4e080c00) (rn +st+))))
             ("it in one element" (#x4e081c20) ,(lambda () (change (one-of #xfffffc00 #x4e081c00) (rn +st+))))
+            ("it in a CRC32" (#x1ac24020) ,(lambda () (change (one-of #x7fe0e000 #x1ac04000) (rn +st+))))
+            ("and as its second" (#x1ac24020) ,(lambda () (change (one-of #x7fe0e000 #x1ac04000) (rm +st+))))
+            ("a CRC32 of eight bytes by its short form" (#x1ac24020) ,(lambda () (change (one-of #x7fe0e000 #x1ac04000) (list (byte 2 10) 3))))
             ("a V register's element in x28" (#x4e083c20) ,(lambda () (change (one-of #xfffffc00 #x4e083c00) (rd 28))))
             ("what is left of the budget too" ,memory ,(lambda () (change adds (rn +left+))))
             ("x28 written" ,memory ,(lambda () (change adds (rd 28))))
@@ -1395,6 +1466,13 @@
   (setf *direct* t)
   (start-direct)
   (check "one started after another has none of its links" (and (every #'plusp before) (= 0 **nlinks** (st64 +misc-linked+)))))
+;; A kernel that has not all that is needed to look for them
+(let* ((i (kernel-function-index "kw_cpu_setup")) (name (gethash i *names*)))
+  (setf (gethash i *names*) "gone")
+  (unwind-protect (start-direct) (setf (gethash i *names*) name))
+  (check "with nothing found, one starts all the same" (and *direct-saved* (null **monitor**) (null **isa-off**)))
+  (start-direct)
+  (check "and the next finds both" (and **monitor** **isa-off**)))
 (let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
   (setf (fdefinition name) other)       ; as another kernel loaded since
   (stop-direct)

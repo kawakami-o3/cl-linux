@@ -32,6 +32,7 @@
 (defconstant +regs-size+ 800)
 (defconstant +ev-budget+ 0)
 (defconstant +ev-syscall+ 1)
+(defconstant +ev-illegal+ 3)
 (defconstant +ev-interrupt+ 6)
 
 ;;; What an access needs of its page table entry: R, W or X, and U, A (and D)
@@ -81,6 +82,9 @@
 (sb-ext:defglobal **resv-off** 0)       ; the exclusive monitor's address in struct kw_cpu, and its size (find-monitor)
 (sb-ext:defglobal **resv-size-off** 0)
 (declaim (type index **resv-off** **resv-size-off**))
+(sb-ext:defglobal **isa-off** nil)      ; where struct kw_cpu says which optional instructions kwemu runs, or nil (find-isa)
+(sb-ext:defglobal **host-isa** 0)       ; those the host has, of the ones that are translated
+(declaim (type (or null index) **isa-off**) (type (unsigned-byte 16) **host-isa**))
 (sb-ext:defglobal **kwemu** nil)        ; the kernel's own kw_run
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -491,6 +495,12 @@
     (when **monitor**
       (unless (<= (+ cpu (max **resv-off** **resv-size-off**)) (- **ram** 8)) (error "kw_run: struct kw_cpu at ~x is cut off" cpu))
       (setf (st64 +misc-resv+) (+ (mem-base) cpu **resv-off**) (st64 +misc-resv-size+) (+ (mem-base) cpu **resv-size-off**)))
+    ;; The kernel sets it once, before it runs any program
+    (setf **isa** (let ((off **isa-off**))
+                    (if off
+                        (progn (unless (<= (+ cpu off) (- **ram** 8)) (error "kw_run: struct kw_cpu at ~x is cut off" cpu))
+                               (logand **host-isa** (r64 (+ cpu off))))
+                        0)))
     (setf (st64 +misc-vregs+) (+ (mem-base) regs +regs-v+)
           pc (load-regs regs))
     (flet ((event (kind)
@@ -588,17 +598,17 @@
         (loop for a of-type index from start to (- end step) by step when (found a) collect (- a start))
         (remove-if-not (lambda (off) (declare (type index off)) (found (the index (+ start off)))) (the list among)))))
 
-(defun find-monitor (cpu-setup set-pgd run)
-  "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
-   different addresses and sizes there, before the kernel runs, and look for the words that follow them. Memory and
-   globals are as before after it. True if each was found, in one place only, and is all that an exclusive store goes by
-   (with several CPUs it also goes by the value that was loaded)."
-  (declare (type function cpu-setup set-pgd run))
+(defun call-with-kwemu (fn cpu-setup set-pgd run)
+  "Call fn with the means to try kwemu before the kernel runs: struct kw_cpu's address, the end of its part that is kwemu's
+   own, a struct kw_regs, a page of code, its address for the guest (one page of data is mapped after it), that page, and a
+   function that runs one instruction there from the registers as they are and answers the event. Memory and globals are as
+   before after it. nil when there is no room, or kwemu's place is not found."
+  (declare (type function fn cpu-setup set-pgd run))
   (let* ((ram *ram-bytes*) (scratch-bytes (* 512 1024)) (scratch (- ram scratch-bytes)) (image (initial-memory-bytes))
          (globals (copy-seq cl-linux.kernel::**globals**))
          (marker #x5a5a5a5a5000) (va #x2345678aa000) (tables scratch) (code (+ scratch #x4000)) (data (+ scratch #x5000))
          (regs (+ scratch #x6000)))
-    (when (> image scratch) (return-from find-monitor nil))
+    (when (> image scratch) (return-from call-with-kwemu nil))
     (let ((saved (make-array (ash image -3) :element-type 'u64))
           (saved-scratch (make-array (ash scratch-bytes -3) :element-type 'u64)))
       (flet ((save (into at) (sb-sys:with-pinned-objects (into)
@@ -615,38 +625,104 @@
                (funcall set-pgd marker)
                (let ((at (words-equal 0 image 8 marker :any)))
                  (when (and at (null (rest at)))
-                   (let* ((cpu (- (first at) +cpu-pgd+)) (end (min image (+ cpu +cpu-all+))) (addresses :any) (sizes :any))
+                   (let ((cpu (- (first at) +cpu-pgd+)))
                      (loop for shift in '(39 30 21 12) for table from tables by 4096
                            do (setf (r64 (+ table (* 8 (logand 511 (ash va (- shift))))))
                                     (if (= shift 12) (logior #b11011011 (ash (ash code -12) 10)) (logior 1 (ash (ash (+ table 4096) -12) 10)))))
                      (setf (r64 (+ tables (* 3 4096) (* 8 (logand 511 (1+ (ash va -12)))))) (logior #b11010111 (ash (ash data -12) 10))
                            (r64 cpu) 0 (r64 (+ cpu +cpu-irq+)) 0)
                      (funcall set-pgd tables)
-                     ;; LDXRB, LDXR W, LDXP X, LDXRH, LDXR X of x1, then CLREX
-                     (loop for (word size) in '((#x085f7c20 1) (#x885f7c20 4) (#xc87f0820 16) (#x485f7c20 2) (#xc85f7c20 8) (#xd5033f5f nil))
-                           for i from 0
-                           for address = (+ va 4096 (* 48 i))
-                           do (setf (r32 (+ code (* 4 i))) word
-                                    (r64 (+ regs 8)) address
-                                    (r64 (+ regs +regs-pc+)) (+ va (* 4 i))
-                                    (r64 (+ cpu +cpu-budget+)) 1)
-                              (unless (= (funcall run cpu regs) +ev-budget+) (return-from find-monitor nil))
-                              (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
-                              (when size (setf sizes (words-equal cpu end 4 size sizes))))
-                     (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
-                                ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
-                                (loop initially (setf (r64 (+ regs +regs-pc+)) (+ va 256) (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
-                                                      (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
-                                      repeat 2
-                                      do (setf (r64 (+ cpu +cpu-budget+)) 1)
-                                      always (= (funcall run cpu regs) +ev-budget+)
-                                      do (incf (r64 data)))
-                                (= 0 (r64 (+ regs 16))))
-                       (setf **resv-off** (first addresses) **resv-size-off** (first sizes))
-                       t)))))
+                     (funcall fn cpu (min image (+ cpu +cpu-all+)) regs code va data
+                              (lambda (at)
+                                (setf (r64 (+ regs +regs-pc+)) (+ va (the (integer 0 4095) at))
+                                      (r64 (+ cpu +cpu-budget+)) 1)
+                                (logand (the integer (funcall run cpu regs)) #xffffffff)))))))
           (restore saved 0)
           (restore saved-scratch scratch)
           (replace cl-linux.kernel::**globals** globals))))))
+
+(defun find-monitor (cpu end regs code va data run)
+  "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
+   different addresses and sizes there, and look for the words that follow them. True if each was found, in one place
+   only, and is all that an exclusive store goes by (with several CPUs it also goes by the value that was loaded).
+   For call-with-kwemu."
+  (declare (type function run))
+  (let ((addresses :any) (sizes :any))
+    ;; LDXRB, LDXR W, LDXP X, LDXRH, LDXR X of x1, then CLREX
+    (loop for (word size) in '((#x085f7c20 1) (#x885f7c20 4) (#xc87f0820 16) (#x485f7c20 2) (#xc85f7c20 8) (#xd5033f5f nil))
+          for i from 0
+          for address = (+ va 4096 (* 48 i))
+          do (setf (r32 (+ code (* 4 i))) word
+                   (r64 (+ regs 8)) address)
+             (unless (= (funcall run (* 4 i)) +ev-budget+) (return-from find-monitor nil))
+             (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
+             (when size (setf sizes (words-equal cpu end 4 size sizes))))
+    (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
+               ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
+               (progn
+                 (setf (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
+                       (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
+                 (loop for at in '(256 260) always (= (funcall run at) +ev-budget+) do (incf (r64 data))))
+               (= 0 (r64 (+ regs 16))))
+      (setf **resv-off** (first addresses) **resv-size-off** (first sizes))
+      t)))
+
+(defparameter *isa-words*
+  `((,+isa-aes+ #x4e284800 "AES") (,+isa-pmull+ #x0ee0e000 "PMULL") (,+isa-sha1+ #x5e280800 "SHA1") (,+isa-sha2+ #x5e282800 "SHA256")
+    (,+isa-crc32+ #x1ac04000 "CRC32") (,+isa-sha512+ #xcec08000 "SHA512") (,+isa-sha3+ #xce000000 "SHA3"))
+  "Of each feature that is translated: its bit, an instruction, its name for macOS")
+
+(defun find-isa (cpu end code run)
+  "Where in struct kw_cpu kwemu keeps which optional instructions it runs (kw_set_isa), or nil: the one word whose bits
+   turn each of them off. For call-with-kwemu, before anything ran: kwemu's working words are still 0."
+  (declare (type function run) (type index cpu end code))
+  (let ((at 1024) (candidates (loop with some = (logior (ash 1 +isa-aes+) (ash 1 +isa-sha1+) (ash 1 +isa-sha2+))
+                                    for a of-type index from (+ cpu +cpu-size+) to (- end 8) by 8
+                                    for v = (r64 a) when (and (< v 65536) (= (logand v some) some)) collect a)))
+    (flet ((runs-p (word)
+             ;; Another place and another register each time, should kwemu remember what it made of a word
+             (when (>= at 4096) (return-from find-isa nil))
+             (setf (r32 (+ code at)) (logior word (logand (ash at -2) 31)))
+             (let ((event (funcall run at)))
+               (incf at 4)
+               (cond ((= event +ev-budget+) t) ((= event +ev-illegal+) nil) (t (return-from find-isa nil))))))
+      (flet ((off-p (a bit word)
+               (let ((old (r64 a)))
+                 (setf (r64 a) (logandc2 old (ash 1 bit)))
+                 (unwind-protect (not (runs-p word)) (setf (r64 a) old)))))
+        (let ((aes (second (first *isa-words*))))
+          (when (and (<= (length candidates) 64) (runs-p aes))
+            (let ((found (remove-if-not (lambda (a) (off-p a +isa-aes+ aes)) candidates)))
+              (when (and found (null (rest found))
+                         (loop for (bit word) in *isa-words*
+                               always (and (off-p (first found) bit word) (eq (logbitp bit (r64 (first found))) (runs-p word)))))
+                (- (first found) cpu)))))))))
+
+(defun probe-kwemu (functions)
+  "Find the exclusive monitor and what optional instructions there are. A kernel where one cannot be found runs too: what
+   depends on it is kwemu's. functions answers the kernel's kw_cpu_setup, kw_set_pgd and kw_run."
+  (declare (type function functions))
+  (setf **monitor** nil **isa-off** nil)
+  (handler-case
+      (apply #'call-with-kwemu
+             (lambda (cpu end regs code va data run)
+               (setf **isa-off** (handler-case (find-isa cpu end code run) (error () nil))
+                     **monitor** (handler-case (find-monitor cpu end regs code va data run) (error () nil))))
+             (funcall functions))
+    (error () (setf **monitor** nil **isa-off** nil))))
+
+(defun host-isa ()
+  "The optional instructions that are translated and that this computer has"
+  (flet ((has-p (name)
+           (sb-alien:with-alien ((value (array sb-alien:unsigned-char 8)) (size sb-alien:unsigned-long 8))
+             (and (= 0 (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "sysctlbyname" (function sb-alien:int sb-alien:c-string (* t) (* t) (* t) sb-alien:unsigned-long))
+                        name (sb-alien:addr value) (sb-alien:addr size) (sb-sys:int-sap 0) 0))
+                  (<= 1 size 8)
+                  (= 1 (sb-alien:deref value 0))))))
+    (loop for (bit nil name) in *isa-words*
+          when (or (has-p (format nil "hw.optional.arm.FEAT_~a" name)) (and (= bit +isa-crc32+) (has-p "hw.optional.armv8_crc32")))
+            sum (ash 1 bit))))
 
 (defun stop-direct ()
   "Give the kernel its own functions back."
@@ -680,10 +756,9 @@
       (fill **stats** 0)
       (clear-jump)
       (flush-all)
-      ;; A kernel where it cannot be found runs too: its exclusives are kwemu's
-      (setf **monitor** (handler-case (apply #'find-monitor (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
-                                                                  collect (ensure-compiled (kernel-function-index name))))
-                          (error () nil)))
+      (setf **isa** 0 **host-isa** (host-isa))
+      (probe-kwemu (lambda () (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
+                                    collect (ensure-compiled (kernel-function-index name)))))
       ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
       (loop for (i . wrap) in functions
             do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))
@@ -703,6 +778,7 @@
 (pushnew 'forget-direct-areas sb-ext:*save-hooks*)
 
 (defun direct-stats ()
-  "Counts, and :monitor: whether exclusives are translated (find-monitor)."
+  "Counts; :monitor, whether exclusives are translated (find-monitor); :isa, the optional instructions that are, as bits of
+   unkernel's KW_ISA_*, when the guest ran last."
   (append (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i)))
-          (list :monitor **monitor**)))
+          (list :monitor **monitor** :isa **isa**)))

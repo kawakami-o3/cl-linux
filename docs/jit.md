@@ -56,9 +56,12 @@ on threads of their own while the guest goes on.
 
 Blocks of guest code are translated to arm64 machine code and run on the host's processor, in place of kwemu.
 
-- What is translated: integer code, floating point, most SIMD, exclusives and the cache-zeroing instruction. Others (the
-  cryptographic and CRC32 instructions and the SIMD loads and stores of several registers, `LD1` to `ST4`, among them) go
-  to kwemu one by one: programs that use them work, but run slower there.
+- What is translated: integer code, floating point, most SIMD, exclusives, the cache-zeroing instruction, and the
+  cryptographic (AES, SHA, 64-bit `PMULL`) and CRC32 instructions that OpenSSL, for one, uses for TLS. Others (the SIMD
+  loads and stores of several registers, `LD1` to `ST4`, among them) go to kwemu one by one: programs that use them work,
+  but run slower there.
+- Cryptographic and CRC32 instructions are translated if the kernel has them turned on and macOS says that the Mac has
+  them. If not, or with a kernel where it cannot be found out, they are kwemu's.
 - Every load and store of the guest goes through a check of its address, and the machine code of each block is itself
   checked by a separate verifier (`src/verify.lisp`) before it can run. A block it refuses is left to kwemu.
 - Nothing is kept on disk; translating is quick.
@@ -70,4 +73,4 @@ Blocks of guest code are translated to arm64 machine code and run on the host's 
 - `:jit t`: `:requests`, `:compiled`, `:pending`, `:compile-seconds`, how often an earlier compile was found
   (`:memo-hits`, `:disk-hits`), and others its docstring lists.
 - `:jit :direct`: `:native` and `:kwemu` (instructions run as machine code, and by kwemu), `:blocks` (translated), `:refused`
-  (by the verifier), and others.
+  (by the verifier), `:isa` (which optional instructions are translated, as bits of unkernel's `KW_ISA_*`), and others.
