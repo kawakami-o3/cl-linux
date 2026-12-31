@@ -1272,16 +1272,32 @@
                        (3 (let ((j (at))) (prog1 (aref **w** j) (setf (aref **w** j) (aref **w** i)))))
                        (4 (dpb (pick (list +t0+ +t1+ +t2+ +t3+ +st+ +left+ 31 28)) (byte 5 (pick '(0 5 10 16))) (aref **w** i)))
                        (t (logxor (aref **w** i) (ash 1 (rnd 32))))))))))
-(defun host-harmed ()
-  "What a block that ran did to the host: nil if nothing"
+(defun kwemu-made-them-p (words budget)
+  "Whether kwemu, run as the block was, leaves in these words of *b* what the block left there. It knows no address of the
+   host's: a number that looks like one is then the guest's own, as the sum of two others may be. All is put back, and
+   nothing flushed, so that what comes after goes on as if this had not been."
+  (flet ((put (state)
+           (restore state)
+           (setf (m64 (+ *cpu* **resv-off**)) (aref state +monitor-word+)
+                 (m32 (+ *cpu* **resv-size-off**)) (aref state (1+ +monitor-word+)))))
+    (put *before*)
+    (run **kwemu** budget)
+    (save *a*)
+    (put *b*)
+    (loop for i in words always (= (aref *a* i) (aref *b* i)))))
+(defun host-harmed (budget)
+  "What a block that ran with this budget did to the host: nil if nothing"
   (let ((ram (mem-base)) (st (sb-sys:sap-int **st**)) (code (sb-sys:sap-int **code**)))
     (flet ((in-code-p (a) (and (zerop (logand a 3)) (< (1- code) a (+ code (* 4 **code-pos**))))))
       (cond
         ;; Those there are to be had: what the state's words and the TLB hold, the state's own, and the code's
-        ((loop for i below +state-words+ for v = (aref *b* i)
-                 thereis (and (/= v (aref *before* i))
-                              (or (<= (+ ram +data-lin+) v (+ ram +regs+ #xfff)) (= v (st64 +misc-resv+)) (= v (st64 +misc-resv-size+))
-                                  (<= (- st 256) v (+ st +jump+)) (<= code v (+ code (* 4 **code-pos**))))))
+        ((let ((found (loop for i below +state-words+ for v = (aref *b* i)
+                            when (and (/= v (aref *before* i))
+                                      (or (<= (+ ram +data-lin+) v (+ ram +regs+ #xfff))
+                                          (= v (st64 +misc-resv+)) (= v (st64 +misc-resv-size+))
+                                          (<= (- st 256) v (+ st +jump+)) (<= code v (+ code (* 4 **code-pos**)))))
+                              collect i)))
+           (and found (not (kwemu-made-them-p found budget))))
          "an address of the host's in the guest")
         ((not (and (= (st64 +misc-irq+) (+ st +misc-zero+)) (= 0 (st64 +misc-zero+)) (= (st64 +misc-vregs+) (+ ram +regs+ +regs-v+))
                    (= (st64 +misc-resv+) (+ ram *cpu* **resv-off**)) (= (st64 +misc-resv-size+) (+ ram *cpu* **resv-size-off**))
@@ -1294,6 +1310,35 @@
                                          (eql page (let ((lin (walk *cpu* (ash tag 12) (if (oddp i) +need-write+ +need-read+)))) (and lin (+ ram lin)))))))))
          "the TLB")
         ((loop for i below **nlinks** thereis (not (in-code-p (st64 (+ +links+ (* 16 i)))))) "a link")))))
+
+;; What looks for them finds an address, and not a number of the guest's that is the same
+(flet ((run-one (&rest words)
+         (clean)
+         (apply #'code 0 (append words (list +svc+)))
+         (random-regs)
+         (setf (pc) +code-va+)
+         (save *before*)
+         (flush-page +code-va+)
+         (hot)
+         (run #'direct-run 100)
+         (save *b*)
+         (host-harmed 100)))
+  (let* ((*random* (make-random-state *random*)) ; the cases below stay those of the seed
+         (a (sb-sys:sap-int **st**)) (move #xaa0103e5) ; mov x5, x1
+         (own (run-one (logior #xd2800005 (ash (bits a 15 0) 5)) (logior #xf2a00005 (ash (bits a 31 16) 5))
+                       (logior #xf2c00005 (ash (bits a 47 32) 5))))
+         (own-in-x5 (= (reg 5) a)))
+    (check "a number of the guest's that is an address of the host's is no harm" (and own-in-x5 (null own)))
+    (sb-int:encapsulate 'verify-block 'leak
+                        (lambda (f &rest args)
+                          (declare (ignore f args))
+                          (let ((i (position-if (one-of #xffe0ffe0 (logand move #xffe0ffe0)) **w** :end **pos**)))
+                            (setf (aref **w** i) (dpb +st+ (byte 5 16) (aref **w** i)))
+                            nil)))
+    (let ((leak (run-one move)))
+      (sb-int:unencapsulate 'verify-block 'leak)
+      (check "one that a block gave the guest is" (and (= (reg 5) a) (equal leak "an address of the host's in the guest"))))
+    (reset-code)))
 
 (let ((cases (* 2 (env-number "DIRECT_TEST_CASES" 20000))) (harm '()) (memory (make-array (ash *ram-bytes* -3) :element-type 'u64)))
   (clean)
@@ -1314,9 +1359,10 @@
                (save *before*)
                (flush-page +code-va+)
                (hot)
-               (let ((why (handler-case (progn (run #'direct-run (if (zerop (rnd 3)) (1+ (rnd 40)) 300)) nil) (serious-condition (e) (remove #\Newline (princ-to-string e))))))
+               (let* ((budget (if (zerop (rnd 3)) (1+ (rnd 40)) 300))
+                      (why (handler-case (progn (run #'direct-run budget) nil) (serious-condition (e) (remove #\Newline (princ-to-string e))))))
                  (save *b*)
-                 (let ((why (or why (host-harmed))))
+                 (let ((why (or why (host-harmed budget))))
                    (when why
                      (when (< (length harm) 5) (format t "~&  ~a:~{ ~8,'0x~}~%" why words))
                      (push why harm)
