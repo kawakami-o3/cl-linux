@@ -5,19 +5,31 @@
 ;;;; fasl. SBCL's compiler holds a lock of the whole process, so what goes on at the same time is in forks of it. A process can be forked
 ;;;; only while it has one thread, and one that belongs to a user of the library should not be unasked: only compile-kernel does it, which
 ;;;; the command calls. new-machine reads the file, if there is one, and makes it of the small files, if those are there.
+;;;;
+;;;; The others are still compiled one by one, each to a file. Opening a file that has not been open for some time can take
+;;;; milliseconds (six on the Mac this was measured on, twenty times what loading takes), so once some have come together, the next start
+;;;; puts them into a second file (load-more-functions).
 (in-package :cl-linux)
 
 (defparameter *pack-worth* 300 "So many functions that are missing are worth forks")
 (defparameter *pack-merge* 1000 "So many small files are worth a file of all")
+(defparameter *more-worth* 50 "So many small files of other functions are worth a file")
+(defparameter *more-limit* 300 "So many are put into it at one start: whoever has thousands should not wait for all at once")
 (defparameter *batches* 100 "About how many files the functions are compiled in; each is known by an octet")
 (defparameter *batch-seconds* 600 "How long all the batches may take: a child that hangs is ended")
 
 (defvar *pack-functions* nil "Set by a pack as the last thing it does: the indices of the functions in it")
 (defvar *pack-tried* nil "(module . cache) for which first functions have been looked for")
+(defvar *more-tried* nil "The same for the others")
+;; Not in a program that is saved: small files come together after that too
+(defun forget-more-tried () (setf *more-tried* nil))
+(pushnew 'forget-more-tried sb-ext:*save-hooks*)
 
 (defun pack-path ()
   "It names SBCL's version: under CL_LINUX_CACHE, versions may share a directory."
   (format nil "~afirst-~a.fasl" *cache* (lisp-implementation-version)))
+
+(defun more-path () (format nil "~amore-~a.fasl" *cache* (lisp-implementation-version)))
 
 (defun file-there-p (name) (and (ignore-errors (sb-posix:stat name)) t))
 (defun remove-file (name) (ignore-errors (sb-posix:unlink name)))
@@ -158,27 +170,49 @@
 
 ;;; ---- The file ----
 
-(defun append-file (name out)
+(defun file-octets (name)
   (with-open-file (in (sb-ext:parse-native-namestring name) :element-type '(unsigned-byte 8))
     (let ((octets (make-array (file-length in) :element-type '(unsigned-byte 8))))
       (read-sequence octets in)
-      (unless (fasl-start-p octets) (error "~a is no fasl" name))
-      (write-sequence octets out))))
+      octets)))
 
-(defun make-pack (files functions)
-  "Put files, which hold functions, into the pack, and load it: whether that went well. It may not (a full disk, a file that is broken), and
-   machines start all the same. Another process may do this too: the later pack stays."
+(defun append-file (file out)
+  "file: its name, or what is in it."
+  (let ((octets (if (stringp file) (file-octets file) file)))
+    (unless (fasl-start-p octets) (error "~a is no fasl" file))
+    (write-sequence octets out)))
+
+(defun stub-p (i)
+  "Whether function i is still to be compiled or loaded: a stub is a closure (make-stub)."
+  (sb-kernel:closurep (fdefinition (func-name i))))
+
+(defun unload (i)
+  "Function i as it was before it was loaded, so that it shows whether a file holds it. No machine runs."
+  (remhash i *compiled*)
+  (setf (fdefinition (func-name i)) (make-stub i)))
+
+(defun make-pack (files functions &key (path (pack-path)) add)
+  "Put files, which hold functions, into the pack at path, and load it: whether that went well, and if not, whether the files are to blame.
+   It may not (a full disk, a file that is broken), and machines start all the same. Another process may do this too: the later pack stays.
+   With add, functions are those that come to what a pack among the files says it has: so what the whole says is what is in it, even if
+   another process has just replaced that pack."
   (let* ((temporary (batch-name)) (whole (format nil "~a.whole" temporary)) (mark nil))
     (unwind-protect
          (handler-case
              (progn
-               (setf mark (compile-forms temporary (lambda (s) (format s "(setf cl-linux::*pack-functions* '~s)~%" functions))))
+               (setf mark (compile-forms temporary (lambda (s) (format s "(setf cl-linux::*pack-functions* (append '~s ~:[nil~;cl-linux::*pack-functions*~]))~%" functions add))))
                (with-open-file (out (sb-ext:parse-native-namestring whole) :direction :output :element-type '(unsigned-byte 8))
                  (dolist (f files) (append-file f out))
                  (append-file mark out))
-               (when (load-pack whole)
-                 (sb-posix:rename whole (pack-path))
-                 t))
+               ;; A damaged pack may have defined some before it failed
+               (dolist (i functions) (unless (gethash i *compiled*) (unload i)))
+               (multiple-value-bind (loaded bad) (load-pack whole)
+                 (let ((stubs (and loaded (remove-if-not #'stub-p functions))))
+                   ;; A file that holds something else. A stub that counts as loaded would call itself for ever
+                   (dolist (i stubs) (remhash i *compiled*))
+                   (cond ((or stubs (not loaded)) (values nil (or bad (and stubs t))))
+                         (t (sb-posix:rename whole path)
+                            t)))))
            (error () nil))
       (remove-file whole)
       (when mark (remove-file mark)))))
@@ -196,9 +230,71 @@
     (dolist (name *first-functions*) (setf (gethash name wanted) t))
     (loop for f across (module-funcs *m*) for i = (func-index f) when (gethash (fname-of i) wanted) collect i)))
 
+;;; ---- The others ----
+
+(defun small-functions ()
+  "The functions of this kernel that have a small file. None if the directory cannot be read."
+  (let* ((first (module-num-imported-funcs *m*)) (end (+ first (length (module-funcs *m*)))) (found '()))
+    (ignore-errors
+     (let ((directory (sb-posix:opendir *cache*)))
+       (unwind-protect
+            (loop for entry = (sb-posix:readdir directory)
+                  until (sb-alien:null-alien entry)
+                  do (let* ((name (sb-posix:dirent-name entry)) (dot (- (length name) 5)))
+                       ;; F12.fasl; not F12.4711-1.fasl, which is being written
+                       (when (and (< 1 dot) (char= (char name 0) #\F) (string= name ".fasl" :start1 dot) (every #'digit-char-p (subseq name 1 dot)))
+                         (let ((i (parse-integer name :start 1 :end dot)))
+                           (when (and (<= first i) (< i end)) (push i found))))))
+         (sb-posix:closedir directory))))
+    (sort found #'<)))
+
+(defun of-this-sbcl-p (octets)
+  (and (search (map 'vector #'char-code (format nil "SBCL version ~a~%" (lisp-implementation-version))) octets :end2 (min 1000 (length octets))) t))
+
+(defun read-small-files (functions check)
+  "A list of (function . what is in its small file). Files that are no fasls go: the kernel would stop at them. nil if one is of
+   another version of SBCL, whose user may still want it: such a directory is left alone."
+  (loop for i in functions
+        for octets = (progn (funcall check) (handler-case (file-octets (small-fasl i)) (error () nil)))
+        if (and octets (not (fasl-start-p octets))) do (remove-file (small-fasl i))
+        else if (and octets (not (of-this-sbcl-p octets))) return nil
+        else if octets collect (cons i octets)))
+
+(defun damaged-p (i)
+  "Whether the small file of function i does not load, or does not hold it; not if it only cannot be opened now, or is of an SBCL that was
+   built with other features."
+  (unload i)
+  (handler-case (progn (handler-bind ((warning #'muffle-warning)) (load (sb-ext:parse-native-namestring (small-fasl i))))
+                       (stub-p i))
+    ((or file-error sb-fasl::invalid-fasl) () nil)
+    (error () t)))
+
+(defun load-more-functions (check)
+  "Load the functions that earlier starts have put together besides the first ones, and add those that machines have compiled one by one
+   since, if they are many. As load-first-functions, before the function table is built. Small files stay: other processes may be about
+   to load them."
+  (let ((key (cons *m* *cache*)) (path (more-path)) (old '()))
+    (when (and (eq (car key) (car *more-tried*)) (equal (cdr key) (cdr *more-tried*))) (return-from load-more-functions))
+    (setf *more-tried* key)
+    (when (file-there-p path)
+      (multiple-value-bind (loaded bad) (load-pack path)
+        (cond (loaded (setf old (list path)))
+              (bad (remove-file path))
+              ;; It cannot be opened now: another in its place would lose what it has
+              (t (return-from load-more-functions)))))
+    (let ((small (remove-if (lambda (i) (gethash i *compiled*)) (small-functions))))
+      (when (and (<= *more-worth* (length small)) (cache-writable-p))
+        (sweep-batches)
+        (let ((files (read-small-files (subseq small 0 (min *more-limit* (length small))) check)))
+          (flet ((make () (make-pack (append old (mapcar #'cdr files)) (mapcar #'car files) :path path :add t)))
+            (when (and files (nth-value 1 (make)))
+              (setf files (remove-if (lambda (f) (funcall check) (when (damaged-p (car f)) (remove-file (small-fasl (car f))) t)) files))
+              (when files (make)))))))))
+
 (defun load-first-functions (&key jobs (check (constantly nil)))
   "Have the first functions loaded from the pack in *cache*, if it is there or can be made at little cost; with jobs, compile what is
-   missing in so many forks. No machine runs, and the function table is still to be built (init-table)."
+   missing in so many forks. Then the others that have come together. No machine runs, and the function table is still to be built
+   (init-table). Returns whether the first ones are there."
   (let ((key (cons *m* *cache*)) (path (pack-path)))
     (flet ((missing () (remove-if (lambda (i) (gethash i *compiled*)) (first-function-indices))))
       (when (and (or jobs (not (and (eq (car key) (car *pack-tried*)) (equal (cdr key) (cdr *pack-tried*)))))
@@ -221,7 +317,8 @@
                      ;; One small file that is broken would spoil it all
                      (or (all-of small) (and made (all-of '()))))))
             (dolist (m made) (remove-file (car m))))))
-      (null (nthcdr *pack-worth* (missing))))))
+      (prog1 (null (nthcdr *pack-worth* (missing)))
+        (load-more-functions check)))))
 
 (defun compile-with-notice (functions jobs check)
   "compile-in-children, told of: a list of (fasl . its functions)."

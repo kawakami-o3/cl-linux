@@ -945,7 +945,7 @@
   "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number of functions loaded."
   (setf *cache* cache-dir)
   (funcall before-each)
-  (load-first-functions)
+  (load-first-functions :check before-each)
   (let ((n (hash-table-count *compiled*)))
     (loop for f across (module-funcs *m*)
           for i = (func-index f)
