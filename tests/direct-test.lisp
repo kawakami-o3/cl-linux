@@ -116,6 +116,7 @@
     (#x3b000000 #x39000000 load-store-unsigned) (#x3b200000 #x38000000 load-store-9) (#x3b200c00 #x38200800 load-store-register)
     (#x3a000000 #x28000000 load-store-pair) (#x3f000000 #x08000000 exclusive) (#xbf000000 #x0c000000 structures) (#xbf000000 #x0d000000 elements)
     (#xbfbf0000 #x0c000000 structures-at) (#xbf9f0000 #x0d000000 elements-at)
+    (#x3f200c00 #x38200000 atomic) (#x3fa07c00 #x08a07c00 compare-and-swap)
     (#x3b000000 #x18000000 load-literal) (#x9f20fc00 #x0e201c00 simd-logical) (#xbfe0fc00 #x0e000c00 dup)
     (#x9f200400 #x0e200400 simd-three-same) (#xdf200400 #x5e200400 simd-scalar-three-same)
     (#x9f3e0c00 #x0e200800 simd-two-misc) (#xdf3e0c00 #x5e200800 simd-scalar-two-misc)
@@ -272,7 +273,7 @@
              (when (member (third form) '(fp-three fp-two fp-one-sd fp-compare fp-conditional-compare fp-integer
                                           mrs-fpcr-fpsr msr-fpcr-fpsr load-exclusive store-exclusive load-exclusive-pair
                                           store-exclusive-pair load-acquire store-release clrex dc-zva
-                                          aes sha-three sha-two pmull-64 sha512-three sha512-two eor3-bcax xar crc32))
+                                          atomic compare-and-swap aes sha-three sha-two pmull-64 sha512-three sha512-two eor3-bcax xar crc32))
                (check (format nil "~(~a~) are translated" (third form)) (> translated 0)))
              (check (format nil "~(~a~): ~d of ~d instructions as kwemu (~d translated)" (third form) (- n wrong) n translated)
                     (zerop wrong))))
@@ -327,7 +328,7 @@
                       (store (if (zerop (rnd 8)) store (dpb (ldb (byte 2 30) load) (byte 2 30) store)))
                       (words (append (list load)
                                      (loop repeat (rnd 3)
-                                           collect (case (rnd 8) (0 (form 'clrex)) (1 (form 'store-release)) (2 (form 'dc-zva)) (3 (form 'load-acquire))
+                                           collect (case (rnd 10) (8 (form 'atomic)) (9 (form 'compare-and-swap)) (0 (form 'clrex)) (1 (form 'store-release)) (2 (form 'dc-zva)) (3 (form 'load-acquire))
                                                      (4 (form 'store-exclusive)) (5 (form 'load-store-9)) (t (form 'hint))))
                                      (list store store +svc+)))
                       (budget (if (zerop (rnd 3)) (1+ (rnd 6)) 100)) (k (1+ (rnd 5))))
@@ -362,7 +363,7 @@
   (code 0 w +svc+)
   (set-pgd)
   (hot)
-  (setf (pc) +code-va+)
+  (setf (pc) +code-va+ (reg 1) +data-va+)
   (let ((before (stat :native)))
     (values (run #'direct-run 100) (- (stat :native) before))))
 (defparameter *edges* '(#x8080808080808080 #x8000800080008000 #x8000000080000000 #x8000000000000000 #xffffffffffffffff
@@ -439,7 +440,7 @@
       (flet ((left-p () (loop for (nil word) in *isa-words*
                               always (multiple-value-bind (event native) (one-direct word) (and (= event +ev-syscall+) (< native 2) (= 0 **isa**))))))
         (let ((off **isa-off**) (host **host-isa**))
-          (check "all are translated here" (= host (logand all host) #b11011111))
+          (check "all are translated here" (= host (logand all host) #b11111111))
           (setf **isa-off** nil)
           (check "with no word of kwemu's, they are left to it" (left-p))
           (setf **isa-off** off **host-isa** 0)
@@ -502,6 +503,48 @@
     (check (format nil "all ~d as kwemu, in ~d runs~@[; not ~{~8,'0x~^ ~}~]" (length accepted) runs (subseq wrong 0 (min 8 (length wrong)))) (and accepted (null wrong)))
     (reset-maps)
     (check (format nil "and none by kwemu in one page~@[; but ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left)))
+  ;; Atomics: every size, operation and order, and what is next to them
+  (let ((extra '()) (missing '()) (unchecked '()) (wrong '()) (left '()) (runs 0) (accepted '()) (stored 0) (kept 0))
+    (loop for w in (append (loop for i below 512
+                                 collect (logior #x38200000 (ash (ldb (byte 2 7) i) 30) (ash (ldb (byte 1 6) i) 26) (ash (ldb (byte 2 4) i) 22) (ash (ldb (byte 4 0) i) 12)))
+                           (loop for i below 512 collect (logior #x08a00000 (ash (ldb (byte 2 7) i) 30) (ash (ldb (byte 1 6) i) 22) (ash (ldb (byte 6 0) i) 10)))
+                           (list #x38bfc000 #x78bfc000 #xb8bfc000 #xf8bfc000) ; LDAPR
+                           (loop for i below 8 collect (logior #x08207c00 (ash (ldb (byte 1 2) i) 30) (ash (ldb (byte 1 1) i) 22) (ash (ldb (byte 1 0) i) 15)))) ; CASP
+          for word = (if (= (bits w 20 16) 0) (logior w (ash 4 16) (ash 1 5) 6) (logior w (ash 1 5) 6))
+          do (code 0 word)
+             (set-pgd)
+             (random-regs)
+             (setf (reg 1) +data-va+ (pc) +code-va+)
+             (let ((runs (/= *illegal* (run **kwemu** 1)))
+                   (translated (plusp (translate-block +code-va+ 1 (lambda (k) (declare (ignore k)) word))))
+                   (form (access-form (dpb +t1+ (byte 5 5) word))))
+               (cond ((and translated (not runs)) (push w extra))
+                     ((and runs (not translated) (not (is w #xbfa07c00 #x08207c00)) (not (is w #x3ffffc00 #x38bfc000))) (push w missing)))
+               (unless (eq translated (and form t)) (push w unchecked))
+               (when translated (push w accepted))))
+    (check (format nil "atomics: what kwemu runs is translated, but CASP and LDAPR, and no more~{ ~8,'0x~}" (append extra missing)) (null (append extra missing)))
+    (check (format nil "and the verifier takes the same~{ ~8,'0x~}" unchecked) (null unchecked))
+    (dolist (w accepted)
+      (let ((size (bits w 31 30)) (cas (is w #x3fa07c00 #x08a07c00)))
+        (dolist (place '(:in :in :in :in :in :in :in :in :anywhere :anywhere :odd))
+          (let* ((rn (pick '(0 7 17 28 30 31))) (rt (pick '(0 5 7 16 24 29 30 31))) (rs (pick '(0 5 7 17 18 25 30 31)))
+                 (w (dpb rs (byte 5 16) (dpb rn (byte 5 5) (dpb rt (byte 5 0) w)))) (hit (zerop (rnd 2)))
+                 (at (logior (* 4096 (if (eq place :in) (rnd 5) (rnd 8))) (logandc2 (rnd 4096) 7) (if (eq place :odd) (1+ (rnd 7)) (logandc2 (rnd 8) (1- (ash 1 size))))))
+                 (before (stat :native)) (old 0))
+            (incf runs)
+            (unless (compare (list w +svc+) 100 #'direct-run
+                             (lambda ()
+                               (setf (m64 (+ +data-lin+ (logandc2 at 7))) (rnd (ash 1 64)) old (m64 (+ +data-lin+ (logandc2 at 7))))
+                               (when (and cas hit (/= rs 31)) ; what it compares with, and other bits above
+                                 (setf (reg rs) (logior (ldb (byte (ash 8 size) (* 8 (logand at 7))) (logior old (ash (rnd (ash 1 64)) 64)))
+                                                        (if (= size 3) 0 (ash (rnd (ash 1 32)) (ash 8 size))))))
+                               (setf (reg rn) (+ +data-va+ at))))
+              (pushnew w wrong))
+            (when (and cas (eq place :in)) (if (= old (m64 (+ +data-lin+ (logandc2 at 7)))) (incf kept) (incf stored)))
+            (when (and (eq place :in) (/= (- (stat :native) before) 2)) (pushnew w left))))))
+    (check (format nil "all ~d as kwemu, in ~d runs~@[; not ~{~8,'0x~^ ~}~]" (length accepted) runs (subseq wrong 0 (min 8 (length wrong)))) (and accepted (null wrong)))
+    (check (format nil "and none by kwemu at an aligned place~@[; but ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left))
+    (check (format nil "a CAS stores, and does not (~d and ~d times)" stored kept) (and (> stored 20) (> kept 20))))
   ;; An instruction that needs FPCR or FPSR in a block that has another gets them even if it is not known to need them, and
   ;; the other hides its flags: those that need them go one by one, the others among themselves
   (let ((n (+ (length bits) (length state))) (wrong '()) (left '()) (runs 0)
@@ -646,15 +689,21 @@
          (map-page +data-va+ +code-lin+ +rw+)
          (code #x1000 (mov 5 1) +svc+)
          (go-at (+ +code-va+ #x1000))
-         (if translated                 ; SWP, or STR
-             (code 0 #xb821805f (left-load 2) (left-load 2) +svc+)
-             (code 0 #xb9000041 #xd503201f #xd503201f +svc+))
-         (setf (reg 1) #xb9000083 (reg 2) (+ +data-va+ 8) (reg 3) (mov 5 2) (reg 4) (+ +data-va+ #x1000) (pc) +code-va+)
+         (ecase translated
+           (:casp (code 0 #x08267c48 (left-load 2) (left-load 2) +svc+)) ; CASP W6, W7, W8, W9, [X2]
+           (:swp (code 0 #xb821805f (left-load 2) (left-load 2) +svc+))
+           ((nil) (code 0 #xb9000041 #xd503201f #xd503201f +svc+)))
+         (setf (reg 1) #xb9000083 (reg 2) (+ +data-va+ 8) (reg 3) (mov 5 2) (reg 4) (+ +data-va+ #x1000) (pc) +code-va+
+               (reg 6) (left-load 2) (reg 7) +svc+ (reg 8) (reg 1) (reg 9) +svc+)
          (if translated (direct) (progn (fill **entries** 0) (run #'direct-run 100)))
          (go-at (+ +code-va+ #x1000))
          (= (reg 5) 2)))
   (check "a store that makes a later instruction a store, in code not translated yet" (self-changing nil))
-  (check "and among instructions that have no translation" (self-changing t)))
+  (check "and among instructions that have no translation" (self-changing :casp))
+  (let ((host **host-isa**))            ; atomics are among them on a host without
+    (setf **host-isa** 0)
+    (check "an SWP that is kwemu's too" (self-changing :swp))
+    (setf **host-isa** host)))
 
 (clean)                                 ; two pages of one TLB set, written in turn: both ways
 (let ((other (+ +data-va+ (* 1024 4096))))
@@ -930,14 +979,15 @@
 (go-at (+ +code-va+ #x100))
 (check "and an ST1" (= (reg 5) 2))
 (clean)
-;; So is a compare-and-swap that also acquires, though it has a load's bit: kwemu runs both
-(loop for (name word) in '(("CASA" #x88e67c28) ("CASPA" #x08667c28)) ; W6 (and W7) for W8 (and W9) at X1
+;; So is a compare-and-swap that also acquires, though it has a load's bit, and other atomics; kwemu runs all of them there
+(loop for (name word) in '(("CASA" #x88e67c28) ("CASPA" #x08667c28) ("SWPA" #xb8a8802a) ("LDADDAL" #xb8eb002a))
+      ;; W6 (and W7) for W8 (and W9) at X1; W8 there; W11 added, 0x20: what loads 2 instead of 1
       do (clean)
          (map-page (+ +data-va+ 4096) +code-lin+ +rw+)
          (code #x100 (mov 5 1) +svc+)
          (go-at (+ +code-va+ #x100))
          (code #x1000 word +svc+)       ; in another page: the one written is not looked at for it
-         (setf (reg 1) (+ +data-va+ 4096 #x100) (reg 6) (mov 5 1) (reg 7) +svc+ (reg 8) (mov 5 2) (reg 9) +svc+)
+         (setf (reg 1) (+ +data-va+ 4096 #x100) (reg 6) (mov 5 1) (reg 7) +svc+ (reg 8) (mov 5 2) (reg 9) +svc+ (reg 11) (- (mov 5 2) (mov 5 1)))
          (go-at (+ +code-va+ #x1000))
          (go-at (+ +code-va+ #x100))
          (check (format nil "and a ~a" name) (= (reg 5) 2)))
@@ -1278,6 +1328,47 @@
               (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (put (logior #x4cdf2005 (ash +t1+ 5)))) (right (ld1 4)))
         (hand "one with a register to move it by, and none of its other bits"
               (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (put (logior #x4c432005 (ash +t1+ 5)))) (right (ld1 4))))
+      ;; Atomics: LDADD Ws, Wt and CAS Ws, Wt at t1
+      (flet ((ldadd (rs rt &optional (rn +t1+)) (put (logior #xb8200000 (ash rs 16) (ash rn 5) rt)))
+             (cas (rs rt &optional (rn +t1+)) (put (logior #x88a07c00 (ash rs 16) (ash rn 5) rt))))
+        (macrolet ((at-host ((write size) &body body) `(progn (mov-reg +t0+ 2) (tlb-check ,write ,size) (insert-page-offset +t1+ +t0+) (align-down +t1+ +t1+ 2) ,@body)))
+          (hand "an atomic addition at a page checked for loads" (at-host ((or (right t) (wrong nil)) 2) (ldadd 3 4)))
+          (hand "and a CAS" (at-host ((or (right t) (wrong nil)) 2) (cas 3 4)))
+          (hand "one of more bytes than were checked" (at-host (t (or (wrong 1) (right 2))) (ldadd 3 4)))
+          (hand "a CAS of more" (at-host (t (or (wrong 1) (right 2))) (cas 3 4)))
+          (hand "an addition at an address of the guest's" (at-host (t 2) (wrong (ldadd 3 4 2)) (right (ldadd 3 4))))
+          (hand "a CAS at one" (at-host (t 2) (wrong (cas 3 4 2)) (right (cas 3 4))))
+          (hand "an addition of a host's address" (at-host (t 2) (wrong (ldadd +t1+ 4)) (right (ldadd 3 4))))
+          (hand "one of the state's" (at-host (t 2) (wrong (ldadd +st+ 4)) (right (ldadd 3 4))))
+          (hand "a CAS that compares with one" (at-host (t 2) (wrong (cas +t1+ 4)) (right (cas 3 4))))
+          (hand "and one that stores one" (at-host (t 2) (wrong (cas 3 +st+)) (right (cas 3 4))))
+          (hand "an addition that writes x28" (at-host (t 2) (wrong (ldadd 3 28)) (right (ldadd 3 4))))
+          (hand "one that writes the budget" (at-host (t 2) (wrong (ldadd 3 +left+)) (right (ldadd 3 4))))
+          (dolist (g '(18 25 26 29))
+            (hand (format nil "an addition that writes x~d" g) (at-host (t 2) (wrong (ldadd 3 g)) (right (ldadd 3 4))))
+            (hand (format nil "a CAS that does" ) (at-host (t 2) (wrong (cas g 4)) (right (cas 3 4)))))
+          (hand "one of 64 bytes (LD64B)" (at-host (t 2) (wrong (put (logior #xf83fd004 (ash +t1+ 5)))) (right (ldadd 3 4))))
+          (hand "a CAS with another field" (at-host (t 2) (wrong (put (logior #x88a37804 (ash +t1+ 5)))) (right (cas 3 4))))
+          (hand "an atomic at an address that may not be aligned"
+                (mov-reg +t0+ 2) (tlb-check t 2) (insert-page-offset +t1+ +t0+) (right (align-down +t1+ +t1+ 2)) (ldadd 3 4))
+          (hand "one of eight bytes aligned to four"
+                (mov-reg +t0+ 2) (tlb-check t 3) (insert-page-offset +t1+ +t0+) (wrong (align-down +t1+ +t1+ 2)) (right (align-down +t1+ +t1+ 3))
+                (put (logior #xf8230004 (ash +t1+ 5))))
+          (hand "a host's address without its upper bits" ; AND #0xfff
+                (at-host (t 2) (wrong (put (logior #x92402c00 (ash +t1+ 5) +t1+))) (ldadd 3 4)))
+          (hand "one without a bit in the middle"
+                (mov-reg +t0+ 2) (tlb-check t 2) (insert-page-offset +t1+ +t0+)
+                (wrong (put (logior #x92400000 (ash 62 16) (ash 60 10) (ash +t1+ 5) +t1+))) (right (align-down +t1+ +t1+ 2)) (ldadd 3 4))
+          (hand "one before the offset in the page is there"
+                (mov-reg +t0+ 2) (tlb-check t 0) (right (insert-page-offset +t1+ +t0+)) (put (logior #x38230004 (ash +t1+ 5))))
+          (hand "one at a page checked for another address"
+                (mov-reg +t0+ 2) (tlb-check t 0) (wrong (mov-reg +t0+ 3)) (insert-page-offset +t1+ +t0+) (put (logior #x38230004 (ash +t1+ 5))))
+          (let ((isa **isa**))
+            (hand "one where the kernel has turned them off"
+                  (at-host (t 2) (wrong (setf **isa** (logandc2 isa (ash 1 +isa-lse+)))) (right (setf **isa** isa)) (ldadd 3 4)))
+            (setf **isa** isa))
+          (hand "a CASP, whose registers nobody looks at" (at-host (t 3) (wrong (put (logior #x08247c06 (ash +t1+ 5)))) (right (cas 3 4))))
+          (hand "an atomic of floating point" (at-host (t 2) (wrong (put (logior #xbc230004 (ash +t1+ 5)))) (right (ldadd 3 4))))))
       (hand "a pair of loads further on" (mov-reg +t0+ 2) (tlb-check nil 6) (insert-page-offset +t1+ +t0+) (wrong (ldp-at-t1 5 6 16)) (right (ldp-at-t1 5 6)))
       (hand "a zeroing store past what was checked"
             (mov-reg +t0+ 2) (tlb-check t 6) (insert-page-offset +t1+ +t0+) (wrong (stp-x +zr+ +zr+ +t1+ 64)) (right (stp-x +zr+ +zr+ +t1+ 48)))

@@ -669,20 +669,22 @@
 
 (defparameter *isa-words*
   `((,+isa-aes+ #x4e284800 "AES") (,+isa-pmull+ #x0ee0e000 "PMULL") (,+isa-sha1+ #x5e280800 "SHA1") (,+isa-sha2+ #x5e282800 "SHA256")
-    (,+isa-crc32+ #x1ac04000 "CRC32") (,+isa-sha512+ #xcec08000 "SHA512") (,+isa-sha3+ #xce000000 "SHA3"))
-  "Of each feature that is translated: its bit, an instruction, its name for macOS")
+    (,+isa-crc32+ #x1ac04000 "CRC32") (,+isa-lse+ #xb83f0020 "LSE") (,+isa-sha512+ #xcec08000 "SHA512") (,+isa-sha3+ #xce000000 "SHA3"))
+  "Of each feature that is translated: its bit, an instruction that writes the register its last five bits name (LSE's adds
+   0 to a word at X1), its name for macOS")
 
-(defun find-isa (cpu end code run)
+(defun find-isa (cpu end regs code va run)
   "Where in struct kw_cpu kwemu keeps which optional instructions it runs (kw_set_isa), or nil: the one word whose bits
    turn each of them off. For call-with-kwemu, before anything ran: kwemu's working words are still 0."
-  (declare (type function run) (type index cpu end code))
+  (declare (type function run) (type index cpu end regs code) (type u64 va))
   (let ((at 1024) (candidates (loop with some = (logior (ash 1 +isa-aes+) (ash 1 +isa-sha1+) (ash 1 +isa-sha2+))
                                     for a of-type index from (+ cpu +cpu-size+) to (- end 8) by 8
                                     for v = (r64 a) when (and (< v 65536) (= (logand v some) some)) collect a)))
     (flet ((runs-p (word)
              ;; Another place and another register each time, should kwemu remember what it made of a word
              (when (>= at 4096) (return-from find-isa nil))
-             (setf (r32 (+ code at)) (logior word (logand (ash at -2) 31)))
+             (setf (r32 (+ code at)) (logior word (logand (ash at -2) 31))
+                   (r64 (+ regs 8)) (+ va 4096))
              (let ((event (funcall run at)))
                (incf at 4)
                (cond ((= event +ev-budget+) t) ((= event +ev-illegal+) nil) (t (return-from find-isa nil))))))
@@ -706,7 +708,7 @@
   (handler-case
       (apply #'call-with-kwemu
              (lambda (cpu end regs code va data run)
-               (setf **isa-off** (handler-case (find-isa cpu end code run) (error () nil))
+               (setf **isa-off** (handler-case (find-isa cpu end regs code va run) (error () nil))
                      **monitor** (handler-case (find-monitor cpu end regs code va data run) (error () nil))))
              (funcall functions))
     (error () (setf **monitor** nil **isa-off** nil))))

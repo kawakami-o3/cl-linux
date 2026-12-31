@@ -1919,17 +1919,17 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (flet ((features (m) (uiop:split-string (string-trim '(#\Newline) (machine-run m '("sh" "-c" "grep -m1 Features /proc/cpuinfo") :output :string)) :separator " "))
          (isa (m) (getf (machine-jit-stats m) :isa)))
     (with-test-machine (m :jit :direct)
-      (check "AES and CRC32 are there" (subsetp '("aes" "crc32") (features m) :test #'string=))
-      (check "and translated" (and (logbitp +isa-aes+ (isa m)) (logbitp +isa-crc32+ (isa m)))))
+      (check "AES, CRC32 and atomics are there" (subsetp '("aes" "crc32" "atomics") (features m) :test #'string=))
+      (check "and translated" (and (logbitp +isa-aes+ (isa m)) (logbitp +isa-crc32+ (isa m)) (logbitp +isa-lse+ (isa m)))))
     (sb-int:encapsulate 'custom-bytes 'without-aes
                         (lambda (f name)
                           (let ((bytes (funcall f name)))
-                            (if (string= name "unkernel.cmdline") (concatenate '(vector (unsigned-byte 8)) bytes (map 'vector #'char-code " kw.isa=-aes")) bytes))))
+                            (if (string= name "unkernel.cmdline") (concatenate '(vector (unsigned-byte 8)) bytes (map 'vector #'char-code " kw.isa=-aes,-lse")) bytes))))
     (unwind-protect
          (with-test-machine (m :jit :direct)
            (let ((features (features m)))
-             (check "without AES, the others are" (and (not (member "aes" features :test #'string=)) (member "crc32" features :test #'string=))))
-           (check "and translated, and it is not" (and (not (logbitp +isa-aes+ (isa m))) (logbitp +isa-crc32+ (isa m)))))
+             (check "without AES and atomics, the others are" (and (not (intersection '("aes" "atomics") features :test #'string=)) (member "crc32" features :test #'string=))))
+           (check "and translated, and those are not" (and (not (logbitp +isa-aes+ (isa m))) (not (logbitp +isa-lse+ (isa m))) (logbitp +isa-crc32+ (isa m)))))
       (sb-int:unencapsulate 'custom-bytes 'without-aes))))
 
 (defun wasm-module (body)

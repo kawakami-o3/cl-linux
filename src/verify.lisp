@@ -7,7 +7,7 @@
 ;;;;    through their pointers there; and the guest's memory, in the page of a TLB entry (one for stores, for a store),
 ;;;;    at the address's offset in its page, once the entry's tag matched the pages of the access's first and last bytes.
 ;;;;    A processor that speculates past the match starts in a page some entry has, or in the empty entry's page 0, and
-;;;;    ends at most 63 bytes past it;
+;;;;    ends at most 63 bytes past it. Atomics' addresses are aligned besides: at others the host's may fault;
 ;;;;  - it goes nowhere but to its own words, the stubs, and through a link slot of its own;
 ;;;;  - what the guest can see (its registers, memory and flags, the pc a block leaves at) is made of what came from there,
 ;;;;    and of constants: never a host address;
@@ -31,6 +31,7 @@
 ;;; :set at, :tag at entry, :page at entry   the set's address, the tag of one of its four entries, its page
 ;;; :match at entry k     0 if the tag is that of t0 + k
 ;;; :checked at entry k   the page, once it was; :host at entry k: with t0's offset put in
+;;; :aligned at entry k   :host's, moved down to a multiple of k + 1
 ;;; :irq :irq-word :fp-flag :monitor :monitor-size   what the state's words of these names hold or point at
 ;;; :code at              the address of a word of the block
 ;;; :link                 what a link slot holds; its index is where a constant is
@@ -39,7 +40,7 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *value-kinds*
-    '(:unknown :guest :last :offset :index :fpcr :set :tag :page :match :checked :host :irq :irq-word :fp-flag :monitor
+    '(:unknown :guest :last :offset :index :fpcr :set :tag :page :match :checked :host :aligned :irq :irq-word :fp-flag :monitor
       :monitor-size :code :link))
   (defun kind-number (kind) (or (position kind *value-kinds*) (error "no kind of value: ~s" kind))))
 (defconstant +guest+ (kind-number :guest))
@@ -139,6 +140,10 @@
              (cond (v (unless (= size 3) (values :pair load (+ 2 size) t)))
                    ((= size 1) (when load (values :pair t 2 nil))) ; LDPSW
                    ((/= size 3) (values :pair load (if (= size 2) 3 2) nil)))))
+          ((/= (bits w 9 5) +t1+) nil)
+          ((and (is w #x3fa07c00 #x08a07c00) (feature-p +isa-lse+)) (values :compare-and-swap nil size nil))
+          ((and (is w #x3f200c00 #x38200000) (or (not (logbitp 15 w)) (= (bits w 14 12) 0)) (feature-p +isa-lse+)) ; LDADD ..., SWP
+           (values :atomic nil size nil))
           (t (structure-form w)))))
 
 ;;; By word of the block. Kept from one to the next, as **w** is: made anew for each they would bring the collector on
@@ -297,12 +302,17 @@
                   (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a pair at no address that was checked"))
                   (unless (or (= off 0) (and (not load) (not v) (= size 3) (= rt rt2 31))) (refuse i "a pair further on"))
                   (setf bytes (+ off (* 2 bytes)))))
-               (:structure
-                (unless (and (= (bits x 9 5) +t1+) (kind-p page :host)) (refuse i "a structure at no address that was checked"))))
+               ((:structure :atomic :compare-and-swap)
+                (unless (and (= (bits x 9 5) +t1+)
+                             (if (or (eq kind :structure) (= bytes 1)) (kind-p page :host) (kind-p page :aligned)))
+                  (refuse i "an access at no address that was checked, or aligned"))))
              (unless (eq (logbitp 0 (value-entry page)) (not load)) (refuse i "a TLB entry for another kind of access"))
              (unless (<= bytes (1+ (value-k page))) (refuse i "more bytes than were checked"))
              (when (and load (eq kind :pair) (= rt rt2)) (refuse i "a pair into one register"))
-             (unless v
+             (case kind
+               (:atomic (need-guest i (bits x 20 16)) (set-guest i rt))
+               (:compare-and-swap (need-guest i (bits x 20 16)) (need-guest i rt) (set-guest i (bits x 20 16))))
+             (unless (or v (member kind '(:atomic :compare-and-swap)))
                (dolist (g (if (eq kind :pair) (list rt rt2) (list rt)))
                  (if load (set-guest i g) (need-guest i g))))))
          (through-pointer (i x)
@@ -333,7 +343,11 @@
                   (into 3 (value :match :at (value-at v3) :entry (value-entry v3) :k (value-k v2))))
                  ((and (kind-p v1 :checked) (= x (logior #xb3402c00 (ash +t0+ 5) +t1+)))
                   (unless (eql (value-at v1) at) (refuse i "a page checked for another address"))
-                  (into 1 (value :host :at at :entry (value-entry v1) :k (value-k v1))))))))
+                  (into 1 (value :host :at at :entry (value-entry v1) :k (value-k v1))))
+                 ((and (kind-p v1 :host) (is x #xffc003ff (logior #x92400000 (ash +t1+ 5) +t1+)))
+                  (let ((scale (- 64 (bits x 21 16))))
+                    (unless (and (<= 1 scale 6) (= (bits x 15 10) (- 63 scale))) (refuse i "a host's address changed"))
+                    (into 1 (value :aligned :at (value-at v1) :entry (value-entry v1) :k (min (value-k v1) (1- (ash 1 scale)))))))))))
          (if-matched ()
            "The page's tag matched: it is checked. Which way it was in no longer matters"
            (let* ((match (aref cur 3)) (at (value-at match)) (entry (value-entry match)))
