@@ -31,10 +31,17 @@
 
 (defun function-size (i) (let ((f (func-of i))) (- (func-body-end f) (func-body-start f))))
 
-(defun write-function (i s)
-  "Write function i, translated, to the stream s."
+(defun translate-kernel-function (i)
+  "Function i of the kernel as a defun form, with the fix there is for it (fix.lisp), and the defuns of its pieces."
   (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
     (declare (ignore unsupported))
+    (let ((fix (cdr (assoc (gethash i *names*) (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal)) :test #'equal))))
+      (values (if fix (funcall fix form (lambda (name &rest arguments) `(,(func-name (kernel-function-index name)) ,@arguments))) form)
+              pieces))))
+
+(defun write-function (i s)
+  "Write function i, translated, to the stream s."
+  (multiple-value-bind (form pieces) (translate-kernel-function i)
     ;; Each a form of its own: the compiler lets go of one before the next
     (dolist (f (append pieces (list form)))
       (prin1 f s)
@@ -76,8 +83,7 @@
 
 (defun compile-in-memory (i)
   "Translate function i and define it, without a file."
-  (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
-    (declare (ignore unsupported))
+  (multiple-value-bind (form pieces) (translate-kernel-function i)
     (let ((*package* (find-package :cl-linux.kernel)) (sb-ext:*evaluator-mode* :compile)
           (sb-c::*constraint-propagate* (<= (function-size i) *cp-limit*))
           (*error-output* (make-broadcast-stream)) (*standard-output* (make-broadcast-stream)))
@@ -996,8 +1002,8 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "4"
-  "Bump when the translator's output changes. It is part of the cache's location, so stale caches are not used.")
+(defparameter *translator-version* "5"
+  "Bump when the translator's output, or a fix (fix.lisp), changes. It is part of the cache's location, so stale caches are not used.")
 
 (defun default-wasm ()
   "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable, unless load-kernel has made one this program's."

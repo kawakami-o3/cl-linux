@@ -12,7 +12,7 @@
                (:file "wasm")
                (:file "state")
                (:file "rt")
-               (:file "translate")
+               (:file "translate") (:file "fix")
                (:file "vsock")
                (:file "kernel-state")
                (:file "host")

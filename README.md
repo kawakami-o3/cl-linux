@@ -51,7 +51,8 @@ Not yet: host directories on Linux hosts.
 ## Requirements
 
 - SBCL (tested with 2.6). Other implementations are not supported.
-- The kernel: unkernel's `unkernel-up.wasm`, the one go-linux uses. It is not in this repository. Point the
+- The kernel: unkernel's `unkernel-up.wasm` of release v0.3.0-261207-8a09fc1, the one go-linux v0.2.0 uses. Faults of its mounted
+  directories are [corrected](docs/development.md#how-it-fits-together) for that one alone. It is not in this repository. Point the
   environment variable `UNKERNEL_WASM` at it.
 - For `machine-copy-to` / `machine-copy-from`, host programs and `machine-fs`: go-linux's guest program `internal/hostprog/guest.linux-arm64`. Point
   the environment variable `GO_LINUX_GUEST_END` at it.

@@ -627,6 +627,53 @@
         (sh m "dd if=/dev/urandom of=/tmp/big bs=1024 count=3000 2>/dev/null && cp /tmp/big /mnt/host/big && cmp /tmp/big /mnt/host/big")
         (check "the large file on the host" (= (sb-posix:stat-size (sb-posix:stat (format nil "~a/big" root))) (* 3000 1024)))))))
 
+(deftest test-appends-to-a-mounted-file "mount"
+  ;; Faults of the kernel, corrected in src/fix.lisp. They need a file of more than a page that ends within one.
+  (let ((root (temp-dir "append")))
+    (with-test-host-dir (d root)
+      (with-test-machine (m :mounts (list (make-mount :path "/h" :fs d)))
+        (flet ((contents (append)
+                 (sh m (format nil "cd /h; rm -f f; head -c 5000 /dev/zero | tr '\\0' a > f; cat f > /dev/null; ~a; tr -d a < f | tr '\\0' 0" append))))
+          (check "what is appended is read at once" (string= (contents "echo one >> f") (nl "one")))
+          (check "by two writes of one open file" (string= (contents "{ echo one; cat f > /dev/null; echo two; } >> f") (nl "one" "two")))
+          (check "past the end of the last page"
+                 (string= (contents "dd if=/dev/zero bs=9000 count=1 2>/dev/null | tr '\\0' b > /tmp/b; dd if=/tmp/b bs=9000 2>/dev/null >> f")
+                          (make-string 9000 :initial-element #\b)))
+          (check "a file that was open for reading sees it"
+                 (string= (sh m "cd /h; rm -f f; head -c 5000 /dev/zero > f; (exec 4< f; cat <&4 > /dev/null; echo one >> f; cat <&4)") (nl "one")))
+          (check "a write that does not append" (string= (contents "printf bb | dd of=f bs=1 seek=4999 conv=notrunc 2>/dev/null") "bb")))
+        (check "programs that append at the same time keep each other's lines"
+               (string= (sh m "cd /h; for w in 1 2 3 4; do (i=0; while [ $i -lt 100 ]; do echo $w $i; i=$((i+1)); done >> log) & done; wait
+                               sort log | uniq | wc -l; wc -l < log")
+                        (nl "400" "400")))
+        ;; Each line opens the file anew, which looks at its attributes while the others write
+        (check "also if they open the file for each line"
+               (string= (sh m "cd /h; for w in 1 2 3 4; do (i=0; while [ $i -lt 400 ]; do echo $w $i >> log2; i=$((i+1)); done) & done; wait; sort log2 | uniq | wc -l")
+                        (nl "1600")))
+        (check "nobody who reads the file meanwhile gets zeros"
+               (string= (sh m "cd /h; head -c 5000 /dev/zero | tr '\\0' a > r
+                               for w in 1 2; do (while [ ! -e stop ]; do [ $(cat r | tr -dc '\\0' | wc -c) = 0 ] || echo seen >> zeros; done) & done
+                               i=0; bad=0; while [ $i -lt 150 ]; do echo one >> r; [ $(cat r | tr -dc '\\0' | wc -c) = 0 ] || bad=$((bad+1)); i=$((i+1)); done
+                               : > stop; wait; [ ! -e zeros ] || wc -l < zeros; echo $bad")
+                        (nl "0")))
+        (check "the host has them too" (= (count #\Newline (host-content (format nil "~a/log" root))) 400))))))
+
+(deftest test-a-mounted-file-grows-on-the-host "mount"
+  (let ((root (temp-dir "grow")))
+    (with-test-host-dir (d root)
+      (with-test-machine (m :mounts (list (make-mount :path "/h" :fs d)))
+        (loop for (size more) in '((5000 10) (4096 10) (100 9000) (5000 200000)) for name = (format nil "f~d-~d" size more)
+              do (host-file root name (make-string size :initial-element #\a))
+                 (sh m (format nil "cat /h/~a > /dev/null" name))
+                 (with-open-file (s (format nil "~a/~a" root name) :direction :output :if-exists :append)
+                   (write-string (make-string more :initial-element #\b) s)))
+        ;; The guest trusts what it knows of a file for a second
+        (sleep 1.3)
+        (loop for (size more) in '((5000 10) (4096 10) (100 9000) (5000 200000)) for name = (format nil "f~d-~d" size more)
+              do (check (format nil "a file of ~d bytes that grew by ~d" size more)
+                        (string= (sh m (format nil "tr -dc b < /h/~a | wc -c; wc -c < /h/~a" name name))
+                                 (nl (format nil "~d" more) (format nil "~d" (+ size more))))))))))
+
 (deftest test-host-dir-mount-keeps-the-guest-inside-the-directory "mount"
   (let* ((outside (temp-dir "outside"))
          (root (format nil "~a/shared" outside)))

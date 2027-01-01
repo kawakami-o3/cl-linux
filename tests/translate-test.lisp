@@ -342,6 +342,18 @@
                      (incf n)
                      (when (or (null pieces) (some #'unbound (cons form pieces))) (push (func-index f) bad))))
         (check (format nil "split, the ~d functions of more than 4,000 bytes bind what they read~@[ (not: ~a)~]" n bad) (null bad)))
+      ;; The fixes (fix.lisp): each finds its places, and binds what it reads
+      (load-module (default-wasm))
+      (let ((fixes (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal))))
+        (if fixes
+            (loop for (name) in fixes for i = (kernel-function-index name)
+                  do (let ((form (translate-kernel-function i)))
+                       (check (format nil "the fix of ~a" name)
+                              (and (null (unbound form)) (not (equal form (translate-function m (func-of i))))))))
+            (format t "~&skip the fixes: there are none for this kernel~%"))
+        (when fixes
+          (let ((cl-linux.kernel::*fixes* '()) (i (kernel-function-index (first (first fixes)))))
+            (check "another kernel's functions are left alone" (equal (translate-kernel-function i) (translate-function m (func-of i)))))))
       (check (format nil "their statements stay as they were, in order~@[ (not: ~a)~]" moved) (null moved))
       (check (format nil "all ~d functions of the kernel bind what they read~@[ (not: ~a)~]" n bad) (null bad))
       (format t "~&     temporaries left in the function-wide let: ~d~%" head))

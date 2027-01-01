@@ -697,7 +697,7 @@
 
 (defun kernel-function-index (name)
   (or (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i)
-      (error 'linux-error :message (format nil "linux: :jit :direct: the kernel has no ~a" name))))
+      (error 'linux-error :message (format nil "linux: the kernel has no function ~a" name))))
 
 (defconstant +state-area-bytes+ (+ +host-page+ +state-end+))
 
