@@ -39,7 +39,7 @@
    #:+o-rdonly+ #:+o-wronly+ #:+o-rdwr+ #:+o-create+ #:+o-excl+ #:+o-trunc+ #:+o-append+ #:+o-nonblock+
    #:+o-dsync+ #:+o-directory+ #:+o-nofollow+ #:+o-sync+
    #:machine-fs #:guest-fs #:guest-fs-stat #:guest-fs-lstat #:guest-fs-read-dir #:guest-fs-process
-   #:guest-fs-close
+   #:guest-fs-close #:guest-fs-sub
    #:machine-stopped-p #:machine-exec #:machine-command
    #:machine-copy-to #:machine-copy-from #:open-image-file #:image-file
    ;; Containers' images

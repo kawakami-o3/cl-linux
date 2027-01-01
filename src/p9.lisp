@@ -82,8 +82,8 @@
 ;;;
 ;;; Every path is absolute and clean: "/" is the root, no "." or ".." parts. A method never follows a symbolic
 ;;; link at the end of its path: the guest resolves links itself, inside its own tree. A failure is an errno
-;;; condition (p9-fail), answered to the guest as its number; any other error is answered as EIO. A file system
-;;; that cannot change answers EROFS from the changing methods.
+;;; condition (p9-fail) or has one as its cause, answered to the guest as its number (errno-of); any other error
+;;; is answered as EIO. A file system that cannot change answers EROFS from the changing methods.
 
 (defstruct (p9-attr (:conc-name pa-))
   "A file's attributes. Times are Unix times in nanoseconds; atime and ctime default to mtime when nil. A zero
@@ -555,10 +555,10 @@
          (when (>= (ss-open c) +p9-max-open-files+) (p9-fail :enfile))
          (let* ((path (p9-join (fid-path f) name))
                 (file (handler-case (p9-create fs path (logand mode #o7777))
-                        (errno (e)
+                        (error (e)
                           ;; The guest sends Tlcreate for a name it believes missing; if it exists now (the host made
                           ;; it meanwhile), an open that is not exclusive opens it, as on a local file system.
-                          (when (or (/= 0 (logand flags +open-exclusive+)) (/= (errno-number e) (errno-value :eexist)))
+                          (when (or (/= 0 (logand flags +open-exclusive+)) (/= (errno-of e) (errno-value :eexist)))
                             (error e))
                           (let ((a (p9-stat fs path)))
                             (case (pa-type a) (:dir (p9-fail :eisdir)) (:symlink (p9-fail :eexist))))
