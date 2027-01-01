@@ -100,16 +100,16 @@
   "The addresses name has on n."
   (sb-thread:with-mutex ((machine-network-lock n)) (mapcar #'peer-address (places-named n name))))
 
-(defun peer-end (p port)
+(defun peer-target (p port)
   "What a connection to port of the place p, which may be nil, leads to: a machine, a server of this process, or nothing. Under the lock."
   (cond ((null p) nil)
         ((peer-servers p) (find port (peer-servers p) :key #'network-server-port))
         (t (peer-machine p))))
 
 (defun member-at (n ip port)
-  "As peer-end, for the address ip of n."
+  "As peer-target, for the address ip of n."
   (sb-thread:with-mutex ((machine-network-lock n))
-    (let ((p (find ip (machine-network-peers n) :key #'peer-address))) (and p (peer-there-p p) (peer-end p port)))))
+    (let ((p (find ip (machine-network-peers n) :key #'peer-address))) (and p (peer-there-p p) (peer-target p port)))))
 
 (defun peer-range-p (net ip)
   "Whether ip is one of the network of machines that net's machine is on, if any, whether or not somebody has it."
@@ -247,7 +247,7 @@
                (p (or there (make-peer :network n :host-name host-name :name name :ready t)))
                (s (make-network-server :peer p :port port :function function)))
           (when (and there (null (peer-servers there))) (lerror "linux: ~a is the name of a machine of the network" name))
-          (when (peer-end there port) (lerror "linux: the network has a server at ~a:~d already" name port))
+          (when (peer-target there port) (lerror "linux: the network has a server at ~a:~d already" name port))
           ;; One assignment makes it known: a place without servers would be a machine's
           (cond (there (push s (peer-servers there)))
                 (t (setf (peer-servers p) (list s))
@@ -266,7 +266,8 @@
 
 (defun machine-network-dial (n network address &key timeout)
   "Connect this process to a member of the network of machines n, at address (\"name:port\"): a stream to read and write, to be closed
-   when done, or nothing else ends it. name is a machine's or server's own, or else an alias, which leads to the first of its machines.
+   when done, or nothing else ends it. To have a server of this process do all it was asked, read to the end first: closing makes its
+   next write fail, and is itself an error (connection-closed) if what was written did not all get there. name is a machine's or server's own, or else an alias, which leads to the first of its machines.
    A machine is reached at that port of its loopback interface, as its fellow machines reach it, and as machine-dial does, whose
    result, failures and timeout these are; network is \"tcp\" for a stream, or \"udp\" for datagrams (datagram-send, datagram-receive).
    To a server of this process (machine-network-serve) there is only \"tcp\", and nothing to wait for."
@@ -275,7 +276,7 @@
   (multiple-value-bind (name port) (split-member-address address)
     (let* ((name (read-peer-name name "name" 253)) (found nil)
            (x (sb-thread:with-mutex ((machine-network-lock n))
-                (let ((p (first (places-named n name)))) (setf found p) (peer-end p port)))))
+                (let ((p (first (places-named n name)))) (setf found p) (peer-target p port)))))
       (cond ((null found) (lerror "linux: the network has no member named ~a" name))
             ((typep x 'machine) (machine-dial x network (format nil "127.0.0.1:~d" port) :timeout timeout))
             ((string= network "udp") (lerror "linux: ~a is a server of this process, which takes tcp alone" name))

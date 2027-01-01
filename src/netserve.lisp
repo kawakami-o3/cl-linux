@@ -32,11 +32,9 @@
                  (return n)))))))
 
 (defmethod octet-sink-write ((s served-connection) buf start end)
-  (let* ((served (served-connection-served s)) (before (served-writing served)) (deadline (served-connection-write-deadline s)))
-    ;; Left in the middle, as by a timeout, it stays: what comes after must not look like all there is
-    (setf (served-writing served) t)
+  (let ((deadline (served-connection-write-deadline s)))
     ;; Not connection-closed, which is the guest's doing and not said: this is a mistake of the function's
-    (when (served-said served) (lerror "linux: a write to a connection whose sending side was closed"))
+    (when (served-said (served-connection-served s)) (lerror "linux: a write to a connection whose sending side was closed"))
     (unless (typep buf 'octets) (setf buf (coerce buf 'octets)))
     (loop while (< start end)
           do (when (past-p deadline) (error 'deadline-exceeded))
@@ -44,8 +42,7 @@
                (case n
                  (:again (await-socket s +pollout+ deadline))
                  (:failed (connection-gone s))
-                 (t (incf start n)))))
-    (setf (served-writing served) before)))
+                 (t (incf start n)))))))
 
 (defmethod octet-source-ready ((s served-connection))
   (let ((v (make-array 2 :element-type '(unsigned-byte 32) :initial-contents (list (served-connection-fd s) +pollin+))) (b (make-octets 1)))
@@ -62,7 +59,7 @@
 (defun decide-outcome (served outcome)
   "How the connection ended for the function: the first word counts."
   (unless (served-outcome served)
-    (setf (served-outcome served) (if (served-writing served) :failed outcome)))
+    (setf (served-outcome served) outcome))
   ;; Each time, also if it was decided before: that may have been interrupted here
   (when (and (served-said served) (served-tell served) (eq (served-outcome served) :failed)) (funcall (served-tell served)))
   nil)
@@ -70,11 +67,10 @@
 (defmethod guest-connection-close-write ((s served-connection))
   (os-check s)                          ; once it is closed, its fd may be another's
   (finish-output s)
-  (let ((served (served-connection-served s)))
-    (when (served-writing served) (lerror "linux: a write was left in the middle: what was sent is not all there was to say"))
-    (setf (served-said served) t)
-    ;; Each time: the one before may have been interrupted here
-    (c-call "shutdown" sb-alien:int (sb-alien:int (served-connection-fd s)) (sb-alien:int 1)))
+  (check-all-written s)
+  (setf (served-said (served-connection-served s)) t)
+  ;; Each time: the one before may have been interrupted here
+  (c-call "shutdown" sb-alien:int (sb-alien:int (served-connection-fd s)) (sb-alien:int 1))
   t)
 
 (defmethod guest-connection-set-timeout ((s served-connection) &key (read nil read-p) (write nil write-p))
@@ -85,7 +81,7 @@
   t)
 
 (defmethod octet-stream-release ((s served-connection) abort)
-  (decide-outcome (served-connection-served s) (if abort :failed :end))
+  (decide-outcome (served-connection-served s) (if (or abort (octet-stream-writing s)) :failed :end))
   ;; Not closed before the function has returned: another connection's socket could get the number
   (c-call "shutdown" sb-alien:int (sb-alien:int (served-connection-fd s)) (sb-alien:int 2)))
 

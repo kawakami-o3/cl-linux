@@ -452,6 +452,8 @@ A Lisp function can be a server on the network, and this process can connect to 
 - `machine-network-dial` also takes an alias, which leads to the first of its machines. It returns what `machine-dial` does for a machine, with `"udp"`
   too. To a server of this process there is only `"tcp"`, without a limit on how many.
 - Close what it returns. Otherwise the function at the other end may wait for ever, and keeps its thread.
+- Closing it makes the function's next write fail, and the function ends there. To have it do all it was asked, call `guest-connection-close-write`, and
+  read to the end before you close.
 - A server that is closed and opened again has another address, which programs that keep the old one for a minute do not know.
 
 Limits:

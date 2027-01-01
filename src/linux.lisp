@@ -171,13 +171,13 @@
                    (timed-wait (bpipe-q p) (bpipe-lock p) (bpipe-write-by p))
                    (let* ((n (min room (- end start)))
                           (cell (list (subseq data start (+ start n)))))
-                     ;; Whole, also if a timeout of the caller's interrupts it: the size would be wrong for ever
+                     ;; Whole, also if a timeout of the caller's interrupts it: the size would be wrong, or the reader not woken
                      (sb-sys:without-interrupts
                        (if (bpipe-tail p) (setf (cdr (bpipe-tail p)) cell) (setf (bpipe-chunks p) cell))
                        (setf (bpipe-tail p) cell)
-                       (incf (bpipe-size p) n))
-                     (incf start n)
-                     (sb-thread:condition-broadcast (bpipe-q p))))))
+                       (incf (bpipe-size p) n)
+                       (sb-thread:condition-broadcast (bpipe-q p)))
+                     (incf start n)))))
     (- end start)))
 
 (defun bpipe-read-some (p buf &optional (start 0) (end (length buf)))
@@ -199,8 +199,8 @@
                           (when (= (bpipe-head p) (length c))
                             (pop (bpipe-chunks p)) (setf (bpipe-head p) 0)
                             (unless (bpipe-chunks p) (setf (bpipe-tail p) nil)))))
-               (decf (bpipe-size p) got))
-             (sb-thread:condition-broadcast (bpipe-q p))
+               (decf (bpipe-size p) got)
+               (sb-thread:condition-broadcast (bpipe-q p)))
              got))
           ((bpipe-werr p) (error (bpipe-werr p)))
           (t 0))))
@@ -208,9 +208,10 @@
 (defun bpipe-set-deadline (p &key (read nil read-p) (write nil write-p))
   "Set the times (now-seconds values; nil means none) at which waiting to read or write gives up, also what waits already."
   (sb-thread:with-mutex ((bpipe-lock p))
-    (when read-p (setf (bpipe-read-by p) read))
-    (when write-p (setf (bpipe-write-by p) write))
-    (sb-thread:condition-broadcast (bpipe-q p))))
+    (sb-sys:without-interrupts
+      (when read-p (setf (bpipe-read-by p) read))
+      (when write-p (setf (bpipe-write-by p) write))
+      (sb-thread:condition-broadcast (bpipe-q p)))))
 
 (defun bpipe-ready (p)
   "As octet-source-ready, of p's reader."
@@ -230,14 +231,16 @@
   "Close the writer: after reading what was buffered, the reader gets the end (or the failure, if err is
    given)."
   (sb-thread:with-mutex ((bpipe-lock p))
-    (unless (bpipe-wclosed p) (setf (bpipe-wclosed p) t (bpipe-werr p) err))
-    (sb-thread:condition-broadcast (bpipe-q p))))
+    (sb-sys:without-interrupts
+      (unless (bpipe-wclosed p) (setf (bpipe-werr p) err (bpipe-wclosed p) t))
+      (sb-thread:condition-broadcast (bpipe-q p)))))
 
 (defun bpipe-close-read (p)
   "Close the reader: the writer (including one that is waiting) fails."
   (sb-thread:with-mutex ((bpipe-lock p))
-    (setf (bpipe-rclosed p) t (bpipe-chunks p) nil (bpipe-tail p) nil (bpipe-size p) 0)
-    (sb-thread:condition-broadcast (bpipe-q p))))
+    (sb-sys:without-interrupts
+      (setf (bpipe-rclosed p) t (bpipe-chunks p) nil (bpipe-tail p) nil (bpipe-size p) 0)
+      (sb-thread:condition-broadcast (bpipe-q p)))))
 
 ;;; ---- Byte buffer with a lock ----
 

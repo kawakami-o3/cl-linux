@@ -5,8 +5,7 @@
 (defclass local-connection (octet-stream)
   ((source :initarg :source :reader local-connection-source) ; a bpipe each
    (sink :initarg :sink :reader local-connection-sink)
-   (said :initform nil :accessor local-connection-said) ; this end has closed its sending side
-   (writing :initform nil :accessor local-connection-writing)) ; a write has begun, and did not end if it is not under way
+   (said :initform nil :accessor local-connection-said)) ; this end has closed its sending side
   (:documentation "One end of a connection inside this process: a bivalent stream (octet-stream)."))
 
 (defun local-pair ()
@@ -23,20 +22,16 @@
   (with-local-connection (s) (bpipe-read-some (local-connection-source s) buf start end)))
 
 (defmethod octet-sink-write ((s local-connection) buf start end)
-  (let ((before (local-connection-writing s)))
-    ;; Left in the middle, as by a timeout, it stays: what comes after must not look like all there is
-    (setf (local-connection-writing s) t)
-    (when (local-connection-said s) (lerror "linux: a write to a connection whose sending side was closed"))
-    (unless (typep buf 'octets) (setf buf (coerce buf 'octets)))
-    (with-local-connection (s) (bpipe-write (local-connection-sink s) buf start end))
-    (setf (local-connection-writing s) before)))
+  (when (local-connection-said s) (lerror "linux: a write to a connection whose sending side was closed"))
+  (unless (typep buf 'octets) (setf buf (coerce buf 'octets)))
+  (with-local-connection (s) (bpipe-write (local-connection-sink s) buf start end)))
 
 (defmethod octet-source-ready ((s local-connection)) (bpipe-ready (local-connection-source s)))
 
 (defmethod guest-connection-close-write ((s local-connection))
   (os-check s)
   (finish-output s)
-  (when (local-connection-writing s) (lerror "linux: a write was left in the middle: what was sent is not all there was to say"))
+  (check-all-written s)
   (setf (local-connection-said s) t)
   (bpipe-close-write (local-connection-sink s))
   t)
@@ -53,9 +48,14 @@
   ;; First: what is left to send might wait for the other end, and that for this one to read
   (bpipe-close-read (local-connection-source s)))
 
+(defmethod close :after ((s local-connection) &key abort)
+  (declare (ignore abort))
+  ;; Again: an earlier close may have been interrupted between its saying that s is closed and this, and nothing else would wake the other end
+  (octet-stream-release s t))
+
 (defmethod octet-stream-release ((s local-connection) abort)
   "The first word counts: what an earlier one said of the end of what was sent stays."
-  (bpipe-close-write (local-connection-sink s) (when (or abort (local-connection-writing s)) (make-condition 'closed-pipe)))
+  (bpipe-close-write (local-connection-sink s) (when (or abort (octet-stream-writing s)) (make-condition 'closed-pipe)))
   (bpipe-close-read (local-connection-source s)))
 
 (defun dial-function (f where count)

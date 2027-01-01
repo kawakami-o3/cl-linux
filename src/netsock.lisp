@@ -147,8 +147,7 @@
   (tell nil)                            ; called if it fails after that, as the network's thread then no longer looks at the socket
   (over nil)                            ; the connection has ended: :complete if all that the guest sent is in the pair, or :cut
   (gone nil)                            ; called then, with whether it is complete; set by who looks at over after that
-  (outcome nil)                         ; how it ended for the function: :end, if the guest has to get all it said, or :failed
-  (writing nil))                        ; a write of the function has begun, and did not end if it is not under way
+  (outcome nil))                        ; how it ended for the function: :end, if the guest has to get all it said, or :failed
 
 (defun link-close (l complete)
   "The connection has ended. Unless the remote has all that the guest sent, and knows that it is all, it gets a reset: it would
