@@ -4471,6 +4471,244 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
             (sh a (format nil "kill -CONT ~d" (process-pid (guest-fs-process fs))))
             (check "and the close returns when it goes on" (eq :closed (sb-thread:join-thread closing :timeout 30 :default :waits)))))))))
 
+;;; ---- network_test.go: networks of machines ----
+
+(defun found (m name)
+  "The addresses name has for m."
+  (remove "" (split-at #\Newline (output m (format nil "nslookup ~a | awk '/^Address/ && !/:53$/ {print $NF}' | sort" name))) :test #'string=))
+
+(defun told-by (m host &optional (port 7000)) (output m (format nil "echo from $(hostname) | nc -w 5 ~a ~d 2>/dev/null; true" host port)))
+
+(defun machine-conns (m) (hash-table-count (vsock-host-conns (ks-vsock (machine-state m)))))
+
+(deftest test-machines-of-a-network-reach-each-other-by-name "join"
+  (let ((n (make-machine-network)))
+    (with-machines (machines (list :join n :name "db") (list :join n :name "app"))
+      (destructuring-bind (db app) machines
+        (serve-in-guest db 7000) (serve-in-guest app 7000)
+        (loop for (from to want) in `((,app "db" "app") (,db "app" "db") (,app "app" "app") (,app "DB" "app") (,app "db." "app"))
+              do (check (format nil "to ~a from ~a" to want) (string= (told-by from to) (nl (format nil "guest heard: from ~a" want)))))
+        (check "a port nobody listens at is refused" (search "refused" (output app "wget -O- http://db:7001/ 2>&1; true")))
+        (check "a name that is no machine's" (string= (told-by app "other") ""))
+        (check "nor does it lead elsewhere" (string= (told-by app "93.184.216.34" 80) ""))
+        (with-test-machine (alone) (check "a machine that is not on it finds none" (string= (told-by alone "db") "")))
+        (machine-close db)
+        (check "one that was closed has left" (and (null (found app "db")) (string= (told-by app "db") "")))
+        (with-test-machine (again :join n :name "db")
+          (serve-in-guest again 7000)
+          (check "and another can take its name" (string= (told-by app "db") (nl "guest heard: from app")))
+          (machine-close db)
+          (check "which it keeps when the first is closed again" (= 1 (length (found app "db")))))))
+    (check "all have left" (null (machine-network-peers n)))))
+
+(deftest test-aliases-name-machines-of-a-network "join"
+  (let ((n (make-machine-network)))
+    (with-machines (machines (list :join n :name "web-1" :aliases '("web" "my_web.local")))
+      (with-machines (more (list :join n :name "web-2" :aliases '("web" "app")) (list :join n :name "app"))
+        (destructuring-bind (first second app) (append machines more)
+          (serve-in-guest first 7000)
+          (let* ((one (found app "web-1")) (two (found app "web-2")) (both (sort (append one two) #'string<)))
+            (check "their own names" (and (= 1 (length one)) (= 1 (length two))))
+            (check "the alias the two share" (equal (found app "web") both))
+            (check "an alias of one" (equal (found app "MY_WEB.local") one))
+            (check "a machine's name comes before another's alias" (let ((a (found app "app"))) (and (= 1 (length a)) (not (equal a two)))))
+            (check "a connection by an alias" (string= (told-by app "my_web.local") (nl "guest heard: from app")))
+            (machine-network-disconnect n first)
+            (check "off the network, it is found by none of its names" (and (equal (found app "web") two) (null (found app "web-1")) (null (found app "my_web.local"))))
+            (check "nor at its address" (string= (told-by app (first one)) ""))
+            (serve-in-guest app 7000)
+            (check "but it finds the others" (string= (told-by first "app") (nl "guest heard: from web-1")))
+            (machine-network-connect n first)
+            (check "and back on it" (equal (found app "web-1") one))
+            (with-test-machine (none) (check "one that is not on the network" (typep (failure (machine-network-disconnect n none)) 'linux-error)))
+            (with-test-machine (later :join n :name "later" :aliases '("web") :disconnected t)
+              (check "one that joins disconnected" (and (null (found app "later")) (= 2 (length (found app "web")))))
+              (machine-network-connect n later)
+              (check "until it is connected" (= 3 (length (found app "web")))))
+            (machine-close first)
+            (check "an alias leaves with its machine" (equal (found app "web") two))
+            (machine-close second)
+            (check "and with the last one" (null (found app "web")))))))))
+
+(deftest test-names-of-a-network "join"
+  ;; TestNamesOfANetworkAreDockers, TestNetworkNamesAreValidatedBeforeBoot
+  (let ((n (make-machine-network)))
+    (dolist (name '("my_app-db-1" "db.local"))
+      (with-test-machine (m :join n :name name)
+        (check (format nil "a machine named ~a" name) (string= (output m (format nil "hostname; nslookup ~a > /dev/null && echo found" name)) (nl name "found")))))
+    (with-test-machine (m :join n :name "taken")
+      (let ((threads (length (running-kernels))))
+        (loop for (what . args) in `(("a name that is taken" :join ,n :name "Taken") ("no name" :join ,n) ("a name with a space" :join ,n :name "a b")
+                                     ("a long name" :join ,n :name ,(make-string 64 :initial-element #\a)) ("a name that starts odd" :join ,n :name "-a")
+                                     ("a name without a network" :name "lonely") ("an alias with a space" :join ,n :name "spaced" :aliases ("a b"))
+                                     ("an empty alias" :join ,n :name "empty" :aliases ("")) ("aliases without a network" :aliases ("lonely"))
+                                     ("disconnected from no network" :disconnected t) ("rules in place of a network" :join ,(make-network) :name "a")
+                                     ("a name that is a number" :join ,n :name "10"))
+              do (check (format nil "~a is refused" what) (typep (failure (apply #'new-machine args)) 'linux-error)))
+        (check "none was started, and no name is taken" (and (= threads (length (running-kernels))) (= 1 (length (machine-network-peers n)))))))
+    (check "a machine that cannot start has left"
+           (and (typep (failure (boot-machine :join n :name "a" :image "/no/such/image")) 'linux-error)
+                (typep (failure (boot-machine :join n :name "a" :mounts (list (make-mount :path "/m" :fs (make-instance 'standard-object))))) 'error)
+                (null (machine-network-peers n))))))
+
+(deftest test-a-network-of-machines-and-the-rules "join"
+  ;; TestMachineOnANetworkReachesNoAddressOfTheRangeWithoutAMember, and that the rules say nothing of the machines
+  (let* ((n (make-machine-network)) (asked nil) (lock (sb-thread:make-mutex))
+         (rules (make-network :hosts '(("service.test" "192.0.2.1")) :private t
+                                  :allow (lambda (d) (sb-thread:with-mutex (lock) (push (connection-string d) asked)) t)
+                                  :connect (lambda (d) (sb-thread:with-mutex (lock) (push (connection-string d) asked)) (lambda (s) (write-line "outside" s))))))
+    (with-machines (machines (list :join n :name "box" :network rules) (list :join n :name "other"))
+      (let ((box (first machines)))
+        (serve-in-guest (second machines) 7000)
+        (check "a machine is reached" (string= (told-by box "other") (nl "guest heard: from box")))
+        (check "an address nobody has is not" (string= (told-by box "198.18.255.254" 80) ""))
+        (check "nor by datagrams, and at once" (let ((start (now-seconds))) (output box "echo x | nc -u -w 20 198.18.0.2 7000; true") (< (- (now-seconds) start) 10)))
+        (check "and nobody was asked" (null asked))
+        (check "what is outside goes as the rules say" (string= (told-by box "service.test" 80) (nl "outside")))
+        (check (format nil "which were asked: ~s" asked) (= 3 (length asked)))))))
+
+(defmacro with-carried ((list) &body body)
+  "Run body with list the vsock connections that carried one between machines meanwhile."
+  (let ((lock (gensym "LOCK")))
+    `(let ((,list nil) (,lock (sb-thread:make-mutex)))
+       (sb-int:encapsulate 'carry-to-machine 'test (lambda (f s served v tell) (sb-thread:with-mutex (,lock) (push v ,list)) (funcall f s served v tell)))
+       (unwind-protect (progn ,@body) (sb-int:unencapsulate 'carry-to-machine 'test)))))
+
+(deftest test-connections-between-machines "join"
+  (with-carried (carried)
+    (let ((n (make-machine-network)) (fds (count-fds)))
+      (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+        (destructuring-bind (a b) machines
+          ;; The first connections start the guest's end that takes them
+          ;; A server each: one nc has next to no room for connections that wait for it
+          (sh a "for i in $(seq 40); do nc -lk -p $((7100+i)) -e sh -c 'read l; echo \"heard $l\"' & done")
+          (machine-wait-for a "tcp" "127.0.0.1:7140" :timeout 30)
+          (output a "killall forward")
+          (check "40 at once" (string= (output b "for i in $(seq 40); do (echo $i | nc a $((7100+i)) > /tmp/r$i) & done; wait; cat /tmp/r* | sort -u | wc -l; rm /tmp/r*") (nl "40")))
+          (sh a "seq 1000000 > /tmp/big; nc -lk -p 7001 -e sh -c 'exec 3<&0; md5sum <&3 >> /tmp/sums & cat /tmp/big; wait' &")
+          (machine-wait-for a "tcp" "127.0.0.1:7001" :timeout 30)
+          (sh a "sleep 0.5; : > /tmp/sums")
+          (check "much, both ways at the same time, and the one's end before the other's"
+                 (string= (output b "seq 900000 > /tmp/mine; nc a 7001 < /tmp/mine | md5sum") (output a "md5sum < /tmp/big")))
+          (check "it all got there" (wait-for 20 (lambda () (string= (output a "cat /tmp/sums") (output b "md5sum < /tmp/mine")))))
+          ;; A server that says what it has to at once, and reads what it gets only later
+          (sh a "nc -l -p 7002 -e sh -c 'echo early; exec >/dev/null; sleep 11; wc -c > /tmp/late' &")
+          (sh b "sleep 0.5; head -c 300000 /dev/zero | nc a 7002 > /tmp/early")
+          (check "what was sent to a slow reader gets there" (and (wait-for 30 (lambda () (string= (output a "cat /tmp/late 2>/dev/null; true") (nl "300000")))) (string= (output b "cat /tmp/early") (nl "early"))))
+          (flet ((quiet () (wait-for 20 (lambda () (and (zerop (net-carrying (machine-net b))) (zerop (network-connections b)))))))
+            (check "nothing is left of them" (quiet))
+            ;; That would be a reset, which a program that has all it wants does not notice
+            (check "no orderly end was taken for a break" (and (>= (length carried) 42) (notany #'vc-torn carried)))
+            (sh b "for i in $(seq 100); do echo $i | nc a 7101; done | wc -l")
+            (check "nor of a hundred more" (and (quiet) (>= (length carried) 142) (notany #'vc-torn carried)))
+            ;; The one's program dies
+            (sh a "nc -l -p 7003 -e sh -c 'cat > /dev/null; echo over > /tmp/over' &")
+            (sh b "sleep 0.5; (sleep 100 | nc a 7003) & sleep 1; killall -9 nc sleep")
+            (check "a server hears that its client was killed" (wait-for 20 (lambda () (string= (output a "cat /tmp/over 2>/dev/null; true") (nl "over")))))
+            (check "and nothing is left" (quiet)))))
+      (check "no fd is left" (wait-for 20 (lambda () (<= (count-fds) fds)))))))
+
+(defun broken-off (m host port)
+  "A program of m that reads from host's port; a function that waits for what it says at the end."
+  (let ((c (machine-command m "sh" "-c" (format nil "nc ~a ~d -e sh -c 'cat > /tmp/got; echo $? >&2' < /dev/null 2>&1; true" host port))) (out (make-obuf)))
+    (setf (cmd-stdout c) (obuf-sink out) (cmd-user c) "root")
+    (cmd-start c)
+    (values (lambda () (cmd-wait c :timeout 40) (obuf-string out)) c)))
+
+(defun ended-by (m script)
+  (let ((c (machine-command m "sh" "-c" script)))
+    (setf (cmd-user c) "root")
+    (failure (cmd-run c :timeout 60))
+    (check (format nil "~a ends the machine" script) (wait-for 30 (lambda () (machine-stopped-p m))))))
+
+(deftest test-a-machine-ends-amid-connections-to-another "join"
+  (let ((n (make-machine-network)) (fds (count-fds)))
+    (loop for (how end) in (list (list "machine-close" #'machine-close)
+                                 (list "power off" (lambda (m) (ended-by m "poweroff -f")))
+                                 (list "panic" (lambda (m) (ended-by m "echo c > /proc/sysrq-trigger")))
+                                 (list "its guest's end is killed" (lambda (m) (output m "killall -9 forward"))))
+          do (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+               (destructuring-bind (a b) machines
+                 (sh a "nc -l -p 7000 -e sh -c 'echo part; sleep 1000' & sleep 0.5")
+                 (let ((said (broken-off b "a" 7000)))
+                   (check (format nil "~a: what came before got there" how) (wait-for 20 (lambda () (string= (output b "cat /tmp/got 2>/dev/null; true") (nl "part")))))
+                   (funcall end a)
+                   (let ((s (funcall said))) (check (format nil "~a: the other sees it break off: ~s" how s) (search "reset" s)))
+                   (check (format nil "~a: and goes on" how) (string= (output b "echo on") (nl "on")))
+                   (check (format nil "~a: nothing is left" how) (wait-for 20 (lambda () (zerop (net-carrying (machine-net b))))))))))
+    ;; The other has said all when it ends, and this one only waits
+    (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+      (destructuring-bind (a b) machines
+        (sh a "nc -l -p 7000 -e echo part & sleep 0.5")
+        (sh b "(sleep 1000 | nc a 7000 > /tmp/got 2> /dev/null &) ; sleep 1")
+        (check "one way has ended, and the other goes on" (and (string= (output b "cat /tmp/got") (nl "part")) (= 1 (net-carrying (machine-net b)))))
+        (machine-close a)
+        (check "it is let go as the machine ends" (wait-for 20 (lambda () (and (zerop (net-carrying (machine-net b))) (zerop (network-connections b))))))))
+    ;; The one that connected ends, having said all, while the other says nothing and takes nothing
+    (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+      (destructuring-bind (a b) machines
+        (sh a "nc -l -p 7000 -e sleep 1000 & nc -l -p 7001 -e sleep 1000 & sleep 0.5")
+        (sh b "(echo all | nc a 7000 & head -c 3000000 /dev/zero | nc a 7001 &) > /dev/null 2>&1; sleep 1")
+        (let ((net (machine-net b)) (before (machine-conns a)))
+          (check "two connections" (= 2 (net-carrying net)))
+          (machine-close b)
+          (check "the one that waits for an answer is let go" (wait-for 20 (lambda () (zerop (net-carrying net)))))
+          (check "on the other machine too" (wait-for 20 (lambda () (<= (machine-conns a) (- before 2))))))))
+    (check "no fd is left" (wait-for 20 (lambda () (<= (count-fds) fds))))))
+
+(deftest test-a-connection-to-a-machine-that-takes-its-time "join"
+  (let ((n (make-machine-network)) (asked (sb-thread:make-semaphore)) (gate (sb-thread:make-semaphore)))
+    (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+      (destructuring-bind (a b) machines
+        (serve-in-guest a 7000)
+        (check "once" (string= (told-by b "a") (nl "guest heard: from b")))
+        (sb-int:encapsulate 'machine-dial 'test (lambda (f &rest args) (sb-thread:signal-semaphore asked) (sb-thread:wait-on-semaphore gate) (apply f args)))
+        (unwind-protect
+             (let ((net (machine-net b)) (before (machine-conns a)))
+               (sh b "(nc a 7000 > /dev/null 2>&1 &); sleep 0.3; killall -9 nc")
+               (check "its program gave up meanwhile" (sb-thread:wait-on-semaphore asked :timeout 10))
+               (check "another name is answered meanwhile" (= 1 (length (found b "a"))))
+               (sb-thread:signal-semaphore gate)
+               (sh b "(nc a 7000 > /dev/null 2>&1 &); sleep 0.3")
+               (check "the machine ends meanwhile" (sb-thread:wait-on-semaphore asked :timeout 10))
+               (machine-close b)
+               (sb-thread:signal-semaphore gate 100)
+               (check "nothing is left of either" (wait-for 20 (lambda () (and (zerop (net-carrying net)) (<= (machine-conns a) before))))))
+          (sb-int:unencapsulate 'machine-dial 'test)))))
+  (let ((n (make-machine-network)))
+    (with-test-machine (b :join n :name "b")
+      (let ((a nil) (starting (sb-thread:make-thread (lambda () (boot-machine :join n :name "a")))))
+        (unwind-protect
+             (progn
+               ;; Found from its start on: a connection waits for it to boot, and is refused as nobody listens
+               (check "a machine that starts is found" (wait-for 30 (lambda () (found b "a"))))
+               (check "and refuses" (search "refused" (output b "wget -O- http://a:7000/ 2>&1; true"))))
+          (setf a (sb-thread:join-thread starting))
+          (machine-close a))))))
+
+(deftest test-a-restored-machine-joins-a-network "join"
+  (let ((n (make-machine-network)))
+    (with-test-machine (m :join n :name "first")
+      (serve-in-guest m 7000)
+      (let ((s (snapshot-in-the-end m)))
+        (unwind-protect
+             (let ((seen :none))
+               (sb-int:encapsulate 'name-machine 'test (lambda (f m deadline) (setf seen (named-addresses n "second")) (funcall f m deadline)))
+               (unwind-protect
+                    (with-restored-test-machine (r s :join n :name "second")
+                      (check "it is not found before it is ready" (null seen))
+                      (check "its name" (string= (output r "hostname") (nl "second")))
+                      (check "its server, found by the other" (string= (told-by m "second") (nl "guest heard: from first")))
+                      (check "and the other way" (string= (told-by r "first") (nl "guest heard: from second"))))
+                 (sb-int:unencapsulate 'name-machine 'test))
+               (check "a name that is taken" (typep (failure (restore-test-machine s :join n :name "first")) 'linux-error)))
+          (snapshot-close s))))
+    (with-test-machine (m)
+      (let ((s (snapshot-in-the-end m)))
+        (unwind-protect (check "one without a network cannot join" (typep (failure (restore-test-machine s :join n :name "third")) 'linux-error))
+          (snapshot-close s))))
+    (check "all have left" (null (machine-network-peers n)))))
+
 (deftest test-jits-of-several-machines "jit"
   (let ((dir (format nil "~a/" (temp-dir "jits"))))
     (setf *jit-cache-dir* dir)

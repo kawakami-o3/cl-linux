@@ -248,23 +248,24 @@
                         (floor (snapshot-clock s) (floor 1000000000 internal-time-units-per-second)))))
 
 (defun restore-machine (snapshot &key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes mounts programs
-                                   max-host-programs network console (wasm (default-wasm)) cache jit)
+                                   max-host-programs network join name aliases disconnected console (wasm (default-wasm)) cache jit)
   "Start a machine that goes on from where snapshot was taken, in a fraction of the time a boot takes. Any number of machines
    can be restored from a snapshot, and run at the same time, also with the saved one. The options are new-machine's, and
    none is taken over from the saved machine: image has to be the one it had (its size and first 64 KiB are compared); memory-bytes can be left out; network can be given only if it had one, and
    without it nothing is reached; jit need not be the same. With mounts or programs, or if the saved machine had some, or on a container's image, this waits
    for the guest to take the saved machine's away and to have these. A host program that ran when the snapshot was taken ends with
-   exit code 126 here."
+   exit code 126 here. join, too, can be given only if the saved machine had a network, and this waits with it; the others find the
+   machine once this returns. The files of a container's image that hold its name keep the saved one."
   (check-type snapshot snapshot)
-  (let ((network (as-network network)) (mounts (resolve-mounts mounts)) (programs (resolve-programs programs)) (m nil))
-    (when (and network (not (snapshot-network snapshot)))
+  (let ((network (as-network network)) (peer (read-join join name aliases disconnected)) (mounts (resolve-mounts mounts)) (programs (resolve-programs programs)) (m nil))
+    (when (and (or network peer) (not (snapshot-network snapshot)))
       (lerror "linux: the snapshot is of a machine without a network: it cannot be given one"))
     (with-snapshot-area (snapshot)
       (setf m (start-new-machine image env work-dir user (if (zerop memory-bytes) (snapshot-memory-bytes snapshot) memory-bytes)
                                  exec-timeout max-exec-output-bytes nil console wasm cache jit
                                  ;; The guest has the device: what it sends has to be refused, not lost
                                  (or network (and (snapshot-network snapshot) (make-network :allow nil)))
-                                 snapshot)))
+                                 peer snapshot)))
     (preparing-machine (m)
       (let ((deadline (deadline-from +prepare-timeout+)) (old (snapshot-programs snapshot)))
         ;; An image's programs need it, and the one that was saved can be of another version
@@ -276,4 +277,7 @@
           (mount-all m mounts deadline)
           (remove-programs m old programs deadline))
         (when (and old (null programs) (null (machine-image-config m))) (remove-guest-end m deadline))
-        (install-programs m programs max-host-programs deadline)))))
+        (install-programs m programs max-host-programs deadline)
+        (name-machine m deadline)
+        ;; Not before: a connection to it starts the guest's end, which was taken away above
+        (when peer (peer-found peer))))))

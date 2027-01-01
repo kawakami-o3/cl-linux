@@ -1,6 +1,7 @@
 ;;;; The DNS server the guest sees at 10.0.2.3 (and .2): it answers questions for the IPv4 addresses of a name, with what the
 ;;;; host's resolver says, or the network's own table (make-network's hosts), if the network's rules allow the name (go-linux's
 ;;;; netstack dnsQuery and egress Lookup). A name they do not allow does not exist for the guest, and is not asked of the host.
+;;;; The names of fellow machines (netjoin.lisp) come before all that.
 ;;;; All here runs on the network's thread, except what it gives to net-ask-pool.
 (in-package :cl-linux)
 
@@ -72,10 +73,12 @@
   "Take the guest's DNS message in f's bytes start..end; the frames that answer it at once."
   (multiple-value-bind (name type class question-end) (read-question f start end)
     (when question-end
-      (let ((q (make-question :octets (subseq f start question-end) :from from :from-port from-port :to to
+      (let ((peers (and name (net-peer net) (named-addresses (peer-network (net-peer net)) name)))
+            (q (make-question :octets (subseq f start question-end) :from from :from-port from-port :to to
                               :deadline (+ (now-seconds) +lookup-timeout+))))
         (cond ((not (and (= type 1) (= class 1))) (answer-frames net q 0)) ; no records of other types
               ((null name) (answer-frames net q +dns-no-such-name+))
+              (peers (answer-frames net q 0 (subseq peers 0 (min (length peers) (answer-room q)))))
               ((gethash name (net-lookups net)) (add-question (gethash name (net-lookups net)) q))
               (t (let ((d (make-destination :names (list name))) (l (make-lookup :name name :questions (list q))))
                    (ecase (network-verdict (net-rules net) d nil)

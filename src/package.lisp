@@ -8,6 +8,7 @@
   (:shadow #:import)
   (:export
    ;; Machine
+   #:make-machine-network #:machine-network #:machine-network-connect #:machine-network-disconnect
    #:new-machine #:machine-close #:machine-jit-stats
    #:machine-snapshot #:restore-machine #:snapshot #:snapshot-close #:snapshot-memory-bytes #:snapshot-blocked
    #:snapshot-blocked-task #:with-snapshot #:with-restored-machine #:write-snapshot #:read-snapshot #:with-snapshot-file

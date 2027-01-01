@@ -37,7 +37,7 @@
                (:file "hostfs") (:file "hostprog")
                (:file "container")
                (:file "connect")
-               (:file "netserve")
+               (:file "netserve") (:file "netjoin")
                (:file "snapshot") (:file "snapfile")
                (:file "erofs") (:file "rootfs") (:file "imagefile")
                (:file "api")
