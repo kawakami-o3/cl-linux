@@ -146,20 +146,7 @@
            (values :atomic nil size nil))
           (t (structure-form w)))))
 
-;;; By word of the block. Kept from one to the next, as **w** is: made anew for each they would bring the collector on
-(declaim (type (simple-array fixnum (8192)) **next** **other** **given-at** **order**) (type (simple-vector 8192) **fp-at**)
-         (type (simple-array fixnum (65536)) **values-at**) (type (simple-array bit (8192)) **come-to** **done**))
-(sb-ext:defglobal **next** (make-array 8192 :element-type 'fixnum))   ; where it goes: on, or -1
-(sb-ext:defglobal **other** (make-array 8192 :element-type 'fixnum))  ; and by a branch, or -1
-(sb-ext:defglobal **values-at** (make-array 65536 :element-type 'fixnum)) ; what t0 to t3 hold before it, and the constants
-(sb-ext:defglobal **fp-at** (make-array 8192 :initial-element nil))   ; :own, the host's own FPCR is there; :guest, the guest's
-;; The most of the charge that was given back; -1: straight from the test of the charge; -2: no path came there yet
-(sb-ext:defglobal **given-at** (make-array 8192 :element-type 'fixnum))
-(sb-ext:defglobal **order** (make-array 8192 :element-type 'fixnum)) ; the words that are reached, each before those it goes to
-(sb-ext:defglobal **come-to** (make-array 8192 :element-type 'bit))
-(sb-ext:defglobal **done** (make-array 8192 :element-type 'bit))
-
-(defun verify-block (n &optional (count **pos**))
+(defun/d verify-block (n &optional (count **pos**))
   "nil if the first count words of **w**, a block of n instructions to run at word **at** of the code area, are as the
    head of this file says; else (word reason)."
   (declare (type (integer 0 64) n) (type (integer 0 8192) count))

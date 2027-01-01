@@ -3,7 +3,7 @@
 ;;;;
 ;;;; Go's context became a per-call :timeout (seconds; nil means no limit). Internally it is kept as an
 ;;;; absolute deadline (now-seconds). What the host keeps of a machine's kernel is in its state (kernel-state.lisp),
-;;;; but some is still global (the JITs'), so only one machine runs at a time.
+;;;; but not all yet knows of several (new-machine), so only one machine runs at a time.
 (in-package :cl-linux)
 
 ;;; ---- Failures ----
@@ -357,7 +357,7 @@
     ;; the module that this function may replace
     (ecase (kernel-busy-p)
       ((nil))
-      (:running (lerror "linux: another machine runs in this process (one at a time: some of its state is global)"))
+      (:running (lerror "linux: another machine runs in this process (one at a time)"))
       (:unwinding (lerror "linux: ~d kernel tasks of the previous machine are still running" (ks-busy-workers *last-booted*))))
     (retire-last)
     (let ((state (new-kernel-state)) (started nil))
@@ -411,8 +411,7 @@
 (defun end-kernel ()
   "Stop the kernel of the present state, if it runs, and give back what it held. With *machine-lock* held."
   (stop-machine)
-  ;; The JIT's state is of the kernel started last
-  (when (or (null *last-booted*) (eq (current-state) *last-booted*)) (stop-jit))
+  (stop-jit)
   ;; Wait until the kernel task lets go (so the next new-machine need not wait)
   ;; The memory goes back once no task can touch it (go-linux's Close does the same)
   (when (wait-workers-idle) (release-state)))
@@ -430,15 +429,15 @@
 (defun machine-stopped-p (m) (and (machine-result m) t))
 
 (defun machine-jit-stats (m)
-  "What kwemu's JIT did on machine m since it started, as a plist: :requests (modules kwemu handed over),
+  "What kwemu's JIT did on machine m since it started, also when it has stopped or is closed, as a plist: :requests (modules kwemu handed over),
    :compiled, :memo-hits (compiled before, by this or an earlier machine), :disk-hits (compiled by an earlier process, loaded
    from the cache), :installed, :stale (compiled after
    kwemu let the slot go), :refused (not of kwemu's form, or not compiled), :queue-full (refused: too many
    waiting), :frees, :compile-seconds and :pending. All
    zeros without :jit. With :jit :direct, others: :native and :kwemu (instructions run as machine code, and by kwemu),
    :blocks (translated), :refused (by the verifier), and more."
-  (unless (eq (machine-state m) *last-booted*) (lerror "linux: the machine is not the current one"))
-  (if *direct* (direct-stats) (jit-stats)))
+  (let ((direct (ks-direct (machine-state m))))
+    (cond ((consp direct) direct) (direct (direct-stats direct)) (t (with-state ((machine-state m)) (jit-stats))))))
 
 ;;; ---- Cmd ----
 

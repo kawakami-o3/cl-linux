@@ -12,8 +12,6 @@
 ;;;; kernel's own fasls (jit/<MD5>.fasl), for later processes; a core built from the cache holds them all.
 (in-package :cl-linux)
 
-(defvar *jit* nil "Whether the machine being started offers kwemu a JIT (new-machine's :jit)")
-
 (defvar *jit-threads* nil
   "How many modules are compiled at once (nil: from the processors and the free heap, at least 1 and at most 4)")
 (defvar *jit-cache* t "Whether compiled modules are kept on disk, under the kernel's cache (jit/)")
@@ -30,38 +28,44 @@
   "kw_host_jit_compile's answer for a module taken: blocks wait twice kwemu's threshold before they are compiled,
    as kwemu asks of a host whose compiles are slow (one step up is the most it takes)")
 
-;;; All the state below is under *jit-lock*, but for the table's slots, which kernel tasks read without it.
+;;; What all machines share: the compiled modules, the queue and the threads that compile. What is of one machine is in its state
+;;; (*jit*, *jit-open*, *jit-slots*, *jit-stats*). All of it is under *jit-lock*, but for the table's slots, which kernel tasks
+;;; read without it.
 (defvar *jit-lock* (sb-thread:make-mutex :name "jit"))
 (defvar *jit-ready* (sb-thread:make-waitqueue))
 (defvar *jit-queue* (make-array 0 :adjustable t :fill-pointer t) "Jobs waiting, oldest first")
 (defvar *jit-workers* 0 "Compiling threads running")
 (defvar *jit-compiling* 0 "Compiles running")
-(defvar *jit-limit* 1 "How many compiles may run at once, for the current boot")
+(defvar *jit-limit* 1 "How many compiles may run at once, as the last start of a machine set it")
 (defvar *jit-loaded* nil "Set by a module's fasl as it is loaded")
 (sb-ext:defglobal **jit-files** (list 0) "Counts the temporary files made, for their names")
-(defvar *jit-table* nil "The function table of the current boot: a job of another is never installed")
-(defvar *jit-slots* (make-hash-table) "Slot -> jit-slot")
 (defvar *jit-memo* (make-hash-table :test 'equal) "MD5 of a module -> its compiled f")
 (defvar *jit-memo-order* (make-array 0 :adjustable t :fill-pointer t) "The memo's keys, oldest first")
-(defvar *jit-stats* nil)
+(defvar *jit-machines* '() "The states of the machines with a JIT that run")
 (defvar *jit-saved-nursery* nil "bytes-consed-between-gcs before a machine with a JIT raised it, and what it set")
 
 (defstruct jit-slot
   stub        ; kwemu's stub function, compiled: what the slot holds when no module is installed
   (gen 0))    ; counts compiles and frees into it: a job of an older one is stale
 
-(defstruct (jit-job (:constructor make-jit-job (form key slot gen table)))
-  form key slot gen table)
+(defstruct (jit-job (:constructor make-jit-job (form key slot gen state)))
+  form key slot gen
+  (state nil :type kernel-state))       ; its machine's
 
 (defun jit-stat (name &optional (n 1))
-  (when *jit-stats* (incf (getf *jit-stats* name 0) n)))
+  "For the present state's machine."
+  (incf (getf *jit-stats* name 0) n))
 
 (defun stop-jit ()
-  "The machine has ended: the jobs waiting are void, and the garbage collector is as it was."
+  "The machine has ended: its jobs are void, and once none has a JIT, the garbage collector is as it was. Safe to call any number
+   of times."
   (sb-thread:with-mutex (*jit-lock*)
-    (setf *jit-table* nil)
-    (clear-jit-queue)
-    (when *jit-saved-nursery*
+    (let ((state (current-state)))
+      (setf *jit-open* nil)
+      (clrhash *jit-slots*)
+      (drop-jit-jobs state)
+      (setf *jit-machines* (remove state *jit-machines*)))
+    (when (and *jit-saved-nursery* (null *jit-machines*))
       (destructuring-bind (before . ours) *jit-saved-nursery*
         ;; Unless someone else has set it since
         (when (= (sb-ext:bytes-consed-between-gcs) ours)
@@ -70,24 +74,19 @@
           (setf (sb-alien:extern-alien "bytes_consed_between_gcs" sb-alien:unsigned-long) before)))
       (setf *jit-saved-nursery* nil))))
 
-(defun clear-jit-queue ()
-  "With *jit-lock* held. The jobs go, and with them what they hold (a table, a translated module)."
-  (fill *jit-queue* nil)
-  (setf (fill-pointer *jit-queue*) 0))
-
-(defun reset-jit ()
-  "Before every boot builds its table: no slot holds compiled code, and the jobs of the last boot are void."
-  (stop-jit)
-  (sb-thread:with-mutex (*jit-lock*)
-    (setf *jit-stats* (list :requests 0 :compiled 0 :memo-hits 0 :disk-hits 0 :installed 0 :stale 0 :refused 0
-                            :queue-full 0 :frees 0 :compile-seconds 0.0))
-    (clrhash *jit-slots*)))
+(defun drop-jit-jobs (state)
+  "With *jit-lock* held. The jobs of a machine go, and with them what they hold (its state, a translated module)."
+  (let ((kept (remove state *jit-queue* :key #'jit-job-state)))
+    (fill *jit-queue* nil)
+    (setf (fill-pointer *jit-queue*) (length kept))
+    (replace *jit-queue* kept)))
 
 (defun start-jit ()
   "Once the boot's table is built."
-  (sb-thread:with-mutex (*jit-lock*)
-    (setf *jit-table* cl-linux.kernel::**table**)
-    (when *jit*
+  (when *jit*
+    (sb-thread:with-mutex (*jit-lock*)
+      (setf *jit-open* t)
+      (push (current-state) *jit-machines*)
       (sweep-jit-cache)
       (setf *jit-limit*
             (or *jit-threads*
@@ -99,7 +98,8 @@
       (let ((want (min (expt 2 30) (floor (- (sb-ext:dynamic-space-size) (sb-kernel:dynamic-usage)) 4)))
             (now (sb-ext:bytes-consed-between-gcs)))
         (when (< now want)
-          (setf *jit-saved-nursery* (cons now want)
+          (setf *jit-saved-nursery* ;; Raised for another machine already, or since set by someone else
+                                          (cons (if (eql now (cdr *jit-saved-nursery*)) (car *jit-saved-nursery*) now) want)
                 (sb-ext:bytes-consed-between-gcs) want))))))
 
 (defun processors ()
@@ -312,7 +312,7 @@
   (sb-thread:with-mutex (*jit-lock*)
     (jit-stat :requests)
     (flet ((refuse () (jit-stat :refused) (return-from jit-host-compile -1)))
-      (unless (and *jit* *jit-table* (jit-slot-usable-p slot) (< 8 len 1048576)
+      (unless (and *jit-open* (jit-slot-usable-p slot) (< 8 len 1048576)
                    (guest-range-p (ldb (byte 32 0) ptr) len))
         (refuse))
       (let* ((bytes (let ((v (make-array len :element-type '(unsigned-byte 8))))
@@ -340,7 +340,7 @@
                 (t
                  ;; The slot's old code is another module's: the stub stands in until this one is compiled
                  (setf (svref cl-linux.kernel::**table** slot) (jit-slot-stub s))
-                 (vector-push-extend (make-jit-job form key slot gen *jit-table*) *jit-queue*)
+                 (vector-push-extend (make-jit-job form key slot gen (current-state)) *jit-queue*)
                  (ensure-jit-workers)
                  (sb-thread:condition-notify *jit-ready*))))
         +jit-slow+))))
@@ -358,8 +358,9 @@
 ;;; ---- The compiling threads ----
 
 (defun jit-job-current-p (job)
+  "In the job's state. None is once its machine has ended (stop-jit)."
   (let ((s (gethash (jit-job-slot job) *jit-slots*)))
-    (and s (eq (jit-job-table job) *jit-table*) (= (jit-job-gen job) (jit-slot-gen s)))))
+    (and *jit-open* s (= (jit-job-gen job) (jit-slot-gen s)))))
 
 (defun ensure-jit-workers ()
   "With *jit-lock* held. If the host has no more threads, those there are do the work, and with none the kernel goes on interpreting."
@@ -378,9 +379,10 @@
         (replace *jit-queue* *jit-queue* :start2 1)
         (setf (aref *jit-queue* (1- (fill-pointer *jit-queue*))) nil)
         (decf (fill-pointer *jit-queue*))
-        (if (jit-job-current-p job)
-            (progn (incf *jit-compiling*) (return job))
-            (jit-stat :stale))))))
+        (with-state ((jit-job-state job))
+          (if (jit-job-current-p job)
+              (progn (incf *jit-compiling*) (return job))
+              (jit-stat :stale)))))))
 
 (defun jit-worker-loop ()
   (unwind-protect
@@ -397,17 +399,18 @@
                ;; One that waits for a compile to end may go
                (sb-thread:condition-broadcast *jit-ready*)))
            (sb-thread:with-mutex (*jit-lock*)
-             (jit-stat :compile-seconds (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second)))
-             (cond ((null fn) (jit-stat :refused))
-                   (t (jit-stat :compiled)
-                      (memo-put (jit-job-key job) fn)
-                      (if (jit-job-current-p job)
-                          (progn (jit-stat :installed) (install-jit (jit-job-table job) (jit-job-slot job) fn))
-                          (jit-stat :stale)))))))
+             (with-state ((jit-job-state job))
+               (jit-stat :compile-seconds (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second)))
+               (cond ((null fn) (jit-stat :refused))
+                     (t (jit-stat :compiled)
+                        (memo-put (jit-job-key job) fn)
+                        (if (jit-job-current-p job)
+                            (progn (jit-stat :installed) (install-jit cl-linux.kernel::**table** (jit-job-slot job) fn))
+                            (jit-stat :stale))))))))
     ;; A thread that ends (it never should) is made again at the next compile
     (sb-thread:with-mutex (*jit-lock*) (decf *jit-workers*))))
 
 (defun jit-stats ()
-  "What kwemu's JIT did on the current boot (a plist)."
+  "What kwemu's JIT did for the machine of the present state (a plist)."
   (sb-thread:with-mutex (*jit-lock*)
-    (list* :pending (fill-pointer *jit-queue*) (copy-list *jit-stats*))))
+    (list* :pending (count (current-state) *jit-queue* :key #'jit-job-state) (copy-list *jit-stats*))))

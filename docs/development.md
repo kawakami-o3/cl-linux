@@ -10,7 +10,7 @@
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
 | `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`) |
 | `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
-| `src/a64.lisp` `verify.lisp` `direct.lisp` | `:jit :direct`: the translator to arm64 machine code, the check of what it wrote, and what runs it (go-linux's `internal/translate`) |
+| `src/direct-state.lisp` `a64.lisp` `verify.lisp` `direct.lisp` | `:jit :direct`: its state, the translator to arm64 machine code, the check of what it wrote, and what runs it (go-linux's `internal/translate`) |
 | `src/vsock.lisp` `session.lisp` | vsock and sessions (the same protocols as go-linux's `internal/vsock` and `internal/session`) |
 | `src/linux.lisp` `tar.lisp` | The public API, and tar |
 | `src/p9.lisp` `hostfs.lisp` | The 9P2000.L file server, host directories, `fs-*` file systems and mounts (go-linux's `internal/p9`, `internal/hostfs`, `mount.go`) |
@@ -51,7 +51,8 @@
   Only the kernel's own threads, and a machine's start and end, have it bound. All others find a state whose slots are not
   set, and an error: what they call takes the state from the machine, network or session it is given (`with-state`). So a
   thread that serves one machine can call another's functions, and a function that forgets whose state it needs fails when it reads
-  something of it (a write alone is not noticed: the tests look for those at their end).
+  something of it (a write alone is not noticed: the tests look for those at their end). The state of `:jit :direct` is another struct,
+  which the functions that replace some of the kernel's bind for each call; in a machine without it they call the kernel's.
 - **The host's side** talks to a program in the guest over vsock: programs, mounts (9P), host programs and connections all
   go through it, with go-linux's protocols.
 - **The guest's programs** are aarch64 code, which the kernel interprets, or a [JIT](jit.md) runs.

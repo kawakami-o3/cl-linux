@@ -68,7 +68,7 @@ Blocks of guest code are translated to arm64 machine code and run on the host's 
 
 ## Seeing what it did
 
-`machine-jit-stats` returns a plist, all zeros without a JIT. Its keys differ between the two:
+`machine-jit-stats` returns a plist, all zeros without a JIT, also for a machine that is closed. Its keys differ between the two:
 
 - `:jit t`: `:requests`, `:compiled`, `:pending`, `:compile-seconds`, how often an earlier compile was found
   (`:memo-hits`, `:disk-hits`), and others its docstring lists.

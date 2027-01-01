@@ -18,6 +18,7 @@
                (:file "host")
                (:file "net")
                (:file "jit")
+               (:file "direct-state")
                (:file "a64")
                (:file "verify")
                (:file "direct")

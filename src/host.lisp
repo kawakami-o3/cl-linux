@@ -1060,9 +1060,15 @@
 (defun release-state ()
   "Give back what the kernel held, unless one of its tasks still runs. Safe to call any number of times."
   (when (zerop *busy-workers*)
+    (stop-jit)
+    (unless (eq *made-in* *areas-process*)
+      ;; It came with a saved core: what lies at these addresses, and what has these numbers, is something else's now
+      (setf *disks* (vector) *mem-mapped* nil (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
+      (forget-direct-areas-of-state))
     ;; Left halfway (with-timeout), the reservation would be lost, or a disk's number closed again when it is another file's
     (sb-sys:without-interrupts
       (close-disks)
+      (release-direct)
       (release-memory))
     ;; Its user may keep the machine for long
     (setf *initrd* nil cl-linux.kernel::**table** (vector) *console* (make-broadcast-stream))
@@ -1094,8 +1100,6 @@
     (load-first-functions))
   (init-memory)
   (init-globals)
-  ;; Jobs of the JIT on the last boot's table must not reach this one's
-  (reset-jit)
   (init-table)
   (start-jit)
   (init-imports)
