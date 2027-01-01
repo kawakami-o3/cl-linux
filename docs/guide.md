@@ -582,7 +582,9 @@ there: much sooner than one that boots, and with whatever was set up already.
 - **The file holds all of the guest's memory, secrets included.** Only its user may read it. With a stream, or a copy, that is up to
   you.
 - **Read only files that you wrote or trust.** Damage such as a file cut short is found, but not changed memory, with which a
-  machine may never answer: a `:timeout` for its first program tells. One made on purpose could get out of the guest.
+  machine may never answer: a `:timeout` for its first program tells. Whoever makes one on purpose decides what the guest's kernel
+  does, also with the disks, directories and network that you give the machine. The kernel is meant to reach nothing else of the
+  host, but this has not been tested against one made to get out.
 - If the process is killed while it writes, a file `.cl-linux-*` is left in the directory: delete it.
 - The kernel has to be the same file as the saved machine's, and the image too, which the snapshot does not contain.
 

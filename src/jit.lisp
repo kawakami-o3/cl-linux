@@ -25,6 +25,7 @@
 (defconstant +jit-cap-available+ 1)
 (defconstant +jit-cap-memory32+ 2)
 (defconstant +jit-stub-slots+ 1024 "kwemu's slots: the last entries of the kernel's function table")
+(defconstant +jit-type+ (type-number (make-functype :params '(:i64 :i64 :i64 :i64) :results '(:i64))) "Of a module's function f")
 (defconstant +jit-slow+ 2
   "kw_host_jit_compile's answer for a module taken: blocks wait twice kwemu's threshold before they are compiled,
    as kwemu asks of a host whose compiles are slow (one step up is the most it takes)")
@@ -153,7 +154,7 @@
 (defun jit-module-form (bytes)
   "The function f of a module of kwemu's JIT as a lambda form, or nil if the module is not of the form kwemu
    makes (it imports the 32-bit env.memory only, and exports f of type (i64 i64 i64 i64) -> i64), or does not
-   translate to code that keeps to its memory."
+   translate to code that keeps to its memory. An error if it cannot be read, or has a function type without a number."
   (let* ((m (read-module-octets bytes))
          (imports (module-imports m))
          (funcs (module-funcs m))
@@ -166,8 +167,7 @@
                (= (length funcs) 1)
                export (eq (second export) :func) (eql (third export) (func-index (aref funcs 0))))
       (let ((ft (aref (module-types m) (func-type (aref funcs 0)))))
-        (when (and (equal (functype-params ft) '(:i64 :i64 :i64 :i64))
-                   (equal (functype-results ft) '(:i64)))
+        (when (= (type-number ft) +jit-type+)
           (multiple-value-bind (form unsupported)
               (let ((*split-bytes* nil)) (translate-function m (aref funcs 0))) ; one lambda, whatever its size
             (destructuring-bind (defun name args &rest body) form
@@ -279,8 +279,10 @@
 ;;; ---- The slots ----
 
 (defun jit-slot-usable-p (slot)
-  (let ((n (length cl-linux.kernel::**table**)))
-    (and (integerp slot) (<= (- n +jit-stub-slots+) slot (1- n)))))
+  "Whether slot, which the guest's kernel names, is one of kwemu's, for a function of the type jit-module-form asks for."
+  (let ((n (length cl-linux.kernel::**types**)))
+    (and (integerp slot) (<= (max 0 (- n +jit-stub-slots+)) slot (1- n))
+         (= (aref cl-linux.kernel::**types** slot) +jit-type+))))
 
 (defun jit-slot-stub-of (slot)
   "kwemu's stub for a slot that had no module yet. It is compiled now, so that the slot never holds the stub that compiles on its first

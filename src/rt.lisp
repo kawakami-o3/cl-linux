@@ -26,6 +26,7 @@
 
 (define-symbol-macro **mem** (k-mem %k))
 (define-symbol-macro **table** (k-table %k))
+(define-symbol-macro **types** (k-types %k))
 (define-symbol-macro **stop** (k-stop %k))
 (define-symbol-macro **mem-pages** (k-mem-pages %k))
 (define-symbol-macro **max-pages** (k-max-pages %k))
@@ -73,6 +74,21 @@
 (defmacro u64 (x) `(logand #xffffffffffffffff ,x))
 (defmacro b (x) `(if ,x 1 0))
 
+;;; ---- call_indirect ----
+;;; The index is the guest's. Without the checks, one past the table would have any word called, and a function of another
+;;; type could take 64 bits for an i32, and reach past the guest's memory with them.
+(declaim (ftype (function (t t) nil) bad-table-call) (notinline bad-table-call))
+(defun bad-table-call (i type)
+  (let ((types **types**))
+    (trap (cond ((>= i (length types)) (format nil "call_indirect past the table (~d)" i))
+                ((zerop (aref types i)) (format nil "call_indirect to an empty table slot (~d)" i))
+                (t (format nil "call_indirect to a function of another type (slot ~d has type ~d, not ~d)" i (aref types i) type))))))
+(defmacro table-function (i type)
+  "The function in slot i of the table, which has to be of this type (a type-number). Two reads, but a slot's type never changes."
+  `(let ((i (u32 ,i)) (types **types**))
+     (if (and (< i (length types)) (= (aref types i) ,type)) (svref **table** i) (bad-table-call i ,type))))
+
+;;; ---- Arithmetic ----
 (defmacro i32.add (a b) `(w32 (+ ,a ,b)))
 (defmacro i32.sub (a b) `(w32 (- ,a ,b)))
 (defmacro i32.mul (a b) `(w32 (* ,a ,b)))

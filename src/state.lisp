@@ -11,6 +11,9 @@
   (base 0 :type sb-ext:word)
   ;; The function table for call_indirect
   (table (vector) :type simple-vector)
+  ;; The type of the function in each of its slots (type-number), 0 for an empty one. It has the table's
+  ;; length and is never changed, as all machines share it: a slot gets other functions, but only of its type
+  (types (make-array 0 :element-type '(unsigned-byte 32)) :type (simple-array (unsigned-byte 32) (*)))
   ;; True once the machine stops (loop-check)
   (stop nil)
   ;; Of 64 KiB

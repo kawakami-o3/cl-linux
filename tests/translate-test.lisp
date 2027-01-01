@@ -26,12 +26,12 @@
 
 (defun wasm (body &key (locals 4) (results '(#x7e)))
   "A module that imports a 32-bit memory and has the function 0, (i64 i64 i64 i64) -> i64, with `locals' more i64
-   locals and then two f64, and the function 1, (i64) -> (i64 i64), to call."
+   locals and then two f64, and the function 1, (i64) -> (i64 i64), to call. Its type 2 is (i64 i64) -> i64."
   (flet ((section (id bytes) `(,id ,@(uleb (length bytes)) ,@bytes)))
     (let ((code `(2 ,locals #x7e 2 #x7c ,@body #x0b))
           (code1 '(0 #x20 0 #x20 0 #x0b)))
       (coerce `(0 #x61 #x73 #x6d 1 0 0 0
-                ,@(section 1 `(2 #x60 4 #x7e #x7e #x7e #x7e ,(length results) ,@results #x60 1 #x7e 2 #x7e #x7e))
+                ,@(section 1 `(3 #x60 4 #x7e #x7e #x7e #x7e ,(length results) ,@results #x60 1 #x7e 2 #x7e #x7e #x60 2 #x7e #x7e 1 #x7e))
                 ,@(section 2 '(1 3 #x65 #x6e #x76 6 #x6d #x65 #x6d #x6f #x72 #x79 2 0 1))
                 ,@(section 3 '(2 0 1))
                 ,@(section 6 '(2 #x7e 1 #x42 0 #x0b #x7f 1 #x41 0 #x0b)) ; the globals 0 (i64) and 1 (i32)
@@ -307,13 +307,43 @@
       (check "and nothing of the first one's" (and (eq cl-linux.kernel::*k* here) (equal (seen) ours) (= 16 cl-linux.kernel::**mem-pages**)))
       (check "nor does another thread, which has the first one"
              (equal ours (let ((cl-linux.kernel::*k* there)) (sb-thread:join-thread (sb-thread:make-thread #'seen))))))))
-(let ((there (cl-linux.kernel::make-k :table (vector (constantly 5)) :imports (vector (constantly 6)) :stop 7))
+(let ((there (cl-linux.kernel::make-k :table (vector (constantly 5)) :types (coerce '(7) '(vector (unsigned-byte 32))) :imports (vector (constantly 6)) :stop 7))
       ;; What a call by the table, a call of the host's and the check in a loop read
-      (f (compile nil (as-lambda (function-form 'f '() '() '() '((list (funcall (the function (svref cl-linux.kernel::**table** 0)))
+      (f (compile nil (as-lambda (function-form 'f '() '() '() '((list (funcall (the function (cl-linux.kernel::table-function 0 7)))
                                                                            (cl-linux.kernel::host-call 0) cl-linux.kernel::**stop**))
                                                 '() (lambda (body) `(progn ,@body)))))))
   (check "the function table, the host's functions and the end are a state's own"
          (equal (let ((cl-linux.kernel::*k* there)) (funcall f)) '(5 6 7))))
+;;; call_indirect
+(let ((seen (make-hash-table)) (n 0))
+  (labels ((walk (params left)
+             (dolist (results '(nil (:i32) (:i64) (:f32) (:f64)))
+               (incf n)
+               (setf (gethash (type-number (make-functype :params params :results results)) seen) t))
+             (when (plusp left) (dolist (vt '(:i32 :i64 :f32 :f64)) (walk (cons vt params) (1- left))))))
+    (walk '() 5))
+  (check "each function type has a number of its own, and none is 0" (and (= n (hash-table-count seen)) (not (gethash 0 seen)))))
+(check "one with 14 parameters has a number" (typep (type-number (make-functype :params (loop repeat 14 collect :f64) :results '(:f64))) '(unsigned-byte 32)))
+(check "a type that can have none is an error"
+       (loop for (params results) in '(((:v128) ()) ((:funcref) ()) (() (:externref)) (() (:i32 :i32)) ((:i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64 :i64) ()))
+             always (handler-case (progn (type-number (make-functype :params params :results results)) nil) (error () t))))
+(let* ((type (type-number (make-functype :params '(:i64 :i64) :results '(:i64))))
+       (add (lambda (a b) (+ a (* 10 b))))
+       ;; The words after the three are as if they were slots too: what the check of the range alone keeps out
+       (types (make-array 4 :element-type '(unsigned-byte 32) :initial-contents (list type 0 (1+ type) type)))
+       (there (cl-linux.kernel::make-k :table (vector add (constantly -1) (constantly -2) add)))
+       ;; f calls the function in the slot that its first argument names, with the next two
+       (f (compiled '(#x20 1 #x20 2 #x20 0 #xa7 #x11 2 0))))
+  (setf (cl-linux.kernel::k-types there) (sb-kernel:%shrink-vector types 3))
+  (flet ((result (slot)
+           (let ((cl-linux.kernel::*k* there))
+             (handler-case (funcall f slot 2 3 4) (cl-linux.kernel::wasm-trap (e) (cl-linux.kernel::trap-what e))))))
+    (check "call_indirect calls the function in the slot" (eql 32 (result 0)))
+    (check "an empty slot is a trap" (equal "call_indirect to an empty table slot (1)" (result 1)))
+    (check "a function of another type is" (eql 0 (search "call_indirect to a function of another type (slot 2" (princ-to-string (result 2)))))
+    (check "the slot after the last is, whatever is there" (equal "call_indirect past the table (3)" (result 3)))
+    (check "a negative index is one past the table" (equal "call_indirect past the table (4294967295)" (result -1)))
+    (check "only its low 32 bits count" (eql 32 (result (expt 2 32))))))
 (check "an offset of 32 bits is taken" (form-of '(#x41 0 #x29 3 #xff #xff #xff #xff #x0f)))
 (check "one of more is an error, of a load and of a store"
        (loop for body in '((#x41 0 #x29 3 #x80 #x80 #x80 #x80 #x10) (#x41 0 #x20 0 #x37 3 #x80 #x80 #x80 #x80 #x10 #x20 0))
