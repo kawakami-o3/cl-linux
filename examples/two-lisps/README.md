@@ -28,7 +28,7 @@ Modus connects to an address that no computer has: a Lisp function on the host a
 
 ## Running it
 
-It needs macOS on arm64, for `:jit :direct`, and 3 GB for the guest's memory. Modus
+It needs an arm64 computer, for `:jit :direct`, and 3 GB for the guest's memory. Modus
 ([MIT license](https://github.com/modus-lisp/modus)) is not in this repository:
 
 1. Have the kernel, as in [Requirements](../../README.md#requirements): `(cl-linux:fetch-parts)`, or set `UNKERNEL_WASM`.

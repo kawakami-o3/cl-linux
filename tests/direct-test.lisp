@@ -15,8 +15,8 @@
 (defun env-number (name default)
   (let ((v (sb-posix:getenv name))) (if (and v (string/= v "")) (parse-integer v) default)))
 
-#-(and arm64 darwin)
-(progn (format t "~&skip: :jit :direct is for macOS on arm64~%") (sb-ext:exit :code 0 :abort t))
+#-arm64
+(progn (format t "~&skip: :jit :direct is for arm64~%") (sb-ext:exit :code 0 :abort t))
 
 (use-new-state)
 (setf *ram-bytes* (* 128 1024 1024) *jit* nil)

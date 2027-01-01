@@ -12,7 +12,7 @@ faster. It is chosen per machine, and the guest's programs give the same results
 
 | | none (default) | `:jit t` | `:jit :direct` |
 |---|---|---|---|
-| Hosts | all | all | macOS on arm64 only; an error elsewhere |
+| Hosts | all | all | arm64 only, macOS or Linux; an error elsewhere |
 | How hot code runs | interpreted | compiled by SBCL's `compile` | as the host's machine code |
 | State | | stable | **experimental** |
 | After go-linux's | | `RegionJIT` | `BasicBlockJIT` |
@@ -20,7 +20,7 @@ faster. It is chosen per machine, and the guest's programs give the same results
 ## Which one
 
 - **None**: short commands, and whenever speed does not matter.
-- **`:jit :direct`**: on macOS on arm64, programs that compute for longer than a few hundredths of a second. It is the
+- **`:jit :direct`**: on arm64, programs that compute for longer than a few hundredths of a second. It is the
   fastest by far, from the first run on. It is also the newest: when something looks wrong, try without it.
 - **`:jit t`**: on other hosts, for a machine that runs the same programs many times over. The first runs, while it
   compiles, can take longer than without a JIT.
@@ -38,7 +38,8 @@ after four others, for `:jit t` once it had nothing left to compile.
 | `seq 1 20000 \| gzip \| gzip -d \| md5sum` | 0.34 | 0.58 | 0.25 | 0.03 | 0.02 |
 
 Booting took 0.05 s without a JIT, 0.19 s with `:jit t` and 0.14 s with `:jit :direct`. A command that does next to
-nothing (`true`) takes 1 to 2 ms with any.
+nothing (`true`) takes 1 to 2 ms with any. In a Linux container on such a Mac, no JIT was
+as fast, and `:direct` up to a third slower.
 
 ## `:jit t`
 
@@ -60,8 +61,8 @@ Blocks of guest code are translated to arm64 machine code and run on the host's 
   exclusives, atomics (`LDADD` and its like, `SWP`, `CAS`), the cache-zeroing instruction, and the cryptographic (AES,
   SHA, 64-bit `PMULL`) and CRC32 instructions that OpenSSL, for one, uses for TLS. Others (`CASP`, for one) go to
   kwemu one by one: programs that use them work, but run slower there.
-- Atomics, cryptographic and CRC32 instructions are translated if the kernel has them turned on and macOS says that the
-  Mac has them. If not, or with a kernel where it cannot be found out, they are kwemu's.
+- Atomics, cryptographic and CRC32 instructions are translated if the kernel has them turned on and the host's
+  operating system says that its processor has them. If not, or with a kernel where it cannot be found out, they are kwemu's.
 - Every load and store of the guest goes through a check of its address, and the machine code of each block is itself
   checked by a separate verifier (`src/verify.lisp`) before it can run. A block it refuses is left to kwemu.
 - Nothing is kept on disk; translating is quick.

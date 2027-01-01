@@ -73,8 +73,8 @@
 
 (defmacro deftest-direct (name &body body)
   "A test of :jit :direct."
-  #+(and arm64 darwin) `(deftest ,name "direct" ,@body)
-  #-(and arm64 darwin) `(deftest ,name "direct" (progn ',body (incf *skipped*) (format t "~&skip ~a: :jit :direct needs macOS on arm64~%" ',name))))
+  #+arm64 `(deftest ,name "direct" ,@body)
+  #-arm64 `(deftest ,name "direct" (progn ',body (incf *skipped*) (format t "~&skip ~a: :jit :direct needs arm64~%" ',name))))
 
 ;;; ---- signal_test.go ----
 
@@ -2776,7 +2776,8 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (flet ((say (host port text) (output m (format nil "echo ~a | nc -u -w 2 ~a ~d 2>&1; true" text host port))))
                  (check "there and back" (search "hello" (say "www.example.com" 7 "hello")))
                  (check "one flow for it" (= 1 (hash-table-count (net-flows (machine-net m)))))
-                 (check "as much as a datagram takes" (progn (output m "head -c 1472 /dev/zero | nc -u -w 1 93.184.216.34 7 | wc -c") (member 1472 sizes)))
+                 ;; In one write: nc sends what it reads at once
+                 (check "as much as a datagram takes" (progn (output m "dd if=/dev/zero bs=1472 count=1 2>/dev/null | nc -u -w 1 93.184.216.34 7 | wc -c") (member 1472 sizes)))
                  (check "nobody there: told at once" (let ((start (now-seconds))) (output m "echo x | nc -u -w 20 93.184.216.34 9; true") (< (- (now-seconds) start) 10)))
                  (let ((n (length sizes)))
                    (check "not allowed: told at once" (let ((start (now-seconds))) (output m "echo x | nc -u -w 20 93.184.216.35 7; true") (< (- (now-seconds) start) 10)))
@@ -4242,7 +4243,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 
 (defun jits ()
   "Those that work here."
-  (if (and (member :arm64 *features*) (member :darwin *features*)) '(nil t :direct) '(nil t)))
+  (if (member :arm64 *features*) '(nil t :direct) '(nil t)))
 
 (defun at-once (&rest functions)
   "Call the functions, each on a thread of its own, and return what they return, in their order; an error is returned too."

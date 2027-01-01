@@ -16,7 +16,6 @@ missing signals `cl-linux:part-missing`, whose restart `cl-linux:fetch-parts` fe
 - [The guest's network](#the-guests-network)
 - [A network of machines](#a-network-of-machines)
 - [Terminals and the console](#terminals-and-the-console)
-- [What is not there yet](#what-is-not-there-yet)
 
 ## Machines
 
@@ -593,7 +592,3 @@ there: much sooner than one that boots, and with whatever was set up already.
   host, but this has not been tested against one made to get out.
 - If the process is killed while it writes, a file `.cl-linux-*` is left in the directory: delete it.
 - The kernel has to be the same file as the saved machine's, and the image too, which the snapshot does not contain.
-
-## What is not there yet
-
-`:jit :direct` on Linux hosts.
