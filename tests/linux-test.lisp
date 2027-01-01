@@ -4567,33 +4567,46 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
         (check "what is outside goes as the rules say" (string= (told-by box "service.test" 80) (nl "outside")))
         (check (format nil "which were asked: ~s" asked) (= 3 (length asked)))))))
 
+(defmacro with-carried ((list) &body body)
+  "Run body with list the vsock connections that carried one between machines meanwhile."
+  (let ((lock (gensym "LOCK")))
+    `(let ((,list nil) (,lock (sb-thread:make-mutex)))
+       (sb-int:encapsulate 'carry-to-machine 'test (lambda (f s served v tell) (sb-thread:with-mutex (,lock) (push v ,list)) (funcall f s served v tell)))
+       (unwind-protect (progn ,@body) (sb-int:unencapsulate 'carry-to-machine 'test)))))
+
 (deftest test-connections-between-machines "join"
-  (let ((n (make-machine-network)) (fds (count-fds)))
-    (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
-      (destructuring-bind (a b) machines
-        ;; The first connections start the guest's end that takes them
-        (sh a "nc -lk -p 7000 -e sh -c 'read l; echo \"heard $l\"' &")
-        (machine-wait-for a "tcp" "127.0.0.1:7000" :timeout 30)
-        (output a "killall forward")
-        (check "40 at once" (string= (output b "for i in $(seq 40); do (echo $i | nc a 7000 > /tmp/r$i) & done; wait; cat /tmp/r* | sort -u | wc -l; rm /tmp/r*") (nl "40")))
-        (sh a "seq 1000000 > /tmp/big; nc -lk -p 7001 -e sh -c 'exec 3<&0; md5sum <&3 >> /tmp/sums & cat /tmp/big; wait' &")
-        (machine-wait-for a "tcp" "127.0.0.1:7001" :timeout 30)
-        (sh a "sleep 0.5; : > /tmp/sums")
-        (check "much, both ways at the same time, and the one's end before the other's"
-               (string= (output b "seq 900000 > /tmp/mine; nc a 7001 < /tmp/mine | md5sum") (output a "md5sum < /tmp/big")))
-        (check "it all got there" (wait-for 20 (lambda () (string= (output a "cat /tmp/sums") (output b "md5sum < /tmp/mine")))))
-        ;; A server that says what it has to at once, and reads what it gets only later
-        (sh a "nc -l -p 7002 -e sh -c 'echo early; exec >/dev/null; sleep 11; wc -c > /tmp/late' &")
-        (sh b "sleep 0.5; head -c 300000 /dev/zero | nc a 7002 > /tmp/early")
-        (check "what was sent to a slow reader gets there" (and (wait-for 30 (lambda () (string= (output a "cat /tmp/late 2>/dev/null; true") (nl "300000")))) (string= (output b "cat /tmp/early") (nl "early"))))
-        (flet ((quiet () (wait-for 20 (lambda () (and (zerop (net-carrying (machine-net b))) (zerop (network-connections b)))))))
-          (check "nothing is left of them" (quiet))
-          ;; The one's program dies
-          (sh a "nc -l -p 7003 -e sh -c 'cat > /dev/null; echo over > /tmp/over' &")
-          (sh b "sleep 0.5; (sleep 100 | nc a 7003) & sleep 1; killall -9 nc sleep")
-          (check "a server hears that its client was killed" (wait-for 20 (lambda () (string= (output a "cat /tmp/over 2>/dev/null; true") (nl "over")))))
-          (check "and nothing is left" (quiet)))))
-    (check "no fd is left" (wait-for 20 (lambda () (<= (count-fds) fds))))))
+  (with-carried (carried)
+    (let ((n (make-machine-network)) (fds (count-fds)))
+      (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+        (destructuring-bind (a b) machines
+          ;; The first connections start the guest's end that takes them
+          ;; A server each: one nc has next to no room for connections that wait for it
+          (sh a "for i in $(seq 40); do nc -lk -p $((7100+i)) -e sh -c 'read l; echo \"heard $l\"' & done")
+          (machine-wait-for a "tcp" "127.0.0.1:7140" :timeout 30)
+          (output a "killall forward")
+          (check "40 at once" (string= (output b "for i in $(seq 40); do (echo $i | nc a $((7100+i)) > /tmp/r$i) & done; wait; cat /tmp/r* | sort -u | wc -l; rm /tmp/r*") (nl "40")))
+          (sh a "seq 1000000 > /tmp/big; nc -lk -p 7001 -e sh -c 'exec 3<&0; md5sum <&3 >> /tmp/sums & cat /tmp/big; wait' &")
+          (machine-wait-for a "tcp" "127.0.0.1:7001" :timeout 30)
+          (sh a "sleep 0.5; : > /tmp/sums")
+          (check "much, both ways at the same time, and the one's end before the other's"
+                 (string= (output b "seq 900000 > /tmp/mine; nc a 7001 < /tmp/mine | md5sum") (output a "md5sum < /tmp/big")))
+          (check "it all got there" (wait-for 20 (lambda () (string= (output a "cat /tmp/sums") (output b "md5sum < /tmp/mine")))))
+          ;; A server that says what it has to at once, and reads what it gets only later
+          (sh a "nc -l -p 7002 -e sh -c 'echo early; exec >/dev/null; sleep 11; wc -c > /tmp/late' &")
+          (sh b "sleep 0.5; head -c 300000 /dev/zero | nc a 7002 > /tmp/early")
+          (check "what was sent to a slow reader gets there" (and (wait-for 30 (lambda () (string= (output a "cat /tmp/late 2>/dev/null; true") (nl "300000")))) (string= (output b "cat /tmp/early") (nl "early"))))
+          (flet ((quiet () (wait-for 20 (lambda () (and (zerop (net-carrying (machine-net b))) (zerop (network-connections b)))))))
+            (check "nothing is left of them" (quiet))
+            ;; That would be a reset, which a program that has all it wants does not notice
+            (check "no orderly end was taken for a break" (and (>= (length carried) 42) (notany #'vc-torn carried)))
+            (sh b "for i in $(seq 100); do echo $i | nc a 7101; done | wc -l")
+            (check "nor of a hundred more" (and (quiet) (>= (length carried) 142) (notany #'vc-torn carried)))
+            ;; The one's program dies
+            (sh a "nc -l -p 7003 -e sh -c 'cat > /dev/null; echo over > /tmp/over' &")
+            (sh b "sleep 0.5; (sleep 100 | nc a 7003) & sleep 1; killall -9 nc sleep")
+            (check "a server hears that its client was killed" (wait-for 20 (lambda () (string= (output a "cat /tmp/over 2>/dev/null; true") (nl "over")))))
+            (check "and nothing is left" (quiet)))))
+      (check "no fd is left" (wait-for 20 (lambda () (<= (count-fds) fds)))))))
 
 (defun broken-off (m host port)
   "A program of m that reads from host's port; a function that waits for what it says at the end."
@@ -4623,6 +4636,14 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
                    (let ((s (funcall said))) (check (format nil "~a: the other sees it break off: ~s" how s) (search "reset" s)))
                    (check (format nil "~a: and goes on" how) (string= (output b "echo on") (nl "on")))
                    (check (format nil "~a: nothing is left" how) (wait-for 20 (lambda () (zerop (net-carrying (machine-net b))))))))))
+    ;; The other has said all when it ends, and this one only waits
+    (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
+      (destructuring-bind (a b) machines
+        (sh a "nc -l -p 7000 -e echo part & sleep 0.5")
+        (sh b "(sleep 1000 | nc a 7000 > /tmp/got 2> /dev/null &) ; sleep 1")
+        (check "one way has ended, and the other goes on" (and (string= (output b "cat /tmp/got") (nl "part")) (= 1 (net-carrying (machine-net b)))))
+        (machine-close a)
+        (check "it is let go as the machine ends" (wait-for 20 (lambda () (and (zerop (net-carrying (machine-net b))) (zerop (network-connections b))))))))
     ;; The one that connected ends, having said all, while the other says nothing and takes nothing
     (with-machines (machines (list :join n :name "a") (list :join n :name "b"))
       (destructuring-bind (a b) machines

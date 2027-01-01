@@ -426,9 +426,12 @@ Limits:
 - Machines have addresses of `198.18.0.0/15`. On a network, a machine reaches nothing else in that range, whatever its rules say. That matters where
   a proxy of the host's hands out such addresses for names outside ("fake IP").
 - A machine's 128 connections include those to fellow machines. Each of these takes two file descriptors of this process, which all its
-  machines share. Once there are none left, new connections fail, and mounted files and new machines too.
+  machines share. Beyond 128, or while as many are still being carried to their end, one is refused or waits. Once there are no
+  descriptors left, new connections fail, and mounted files and new machines too.
 - **A connection that breaks off may look like one that ended** to the server at its other end, and to a client whose server resets it. A
   protocol that says how much there is to come notices. When the other *machine* ends, the connection is reset.
+- What a program sent before it closed its connection has five minutes to get to the other machine. A server that reads so slowly that it does
+  not (a few hundred KB are on the way at most) loses the rest, and sees an ordinary end.
 - Programs may keep a name's address for a minute. An address is never given to another machine, so they are refused, not misled.
 
 ## Terminals and the console

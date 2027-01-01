@@ -83,7 +83,7 @@
 (defun flow-judge (net flow)
   "Open flow if the guest may, and send what waits."
   (when (peer-range-p net (flow-ip flow)) ; networks of machines carry TCP alone
-    (flow-refuse net flow +icmp-prohibited+)
+    (guarding-flow (net flow) (flow-refuse net flow +icmp-prohibited+))
     (return-from flow-judge (flow-end net flow)))
   (net-judge net :udp (flow-ip flow) (flow-remote-port flow)
              (lambda (verdict own target)

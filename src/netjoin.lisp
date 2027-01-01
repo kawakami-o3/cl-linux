@@ -8,23 +8,6 @@
 (defconstant +peer-range+ (ash #xc6120000 -17)
   "198.18.0.0/15, without the bits that tell its addresses apart: set aside for tests of networks, and no host's of the Internet (RFC 2544)")
 
-(defstruct (machine-network (:constructor make-machine-network ()) (:copier nil))
-  "A network of machines: those that new-machine's join names it for reach each other by their names, on every TCP port. A machine
-   leaves it when it is closed."
-  (lock (sb-thread:make-mutex :name "machine network"))
-  (peers nil)                           ; in the order they joined, which is that of their addresses
-  (assigned 0))                         ; addresses given out: none is used again, as somebody may still have it
-
-(defstruct (peer (:copier nil))
-  "A machine's place on a network."
-  (network nil :read-only t)
-  (host-name nil :read-only t)          ; as the user wrote it
-  (name nil :read-only t) (aliases nil :read-only t) ; as read-host-name gives them
-  (address nil)
-  (machine nil)
-  (ready nil)                           ; whether it may be found: not before it has started
-  (connected t))
-
 (defmethod print-object ((n machine-network) stream)
   (print-unreadable-object (n stream :type t :identity t)
     (format stream "~{~a~^ ~}" (mapcar #'peer-name (sb-thread:with-mutex ((machine-network-lock n)) (copy-list (machine-network-peers n)))))))
@@ -137,7 +120,8 @@
                  ;; What the other still has to say comes first
                  (serious-condition () (setf failed t)))
                (setf sent t)
-               (settle))
+               (settle)
+               (sb-thread:with-mutex ((vc-lock v)) (vc-wake v))) ; for what waits in receive
              (receive ()
                (loop with buf = (make-octets +read-size+)
                      for n = (vsock-read v buf)
@@ -148,6 +132,10 @@
                             (connection-closed () (setf gone t) (settle)))))
                (when (vc-torn v) (lerror "linux: the other machine has ended"))
                (unless gone (guest-connection-close-write s))
+               ;; The other way goes on, unless the other machine ends: a guest that is silent would not notice
+               (sb-thread:with-mutex ((vc-lock v))
+                 (loop until (or sent (vc-send-done v) (vc-err v)) do (vc-wait v))
+                 (unless (or sent (vc-send-done v)) (lerror "linux: the other machine has ended")))
                (setf ended t)))
       (unwind-protect
            (handler-case

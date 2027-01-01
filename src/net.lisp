@@ -57,6 +57,25 @@
   "For the tests: a function that gets the address (an integer) and port a new network is to connect to, once the rules have
    allowed it, and returns those to use in their place.")
 
+;;; Networks of machines: netjoin.lisp
+
+(defstruct (machine-network (:constructor make-machine-network ()) (:copier nil))
+  "A network of machines: those that new-machine's join names it for reach each other by their names, on every TCP port. A machine
+   leaves it when it is closed."
+  (lock (sb-thread:make-mutex :name "machine network"))
+  (peers nil)                           ; in the order they joined, which is that of their addresses
+  (assigned 0))                         ; addresses given out: none is used again, as somebody may still have it
+
+(defstruct (peer (:copier nil))
+  "A machine's place on a network."
+  (network nil :read-only t)
+  (host-name nil :read-only t)          ; as the user wrote it
+  (name nil :read-only t) (aliases nil :read-only t) ; as read-host-name gives them
+  (address nil)
+  (machine nil)
+  (ready nil)                           ; whether it may be found: not before it has started
+  (connected t))
+
 (defstruct net
   (state (current-state) :read-only t)  ; its kernel's
   (rules (make-network) :read-only t)   ; where the guest may go (netrule.lisp)

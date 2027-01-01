@@ -364,7 +364,9 @@
     (with-state (state)
       (unwind-protect
            (progn
-             (when peer (peer-join peer))
+             (when peer
+               (guest-end-bytes)        ; which takes the connections: an error here if there is none, not when one is made
+               (peer-join peer))
              (let ((m (sb-thread:with-mutex (*machine-lock*)
                         (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                                         randomize-addresses console wasm cache jit network peer snapshot))))
