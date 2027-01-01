@@ -147,8 +147,7 @@
   (tell nil)                            ; called if it fails after that, as the network's thread then no longer looks at the socket
   (over nil)                            ; the connection has ended: :complete if all that the guest sent is in the pair, or :cut
   (gone nil)                            ; called then, with whether it is complete; set by who looks at over after that
-  (outcome nil)                         ; how it ended for the function: :end, if the guest has to get all it said, or :failed
-  (writing nil))                        ; a write of the function has begun, and did not end if it is not under way
+  (outcome nil))                        ; how it ended for the function: :end, if the guest has to get all it said, or :failed
 
 (defun link-close (l complete)
   "The connection has ended. Unless the remote has all that the guest sent, and knows that it is all, it gets a reset: it would
@@ -250,7 +249,7 @@
   "Connect if the guest may."
   (let ((c (link-tcp l)))
     (cond ((zerop (tcp-port c)) (link-abort net l))
-          ((peer-range-p net (tcp-ip c)) (link-to-machine net l))
+          ((peer-range-p net (tcp-ip c)) (link-to-peer net l))
           (t (net-judge net :tcp (tcp-ip c) (tcp-port c)
                         (lambda (verdict own target)
                           (declare (ignore own))
@@ -268,17 +267,22 @@
         (t (values ip port))))
 
 (defun link-connect (net l target)
+  "Connect to target: net-judge's, or a server of a network of machines."
   (if (or (eq target t) (consp target) (< (net-serving net) +max-serving+))
       (link-start net l target)
       (tcp-forget (link-tcp l))))       ; as if it were busy
 
 (defun link-start (net l target)
   (let* ((c (link-tcp l))
-         (fd (if (or (eq target t) (consp target))
-                 (multiple-value-call #'open-connection (target-address net target (tcp-ip c) (tcp-port c)))
-                 (serve-connection net target
-                                   (setf (link-served l) (make-served :tell (lambda () (net-post net (lambda () (link-served-failed net l))))))
-                                   (format nil "tcp ~a:~d" (ipv4-string (tcp-ip c)) (tcp-port c))))))
+         (fd (flet ((serve (f where &rest more)
+                      (setf (link-served l) (make-served :tell (lambda () (net-post net (lambda () (link-served-failed net l))))))
+                      (apply #'serve-connection net f (link-served l) where more)))
+               (cond ((or (eq target t) (consp target))
+                      (multiple-value-call #'open-connection (target-address net target (tcp-ip c) (tcp-port c))))
+                     ((network-server-p target)
+                      (serve (network-server-function target) (server-address target)
+                             :from (peer-host-name (net-peer net)) :count (server-failure-counter target)))
+                     (t (serve target (format nil "tcp ~a:~d" (ipv4-string (tcp-ip c)) (tcp-port c))))))))
     (cond (fd (setf (link-fd l) fd (link-state l) :connecting
                     (link-deadline l) (+ (net-now net) +connect-timeout+)))
           (t (link-abort net l)))))

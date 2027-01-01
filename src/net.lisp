@@ -61,20 +61,29 @@
 
 (defstruct (machine-network (:constructor make-machine-network ()) (:copier nil))
   "A network of machines: those that new-machine's join names it for reach each other by their names, on every TCP port. A machine
-   leaves it when it is closed."
+   leaves it when it is closed. Lisp functions can be servers on it (machine-network-serve), and this process connects to either by name
+   (machine-network-dial)."
   (lock (sb-thread:make-mutex :name "machine network"))
   (peers nil)                           ; in the order they joined, which is that of their addresses
   (assigned 0))                         ; addresses given out: none is used again, as somebody may still have it
 
 (defstruct (peer (:copier nil))
-  "A machine's place on a network."
+  "A place on a network: a machine's, or that of the servers of this process with one name."
   (network nil :read-only t)
   (host-name nil :read-only t)          ; as the user wrote it
   (name nil :read-only t) (aliases nil :read-only t) ; as read-host-name gives them
   (address nil)
   (machine nil)
+  (servers nil)                         ; never empty for a place of servers
   (ready nil)                           ; whether it may be found: not before it has started
   (connected t))
+
+(defstruct (network-server (:copier nil))
+  "A Lisp function that is a server on a network of machines (machine-network-serve)."
+  (peer nil :read-only t)
+  (port nil :read-only t)
+  (function nil :read-only t)           ; or its name
+  (failures 0 :type sb-ext:word))
 
 (defstruct net
   (state (current-state) :read-only t)  ; its kernel's

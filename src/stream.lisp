@@ -14,6 +14,7 @@
    (eof :initform nil)                  ; the source said it has no more
    (out :initform nil)                  ; what was written and not yet sent
    (column :initform 0)
+   (writing :initform nil :reader octet-stream-writing) ; a write has begun, and did not end if it is not under way
    (open :initform t))
   (:documentation "A bivalent stream: bytes, and characters as UTF-8 (a bad byte reads as U+FFFD). Output is
    buffered until finish-output, force-output, close or 64 KiB. One thread may read while another writes; two
@@ -43,14 +44,19 @@
 
 (defgeneric guest-connection-close-write (c)
   (:documentation "Send what was written, then tell the guest that no more comes: its reader gets the end of the input. Reading
-   goes on. c is a connection of machine-dial's, or the stream a function of make-network's connect gets. Repeated, it is an error
-   (connection-closed) for the former alone."))
+   goes on. c is a connection of machine-dial's or machine-network-dial's, or the stream a function gets that serves one
+   (make-network's connect, machine-network-serve). Repeated, it is an error (connection-closed) for a connection to a machine alone."))
 
 (defgeneric guest-connection-set-timeout (c &key read write)
   (:documentation "Give reading or writing a time limit, in seconds from now (nil: none); one that is not given stays as it is.
    Past it, a read that has nothing to take, or a write that is not done, signals deadline-exceeded. Reading may go on with a new
    limit, without what the read that failed had taken; after a write, part of what was written is missing. c is as for
-   guest-connection-close-write; a read or write under way takes a new limit for a connection of machine-dial's alone."))
+   guest-connection-close-write; a read or write under way takes a new limit unless c is a function's stream for a guest's connection."))
+
+(defgeneric guest-connection-from (c)
+  (:documentation "The name (new-machine's, as it was written) of the machine that connected to the server of a network of machines whose
+   function (machine-network-serve) got the stream c; nil if that was this process, and of any other connection.")
+  (:method ((c octet-stream)) nil))
 
 (defconstant +octet-stream-buffer+ 65536)
 
@@ -154,25 +160,37 @@
         (:eof :eof)
         (:data (sb-gray:stream-read-char s)))))
 
+(defmacro marking-write ((s) &body body)
+  "Run body, a write to s. Left in the middle, as by a timeout, the mark stays: what comes after must not look like all there is."
+  (let ((stream (gensym "STREAM")) (before (gensym "BEFORE")))
+    `(let* ((,stream ,s) (,before (slot-value ,stream 'writing)))
+       (setf (slot-value ,stream 'writing) t)
+       (multiple-value-prog1 (progn ,@body) (setf (slot-value ,stream 'writing) ,before)))))
+
+(defun check-all-written (s)
+  (when (octet-stream-writing s) (lerror "linux: a write was left in the middle: what was sent is not all there was to say")))
+
 (defun os-flush (s)
   (with-slots (out) s
     (when (and out (plusp (fill-pointer out)))
       (let ((data (coerce out '(simple-array (unsigned-byte 8) (*)))))
-        (setf (fill-pointer out) 0)
-        (octet-sink-write s data 0 (length data))))))
+        (marking-write (s)
+          (setf (fill-pointer out) 0)
+          (octet-sink-write s data 0 (length data)))))))
 
 (defun os-put (s octets &optional (start 0) (end (length octets)))
   (os-check s)
   (with-slots (out) s
     (unless out
       (setf out (make-array +octet-stream-buffer+ :element-type '(unsigned-byte 8) :fill-pointer 0)))
-    (if (> (- end start) (- +octet-stream-buffer+ (fill-pointer out)))
-        ;; Larger than the room left: send what is buffered, then this, without copying it
-        (progn (os-flush s)
-               (if (>= (- end start) +octet-stream-buffer+)
-                   (octet-sink-write s octets start end)
-                   (loop for i from start below end do (vector-push (aref octets i) out))))
-        (loop for i from start below end do (vector-push (aref octets i) out)))))
+    (marking-write (s)
+      (if (> (- end start) (- +octet-stream-buffer+ (fill-pointer out)))
+          ;; Larger than the room left: send what is buffered, then this, without copying it
+          (progn (os-flush s)
+                 (if (>= (- end start) +octet-stream-buffer+)
+                     (octet-sink-write s octets start end)
+                     (loop for i from start below end do (vector-push (aref octets i) out))))
+          (loop for i from start below end do (vector-push (aref octets i) out))))))
 
 (defmethod sb-gray:stream-write-byte ((s octet-stream) b)
   (os-put s (vector b))
@@ -233,11 +251,7 @@
       (call-next-method)))
 
 (defmethod octet-source-ready ((s bpipe-stream))
-  (let ((p (bpipe-stream-pipe s)))
-    (sb-thread:with-mutex ((bpipe-lock p))
-      (cond ((bpipe-chunks p) :data)
-            ((bpipe-rclosed p) nil)
-            ((bpipe-wclosed p) (if (bpipe-werr p) :data :eof)))))) ; a failure is read (signaled) at once
+  (bpipe-ready (bpipe-stream-pipe s)))
 
 (defmethod octet-stream-release ((s bpipe-stream) abort)
   (declare (ignore abort))

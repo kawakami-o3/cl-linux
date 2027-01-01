@@ -420,6 +420,42 @@ Machines of this process that are given the same network find each other by name
 - A machine is on one network at most, and keeps its place until it is closed.
 - It needs `GO_LINUX_GUEST_END`, for the program in the guest that takes the connections.
 
+### Servers of this process, and connections from it
+
+A Lisp function can be a server on the network, and this process can connect to its members by name:
+
+```lisp
+(defun greet (stream)
+  (format stream "hello ~a~%" (cl-linux:guest-connection-from stream)))
+
+(let ((backend (cl-linux:make-machine-network)))
+  (cl-linux:with-network-server (api backend "api:8080" #'greet)
+    (cl-linux:with-machine (app :join backend :name "app")
+      (cl-linux:machine-run app '("sh" "-c" "nc -lk -p 7000 -e echo 'hello from app' &"))
+      (cl-linux:machine-wait-for app "tcp" "127.0.0.1:7000" :timeout 10)
+      (list (cl-linux:machine-run app '("nc" "api" "8080") :output :string)
+            (with-open-stream (c (cl-linux:machine-network-dial backend "tcp" "app:7000"))
+              (read-line c))))))
+;; => ("hello app
+;; " "hello from app")
+```
+
+- The function, or the one a symbol names, is called for each connection, on a thread of its own, with a stream. What [a function of
+  `:connect`](#having-connections-go-elsewhere) may do with it, and how the connection ends, is the same here. The 128 at a time for a machine
+  are for both together.
+- `guest-connection-from` is the `:name` of the machine that connected, and `nil` if it was this process.
+- Several ports may share a name, but not with a machine. A server's name follows the rules for a machine's.
+- `machine-network-serve` returns the server, for `network-server-close`. Keep it: nothing else frees the port. Calls that were begun go on after it,
+  also after `with-network-server`.
+- To take connections one by one, or on a thread of yours, let the function hand its stream over, and return only when that is done with it:
+  the stream is closed then.
+- `machine-network-dial` also takes an alias, which leads to the first of its machines. It returns what `machine-dial` does for a machine, with `"udp"`
+  too. To a server of this process there is only `"tcp"`, without a limit on how many.
+- Close what it returns. Otherwise the function at the other end may wait for ever, and keeps its thread.
+- Closing it makes the function's next write fail, and the function ends there. To have it do all it was asked, call `guest-connection-close-write`, and
+  read to the end before you close.
+- A server that is closed and opened again has another address, which programs that keep the old one for a minute do not know.
+
 Limits:
 
 - TCP only, over IPv4. UDP and pings are refused.

@@ -67,6 +67,11 @@
    body is left."
   `(closing (,c (machine-dial ,m ,network ,address ,@args) close) ,@body))
 
+(defmacro with-network-server ((s n address function) &body body)
+  "Run body with s bound to a server on the network of machines n (machine-network-serve), and take it off the network however body is
+   left. Calls of function that were begun go on."
+  `(closing (,s (machine-network-serve ,n ,address ,function) network-server-close) ,@body))
+
 (defmacro with-published-port ((p m network host-address guest-address) &body body)
   "Run body with p bound to an address of the guest published on the host (machine-publish), and stop listening
    however body is left."

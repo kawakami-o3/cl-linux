@@ -9,6 +9,7 @@
   (:export
    ;; Machine
    #:make-machine-network #:machine-network #:machine-network-connect #:machine-network-disconnect
+   #:machine-network-serve #:network-server #:network-server-close #:with-network-server #:machine-network-dial
    #:new-machine #:machine-close #:machine-jit-stats
    #:machine-snapshot #:restore-machine #:snapshot #:snapshot-close #:snapshot-memory-bytes #:snapshot-blocked
    #:snapshot-blocked-task #:with-snapshot #:with-restored-machine #:write-snapshot #:read-snapshot #:with-snapshot-file
@@ -79,7 +80,7 @@
    ;; Connections to the guest
    #:machine-dial #:machine-wait-for #:machine-publish #:with-guest-connection #:with-published-port
    #:guest-connection #:guest-connection-network #:guest-connection-address #:guest-connection-close-write
-   #:guest-connection-set-timeout #:datagram-send #:datagram-receive #:connection-closed
+   #:guest-connection-set-timeout #:guest-connection-from #:datagram-send #:datagram-receive #:connection-closed
    #:published-port #:published-port-host #:published-port-port #:published-port-network #:published-port-guest
    #:machine-shell #:machine-console-input #:run-console #:with-raw-terminal
    #:published-port-close #:published-port-shutdown
