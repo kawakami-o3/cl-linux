@@ -1,4 +1,4 @@
-;;;; Lisp functions as the other end of the guest's TCP connections (make-network's connect). The network's thread, which never
+;;;; Lisp functions as the other end of the guest's TCP connections (make-network's connect, machine-network-serve). The network's thread, which never
 ;;;; waits, has one socket of a pair, as it would have the one to a remote (netsock.lisp); the function has a stream on the other,
 ;;;; and waits as it likes, or as long as it said, on a thread of the pool.
 (in-package :cl-linux)
@@ -8,6 +8,7 @@
 (defclass served-connection (octet-stream)
   ((fd :initarg :fd :reader served-connection-fd)
    (served :initarg :served :reader served-connection-served)
+   (from :initarg :from :initform nil :reader guest-connection-from)
    (read-deadline :initform nil :accessor served-connection-read-deadline) ; now-seconds times
    (write-deadline :initform nil :accessor served-connection-write-deadline))
   (:documentation "A connection of the guest's, as a function that serves it sees it: a bivalent stream (octet-stream)."))
@@ -106,32 +107,42 @@
               (values a b))
           (error () (end-socket a) (end-socket b) nil))))))
 
-(defun serve-connection (net f served where &optional to-machine)
+(defun serve-connection (net f served where &key to-machine from (count (lambda () (sb-ext:atomic-incf (network-serve-failures (net-rules net))))))
   "Have f, a function of a stream, be the other end of a connection to where: the socket that leads to it, nil if that failed.
-   to-machine: it is none of the user's, and counted apart."
+   to-machine: it is none of the user's, and counted apart. from: what guest-connection-from says. count counts a failure of f, and
+   says how many were before."
   (multiple-value-bind (ours theirs) (socket-pair)
     (when ours
       (flet ((begun () (if to-machine (sb-ext:atomic-incf (net-carrying net)) (sb-ext:atomic-incf (net-serving net))))
              (ended () (if to-machine (sb-ext:atomic-decf (net-carrying net)) (sb-ext:atomic-decf (net-serving net)))))
         (begun)
-        (handler-case (progn (spawn (lambda () (unwind-protect (run-served (net-rules net) f served where theirs) (ended))))
+        (handler-case (progn (spawn (lambda () (unwind-protect (run-served f served where theirs from count) (ended))))
                              ours)
           (error () (ended) (end-socket ours) (end-socket theirs) nil))))))
 
-(defun run-served (network f served where fd)
-  (let ((s nil) (failure nil))
+(defun run-function (f s)
+  "Have f serve the stream s, and close that. What f's failure says, nil if there was none to speak of."
+  (let ((failure nil))
     (unwind-protect
          (block serve
-           (setf s (make-instance 'served-connection :fd fd :served served))
            (handler-bind ((serious-condition
                             (lambda (e)
                               (unless (and (typep e 'connection-closed) (eq (stream-error-stream e) s)) (setf failure (failure-text e)))
                               (return-from serve))))
-             (with-simple-restart (abort "End the guest's connection.")
+             (with-simple-restart (abort "End the connection.")
                (funcall f s)
                (close s))))
-      ;; Unless it was closed: a failure. It has to be closed before its fd is another's, if someone still has it
-      (ignore-errors (when s (close s :abort t)))
+      ;; Unless it was closed: a failure
+      (ignore-errors (close s :abort t)))
+    failure))
+
+(defun say-serve-failure (count where failure)
+  (say-failure (funcall count) "the function for ~a failed: ~a" where failure))
+
+(defun run-served (f served where fd from count)
+  (let ((failure nil))
+    (unwind-protect (setf failure (run-function f (make-instance 'served-connection :fd fd :served served :from from)))
+      ;; The stream has to be closed before its fd is another's, if someone still has it
       (decide-outcome served :failed)
       (end-socket fd))
-    (when failure (say-failure (sb-ext:atomic-incf (network-serve-failures network)) "the function for ~a failed: ~a" where failure))))
+    (when failure (say-serve-failure count where failure))))

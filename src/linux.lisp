@@ -155,7 +155,8 @@
   (lock (sb-thread:make-mutex :name "bpipe"))
   (q (sb-thread:make-waitqueue))
   (chunks nil) (tail nil) (head 0) (size 0)
-  (wclosed nil) (werr nil) (rclosed nil))
+  (wclosed nil) (werr nil) (rclosed nil)
+  (read-by nil) (write-by nil))         ; now-seconds times
 
 (define-condition closed-pipe (linux-error) () (:default-initargs :message "io: read/write on closed pipe"))
 
@@ -164,14 +165,18 @@
   (sb-thread:with-mutex ((bpipe-lock p))
     (loop while (< start end)
           do (when (or (bpipe-rclosed p) (bpipe-wclosed p)) (error 'closed-pipe))
+             (when (past-p (bpipe-write-by p)) (error 'deadline-exceeded))
              (let ((room (- +pipe-capacity+ (bpipe-size p))))
                (if (<= room 0)
-                   (sb-thread:condition-wait (bpipe-q p) (bpipe-lock p))
+                   (timed-wait (bpipe-q p) (bpipe-lock p) (bpipe-write-by p))
                    (let* ((n (min room (- end start)))
                           (cell (list (subseq data start (+ start n)))))
-                     (if (bpipe-tail p) (setf (cdr (bpipe-tail p)) cell) (setf (bpipe-chunks p) cell))
-                     (setf (bpipe-tail p) cell)
-                     (incf (bpipe-size p) n) (incf start n)
+                     ;; Whole, also if a timeout of the caller's interrupts it: the size would be wrong for ever
+                     (sb-sys:without-interrupts
+                       (if (bpipe-tail p) (setf (cdr (bpipe-tail p)) cell) (setf (bpipe-chunks p) cell))
+                       (setf (bpipe-tail p) cell)
+                       (incf (bpipe-size p) n))
+                     (incf start n)
                      (sb-thread:condition-broadcast (bpipe-q p))))))
     (- end start)))
 
@@ -180,23 +185,39 @@
    closed with a failure, signal that condition."
   (sb-thread:with-mutex ((bpipe-lock p))
     (loop until (or (bpipe-chunks p) (bpipe-wclosed p) (bpipe-rclosed p))
-          do (sb-thread:condition-wait (bpipe-q p) (bpipe-lock p)))
+          do (when (past-p (bpipe-read-by p)) (error 'deadline-exceeded))
+             (timed-wait (bpipe-q p) (bpipe-lock p) (bpipe-read-by p)))
     (cond ((bpipe-rclosed p) (error 'closed-pipe))
           ((bpipe-chunks p)
            (let ((got 0))
-             (loop while (and (bpipe-chunks p) (< (+ start got) end))
-                   do (let* ((c (first (bpipe-chunks p)))
-                             (n (min (- (length c) (bpipe-head p)) (- end start got))))
-                        (replace buf c :start1 (+ start got) :start2 (bpipe-head p) :end2 (+ (bpipe-head p) n))
-                        (incf got n) (incf (bpipe-head p) n)
-                        (when (= (bpipe-head p) (length c))
-                          (pop (bpipe-chunks p)) (setf (bpipe-head p) 0)
-                          (unless (bpipe-chunks p) (setf (bpipe-tail p) nil)))))
-             (decf (bpipe-size p) got)
+             (sb-sys:without-interrupts
+               (loop while (and (bpipe-chunks p) (< (+ start got) end))
+                     do (let* ((c (first (bpipe-chunks p)))
+                               (n (min (- (length c) (bpipe-head p)) (- end start got))))
+                          (replace buf c :start1 (+ start got) :start2 (bpipe-head p) :end2 (+ (bpipe-head p) n))
+                          (incf got n) (incf (bpipe-head p) n)
+                          (when (= (bpipe-head p) (length c))
+                            (pop (bpipe-chunks p)) (setf (bpipe-head p) 0)
+                            (unless (bpipe-chunks p) (setf (bpipe-tail p) nil)))))
+               (decf (bpipe-size p) got))
              (sb-thread:condition-broadcast (bpipe-q p))
              got))
           ((bpipe-werr p) (error (bpipe-werr p)))
           (t 0))))
+
+(defun bpipe-set-deadline (p &key (read nil read-p) (write nil write-p))
+  "Set the times (now-seconds values; nil means none) at which waiting to read or write gives up, also what waits already."
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (when read-p (setf (bpipe-read-by p) read))
+    (when write-p (setf (bpipe-write-by p) write))
+    (sb-thread:condition-broadcast (bpipe-q p))))
+
+(defun bpipe-ready (p)
+  "As octet-source-ready, of p's reader."
+  (sb-thread:with-mutex ((bpipe-lock p))
+    (cond ((bpipe-chunks p) :data)
+          ((bpipe-rclosed p) nil)
+          ((bpipe-wclosed p) (if (bpipe-werr p) :data :eof))))) ; a failure is read (signaled) at once
 
 (defun bpipe-read-all (p)
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))

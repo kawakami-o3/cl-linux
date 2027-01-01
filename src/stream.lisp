@@ -43,14 +43,19 @@
 
 (defgeneric guest-connection-close-write (c)
   (:documentation "Send what was written, then tell the guest that no more comes: its reader gets the end of the input. Reading
-   goes on. c is a connection of machine-dial's, or the stream a function of make-network's connect gets. Repeated, it is an error
-   (connection-closed) for the former alone."))
+   goes on. c is a connection of machine-dial's or machine-network-dial's, or the stream a function gets that serves one
+   (make-network's connect, machine-network-serve). Repeated, it is an error (connection-closed) for a connection to a machine alone."))
 
 (defgeneric guest-connection-set-timeout (c &key read write)
   (:documentation "Give reading or writing a time limit, in seconds from now (nil: none); one that is not given stays as it is.
    Past it, a read that has nothing to take, or a write that is not done, signals deadline-exceeded. Reading may go on with a new
    limit, without what the read that failed had taken; after a write, part of what was written is missing. c is as for
-   guest-connection-close-write; a read or write under way takes a new limit for a connection of machine-dial's alone."))
+   guest-connection-close-write; a read or write under way takes a new limit unless c is a function's stream for a guest's connection."))
+
+(defgeneric guest-connection-from (c)
+  (:documentation "The name (new-machine's, as it was written) of the machine that connected to the server of a network of machines whose
+   function (machine-network-serve) got the stream c; nil if that was this process, and of any other connection.")
+  (:method ((c octet-stream)) nil))
 
 (defconstant +octet-stream-buffer+ 65536)
 
@@ -233,11 +238,7 @@
       (call-next-method)))
 
 (defmethod octet-source-ready ((s bpipe-stream))
-  (let ((p (bpipe-stream-pipe s)))
-    (sb-thread:with-mutex ((bpipe-lock p))
-      (cond ((bpipe-chunks p) :data)
-            ((bpipe-rclosed p) nil)
-            ((bpipe-wclosed p) (if (bpipe-werr p) :data :eof)))))) ; a failure is read (signaled) at once
+  (bpipe-ready (bpipe-stream-pipe s)))
 
 (defmethod octet-stream-release ((s bpipe-stream) abort)
   (declare (ignore abort))

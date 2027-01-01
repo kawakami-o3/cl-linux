@@ -32,7 +32,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - Files copied in and out, or read and written in place
 - Lisp streams to the guest's servers, and their ports published on the host
 - The guest's own connections to the outside, as far as you allow them: by name, address and port, or by a Lisp function
-- Machines that reach each other's servers by name, as on a docker network: [A network of machines](docs/guide.md#a-network-of-machines)
+- Machines that reach each other's servers by name, as on a docker network, and servers written in Lisp among them: [A network of machines](docs/guide.md#a-network-of-machines)
 - A shell of the guest, or the kernel's console, on your terminal
 - Containers' images, from a registry or as `docker save` writes them, run without Docker: [Containers' images](docs/guide.md#containers-images)
 - An executable with the kernel and a container's image in one file: [`cl-linux bundle`](docs/command.md#executables)
