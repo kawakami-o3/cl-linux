@@ -22,7 +22,7 @@
 (defconstant +psh+ 8)
 (defconstant +ack+ 16)
 
-(defconstant +max-connections+ 128 "The guest's connections at once; one more is reset. Each takes a socket of the host")
+(defconstant +max-connections+ 128 "The guest's connections at once; one more is reset. Each takes a socket of the host, or two to another machine")
 (defconstant +mss+ 1460 "The bytes in a segment, at most, either way: the guest's MTU is 1500")
 (defconstant +window-shift+ 4 "The guest is shown its window in units of 16 bytes, if it can scale")
 (defconstant +from-guest-buffer+ (* 256 1024) "Bytes of the guest waiting for the remote before the guest's window is closed")

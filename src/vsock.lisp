@@ -154,6 +154,7 @@
   (fwd-cnt 0) (fwd-cnt-sent 0) (peer-send-done nil)
   ;; send: the guest's credit
   (tx-cnt 0) (peer-buf-alloc 0) (peer-fwd-cnt 0) (peer-recv-done nil) (send-done nil) (closed nil)
+  (torn nil) ; the guest's end closed both ways at once: whoever had it was killed, or the guest powered off
   (read-deadline nil) (write-deadline nil)
   (waiters 0 :type fixnum)) ; threads in vc-wait
 
@@ -310,6 +311,8 @@
                  (setf (vc-rx-tail c) cell)
                  (incf (vc-rx-size c) (length payload)))))
             ((= op +vs-shutdown+)
+             (when (and (logtest (vh-flags hdr) +vs-shutdown-send+) (logtest (vh-flags hdr) +vs-shutdown-receive+) (not (vc-peer-send-done c)))
+               (setf (vc-torn c) t))
              (when (logtest (vh-flags hdr) +vs-shutdown-send+) (setf (vc-peer-send-done c) t))
              (when (logtest (vh-flags hdr) +vs-shutdown-receive+) (setf (vc-peer-recv-done c) t))
              (when (and (vc-peer-send-done c) (vc-peer-recv-done c))

@@ -13,6 +13,7 @@ The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requ
 - [Host programs](#host-programs)
 - [Connections](#connections)
 - [The guest's network](#the-guests-network)
+- [A network of machines](#a-network-of-machines)
 - [Terminals and the console](#terminals-and-the-console)
 - [What is not there yet](#what-is-not-there-yet)
 
@@ -40,6 +41,7 @@ of them can run at the same time: [Several machines](#several-machines).
 | `:mounts` | [Mounts](#mounts) |
 | `:programs` `:max-host-programs` | [Host programs](#host-programs), and how many may run at once (32) |
 | `:network` | What the guest may reach outside: [The guest's network](#the-guests-network). Without it, nothing |
+| `:join` `:name` `:aliases` `:disconnected` | [A network of machines](#a-network-of-machines) it is on |
 | `:console` | A stream for the kernel's console output (discarded by default) |
 | `:jit` | Makes the guest's programs faster: [JITs](jit.md) |
 
@@ -377,7 +379,7 @@ with them, and the host's resolver is never asked for these names, also if they 
 - IPv4 only, and only addresses are looked up (no MX or TXT records), over UDP. Pings are
   answered by the gateway and the name server alone, 10.0.2.2 and 10.0.2.3. UDP datagrams
   carry up to 1,472 bytes.
-- Machines cannot reach one another, also not by sharing what `make-network` returned.
+- Machines do not reach one another by sharing what `make-network` returned: that takes [a network of machines](#a-network-of-machines).
 
 ### On the command line
 
@@ -389,6 +391,45 @@ cl-linux --allow '*.example.com' --allow-private 192.168.1.10:5432 -t sh
 Both options may be repeated. `--allow-private` is `--allow` for internal addresses too: what it names is in both `:allow` and
 `:private`. Quote a `*`, which the shell would take for files. `--timeout` counts from when the network is up, except for
 `cl-linux console`. More on the command is in [its own document](command.md).
+
+## A network of machines
+
+Machines of this process that are given the same network find each other by name, as containers on a docker network do:
+
+```lisp
+(let ((backend (cl-linux:make-machine-network)))
+  (cl-linux:with-machine (db :join backend :name "db")
+    (cl-linux:machine-run db '("sh" "-c" "nc -lk -p 5432 -e echo 'hello from db' &"))
+    (cl-linux:machine-wait-for db "tcp" "127.0.0.1:5432" :timeout 10)
+    (cl-linux:with-machine (app :join backend :name "app")
+      (cl-linux:machine-run app '("nc" "db" "5432") :output :string))))
+;; => "hello from db
+;; ", NIL, 0
+```
+
+- **Any TCP port of a machine is open to the others, its own loopback's too.** A connection arrives at the same port of `127.0.0.1` there, so
+  a server that listens on that address alone is reached as well, and sees `127.0.0.1` as where it comes from. No rule narrows this.
+- `:name` is also the machine's host name: up to 63 letters, digits, `-`, `_` and `.`, beginning with a letter or a digit. What follows its last dot
+  cannot be a number, as programs would take it for an address. Two machines of a network cannot have one name.
+- `:aliases` are other names. Several machines may share one, which then leads to the addresses of all. A machine's own name comes first.
+- `:network` is about the outside alone, as without `:join`. Fellow machines need no permission, and `:allow`, `:connect` and `:hosts` are not asked about them.
+- A machine is found from its start on, while it boots too: a connection waits for that, up to 30 seconds. A restored one is found once
+  `restore-machine` returns. `machine-close` ends it, and frees the name.
+- `machine-network-disconnect` hides a machine from the others until `machine-network-connect`. Its connections go on, and its own programs still
+  reach the others. `:disconnected t` has a machine join hidden.
+- A machine is on one network at most, and keeps its place until it is closed.
+- It needs `GO_LINUX_GUEST_END`, for the program in the guest that takes the connections.
+
+Limits:
+
+- TCP only, over IPv4. UDP and pings are refused.
+- Machines have addresses of `198.18.0.0/15`. On a network, a machine reaches nothing else in that range, whatever its rules say. That matters where
+  a proxy of the host's hands out such addresses for names outside ("fake IP").
+- A machine's 128 connections include those to fellow machines. Each of these takes two file descriptors of this process, which all its
+  machines share. Once there are none left, new connections fail, and mounted files and new machines too.
+- **A connection that breaks off may look like one that ended** to the server at its other end, and to a client whose server resets it. A
+  protocol that says how much there is to come notices. When the other *machine* ends, the connection is reset.
+- Programs may keep a name's address for a minute. An address is never given to another machine, so they are refused, not misled.
 
 ## Terminals and the console
 
@@ -466,7 +507,7 @@ there: much sooner than one that boots, and with whatever was set up already.
 - `restore-machine` takes `new-machine`'s options, and nothing is taken over from the saved machine: neither `:env` nor
   `:exec-timeout`. `:image` has to be the same (its size and first 64 KiB are compared), `:memory-bytes` too if it is given.
   `:jit` may differ.
-- `:network` can be given only if the saved machine had one; without it the restored one reaches nothing. Of addresses
+- `:network` and `:join` can be given only if the saved machine had one of them; without them the restored one reaches nothing. Of addresses
   looked up before the snapshot the host does not know the names: they are refused until they are looked up again.
 - Programs run by `machine-run` or a `cmd` end in the restored machine, as nobody there holds their other end. Background
   programs go on, but their connections to the outside are gone. One that only waits for data from such a connection may

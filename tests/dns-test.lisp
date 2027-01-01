@@ -73,6 +73,18 @@
             (lambda (&optional (n 1)) (sb-thread:signal-semaphore sem n))
             (lambda (n) (sb-thread:wait-on-semaphore in :n n :timeout 10)))))
 
+;;; Fellow machines
+(let ((n (make-machine-network)))
+  (flet ((joined (name &rest aliases) (let ((p (peer-join (read-join n name aliases nil)))) (setf (peer-machine p) t) (peer-found p) p))
+         (at (i) (+ #xc6120000 i)))
+    (let ((net (make-net :rules (make-network) :peer (joined "me") :resolve (lambda (name) (error "asked for ~a" name)))))
+      (joined "db" "all") (dotimes (i 40) (joined (format nil "m~d" i) "all"))
+      (expect "a fellow machine, whatever the rules" (ask net (query "DB")) `((7 0 (,(at 2)) 4000 ,+dns-ip+)))
+      (expect "no record of another type, and no error" (ask net (query "db" :type 28)) `((7 0 nil 4000 ,+dns-ip+)))
+      (expect "another name is the rules'" (ask net (query "nope")) `((7 3 nil 4000 ,+dns-ip+)))
+      (let ((all (third (first (ask net (query "all")))))) (expect "of many, as many as fit, the first to join first" (list (< 15 (length all) 41) (subseq all 0 3)) `(t (,(at 2) ,(at 3) ,(at 4)))))))
+  (expect "on no network, none is found" (ask (make-net :rules (make-network)) (query "db")) `((7 3 nil 4000 ,+dns-ip+))))
+
 ;;; Names the network's user gives
 (flet ((net-with (resolve &rest args) (setf *asked* nil) (make-net :rules (apply #'make-network args) :resolve resolve)))
   (let ((net (net-with (table "example.com" '(#x5db8d822) "db.example.com" '(1)) :allow '("example.com" "db.example.com:80" "a.test" "*.a.test" "b.test")

@@ -131,9 +131,9 @@
 
 (defstruct link
   (tcp nil :read-only t)
-  (state :asking)                       ; whether the guest may; then :connecting, :open, :ended
+  (state :asking)                       ; whether the guest may; then :connecting, or :dialing another machine (netjoin.lisp), :open, :ended
   (fd nil)
-  (served nil)                          ; if the socket is one of a pair, whose other is a function's of the user
+  (served nil)                          ; if the socket is one of a pair, whose other is a function's: the user's, or netjoin.lisp's
   (deadline nil)                        ; while connecting; then while one side has ended, and the other gets no further
   (shut nil)                            ; the remote was told that the guest has ended
   ;; The socket failed. The guest still gets what had come before that, and only then the reset
@@ -145,6 +145,8 @@
   (cut nil)                             ; the guest did not get to its end
   (said nil)                            ; the function has closed its sending side: what it said is all, but it may go on reading
   (tell nil)                            ; called if it fails after that, as the network's thread then no longer looks at the socket
+  (over nil)                            ; the connection has ended: :complete if all that the guest sent is in the pair, or :cut
+  (gone nil)                            ; called then, with whether it is complete; set by who looks at over after that
   (outcome nil)                         ; how it ended for the function: :end, if the guest has to get all it said, or :failed
   (writing nil))                        ; a write of the function has begun, and did not end if it is not under way
 
@@ -158,7 +160,11 @@
         (if (link-served l)
             (setf (served-cut (link-served l)) t)
             (set-socket-option fd sockint::sol-socket +so-linger+ 1 0)))
-      (end-socket fd))))
+      (end-socket fd)
+      (when (link-served l)
+        (setf (served-over (link-served l)) (if complete :complete :cut))
+        (sb-thread:barrier (:memory))
+        (let ((f (served-gone (link-served l)))) (when f (ignore-errors (funcall f complete))))))))
 
 (defmacro guarding ((net l) &body body)
   "Run body; an error in it ends link l's connection, and no other."
@@ -243,17 +249,17 @@
 (defun link-judge (net l)
   "Connect if the guest may."
   (let ((c (link-tcp l)))
-    (if (zerop (tcp-port c))
-        (link-abort net l)
-        (net-judge net :tcp (tcp-ip c) (tcp-port c)
-                   (lambda (verdict own target)
-                     (declare (ignore own))
-                     (when (eq (link-state l) :asking) ; the guest may have given up
-                       (guarding (net l)
-                         (ecase verdict
-                           (:allow (link-connect net l target))
-                           (:deny (link-abort net l))
-                           (:busy (tcp-forget c)))))))))) ; the guest sends its SYN again
+    (cond ((zerop (tcp-port c)) (link-abort net l))
+          ((peer-range-p net (tcp-ip c)) (link-to-machine net l))
+          (t (net-judge net :tcp (tcp-ip c) (tcp-port c)
+                        (lambda (verdict own target)
+                          (declare (ignore own))
+                          (when (eq (link-state l) :asking) ; the guest may have given up
+                            (guarding (net l)
+                              (ecase verdict
+                                (:allow (link-connect net l target))
+                                (:deny (link-abort net l))
+                                (:busy (tcp-forget c))))))))))) ; the guest sends its SYN again
 
 (defun target-address (net target ip port)
   "The address and port to connect to for the guest's ip and port."

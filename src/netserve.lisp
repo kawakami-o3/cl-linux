@@ -106,15 +106,17 @@
               (values a b))
           (error () (end-socket a) (end-socket b) nil))))))
 
-(defun serve-connection (net f served where)
-  "Have f, a function of a stream, be the other end of a connection to where: the socket that leads to it, nil if that failed."
+(defun serve-connection (net f served where &optional to-machine)
+  "Have f, a function of a stream, be the other end of a connection to where: the socket that leads to it, nil if that failed.
+   to-machine: it is none of the user's, and counted apart."
   (multiple-value-bind (ours theirs) (socket-pair)
     (when ours
-      (sb-ext:atomic-incf (net-serving net))
-      (handler-case (progn (spawn (lambda () (unwind-protect (run-served (net-rules net) f served where theirs)
-                                               (sb-ext:atomic-decf (net-serving net)))))
-                           ours)
-        (error () (sb-ext:atomic-decf (net-serving net)) (end-socket ours) (end-socket theirs) nil)))))
+      (flet ((begun () (if to-machine (sb-ext:atomic-incf (net-carrying net)) (sb-ext:atomic-incf (net-serving net))))
+             (ended () (if to-machine (sb-ext:atomic-decf (net-carrying net)) (sb-ext:atomic-decf (net-serving net)))))
+        (begun)
+        (handler-case (progn (spawn (lambda () (unwind-protect (run-served (net-rules net) f served where theirs) (ended))))
+                             ours)
+          (error () (ended) (end-socket ours) (end-socket theirs) nil))))))
 
 (defun run-served (network f served where fd)
   (let ((s nil) (failure nil))

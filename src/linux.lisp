@@ -255,6 +255,7 @@
   ;; The sessions of the programs Cmds started in the image, for machine-kill-image-programs; those that ended are let go now and then
   (image-programs nil) (image-programs-lock (sb-thread:make-mutex :name "image's programs"))
   (closed nil)
+  (peer nil)             ; its place on a network of machines (netjoin.lisp)
   (guest-lock (sb-thread:make-mutex :name "guest end"))
   (guest-done nil)
   (mounts nil)           ; the paths of its mounts, in the order they were made
@@ -317,7 +318,7 @@
        ,m)))
 
 (defun new-machine (&key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes
-                      randomize-addresses mounts programs max-host-programs network console (wasm (default-wasm)) cache jit)
+                      randomize-addresses mounts programs max-host-programs network join name aliases disconnected console (wasm (default-wasm)) cache jit)
   "Start a machine and return once the kernel starts running (the first program waits for the guest to boot;
    same as go-linux's New). image is an image path or the result of open-image-file. On a container's image programs run in the
    image's root, which this waits for, as user, in the directory and with the environment that the image names, under env, work-dir
@@ -336,32 +337,43 @@
    network is what the guest may reach outside, by name lookups, TCP and UDP: nil (it has no network device), t (anything
    but internal networks), a list of patterns (destination-matches-p), a predicate of a destination, or what make-network
    returns, which can also permit internal networks. With it, this waits for the guest to boot and configure its
-   network: a fraction of a second, but about a minute when the kernel is run for the first time (see compile-kernel)."
-  (let* ((network (as-network network))
+   network: a fraction of a second, but about a minute when the kernel is run for the first time (see compile-kernel).
+   join is a network of machines (make-machine-network), and name what the others on it call this one, which is also its host
+   name; aliases are other names for it, which several may share. Whatever network says, they reach each other's servers on
+   127.0.0.1, at every TCP port. disconnected true: none finds it until machine-network-connect. This waits as with network."
+  (let* ((peer (read-join join name aliases disconnected))
+         (network (or (as-network network) (and peer (make-network))))
          (mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
          (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                               randomize-addresses console wasm cache jit network)))
+                               randomize-addresses console wasm cache jit network peer)))
     (preparing-machine (m)
       (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
-      ;; After the network, whose name servers it has, and before what lies in it
+      ;; After the network, whose name servers it has, and its own name, and before what lies in it
       (let ((deadline (deadline-from +prepare-timeout+)))
+        (name-machine m deadline)
         (enter-image m deadline)
         (mount-all m mounts deadline)
         (install-programs m programs max-host-programs deadline)))))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                          randomize-addresses console wasm cache jit network &optional snapshot)
-  "snapshot: what the machine goes on from (restore-machine) instead of booting."
+                          randomize-addresses console wasm cache jit network peer &optional snapshot)
+  "peer: its place on a network of machines, which this takes. snapshot: what the machine goes on from (restore-machine) instead of
+   booting; then the others do not find it yet (peer-found)."
   (let ((state (new-kernel-state)) (started nil))
     (with-state (state)
       (unwind-protect
-           (prog1 (sb-thread:with-mutex (*machine-lock*)
-                    (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                                    randomize-addresses console wasm cache jit network snapshot))
-             (setf started t))
+           (progn
+             (when peer (peer-join peer))
+             (let ((m (sb-thread:with-mutex (*machine-lock*)
+                        (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                                        randomize-addresses console wasm cache jit network peer snapshot))))
+               (when (and peer (not snapshot)) (peer-found peer))
+               (setf started t)
+               m))
         ;; What it was given already; nobody else would give it back. Without the lock: it may wait
         (unless started
+          (when peer (peer-leave peer))
           ;; The kernel first: net-close may wait, and be left
           (unwind-protect (end-kernel)
             (when *net* (ignore-errors (net-close *net*)))))))))
@@ -374,7 +386,7 @@
        (error (,e) (error 'linux-error :message (format nil "linux: ~@[~a: ~]~a" ,what ,e) :cause ,e)))))
 
 (defun start-in-state (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                       randomize-addresses console wasm cache jit network snapshot)
+                       randomize-addresses console wasm cache jit network peer snapshot)
   "Fill the present state, a new one, start its kernel and return its machine."
   (with-linux-errors ("kernel") (use-kernel wasm (if cache (cache-in cache wasm) (default-cache wasm))))
   (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
@@ -393,15 +405,16 @@
         *direct* (eq jit :direct)
         *jit* (and jit (not *direct*))
         *console* (or console (make-broadcast-stream))
-        *net* (and network (make-net :rules network)))
+        *net* (and network (make-net :rules network :peer peer)))
   (with-linux-errors ("the kernel cannot be started") (ready-state))
   (when snapshot (place-snapshot snapshot))
   (let ((m (%make-machine :state (current-state) :env env :work-dir work-dir :user user :exec-timeout exec-timeout
-                          :max-output max-exec-output-bytes :net *net*
+                          :max-output max-exec-output-bytes :net *net* :peer peer
                           :image-config (and (plusp (length *disks*)) (disk-config (aref *disks* 0))))))
     ;; First: if it cannot be started, there is no machine that would seem to run
     (when *net* (start-network m *net*))
     (with-linux-errors ("the kernel cannot be started") (start-machine snapshot))
+    (when peer (setf (peer-machine peer) m))
     m))
 
 (defun start-network (m net)
@@ -421,6 +434,8 @@
   (unwind-protect
        ;; Waited for once: also if that was left, or a task did not end
        (with-state ((machine-state m)) (end-kernel (if (machine-closed m) 0 10)))
+    ;; Each time: an earlier one may have been interrupted
+    (when (machine-peer m) (peer-leave (machine-peer m)))
     (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m))
                   (setf (machine-closed m) t) ; no more come after this
                   (shiftf (machine-closers m) nil)))
@@ -818,6 +833,11 @@ up || { rm -f /run/kw-net.msg; /usr/lib/kw/net background; up; } || { echo 'no D
     (deadline-exceeded (e)
       (error 'deadline-exceeded :message "linux: network: the guest did not configure it in time" :cause e))
     (linux-error (e) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e))))
+
+(defun name-machine (m deadline)
+  "A machine on a network of machines is called by its name there."
+  (when (machine-peer m)
+    (prepare-guest m "the machine's name" (list "hostname" (peer-host-name (machine-peer m))) :deadline deadline)))
 
 ;;; ---- Guest end (go-linux's internal/hostprog/guest; an aarch64 Go executable for the guest) ----
 

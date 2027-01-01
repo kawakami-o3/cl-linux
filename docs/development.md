@@ -19,6 +19,7 @@
 | `src/connect.lisp` | Connections to the guest's servers and published ports (go-linux's `forward.go`, `ready.go`) |
 | `src/netrule.lisp` | Rules for where a guest may connect to (go-linux's `internal/netrule`) |
 | `src/netserve.lisp` | Lisp functions as the other end of the guest's connections |
+| `src/netjoin.lisp` | Networks of machines: names, addresses, and what carries a connection to another machine (go-linux's `network.go`) |
 | `src/netloop.lisp` | The thread that carries a machine's network, and the work it gives to others |
 | `src/dns.lisp` | The DNS server the guest sees (go-linux's `internal/netstack`, `internal/egress`) |
 | `src/nettcp.lisp` | The guest's TCP connections, as a state machine without sockets (go-linux's `internal/netstack`) |

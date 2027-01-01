@@ -60,6 +60,7 @@
 (defstruct net
   (state (current-state) :read-only t)  ; its kernel's
   (rules (make-network) :read-only t)   ; where the guest may go (netrule.lisp)
+  (peer nil :read-only t)               ; its machine's place on a network of machines (netjoin.lisp)
   (resolve *resolve-host* :read-only t)
   ;; Only the network's thread touches these
   (mac *guest-mac*)                     ; where frames for the guest go, as it last showed it
@@ -69,6 +70,7 @@
   (asking 0) (resolving 0)              ; how many wait for the user's predicate, and for the host's resolver
   (directing 0)                         ; calls of its connect function under way
   (serving 0 :type sb-ext:word)         ; functions of the user's that are a connection's other end; also counted down by their threads
+  (carrying 0 :type sb-ext:word)        ; the same of its connections to fellow machines
   (resolved (make-resolved))            ; the names of the addresses the guest was given
   (tcps (make-hash-table))              ; the guest's connections (nettcp.lisp)
   (iss (random (ash 1 32) (make-random-state t))) ; the first number of the last one: here, of none
