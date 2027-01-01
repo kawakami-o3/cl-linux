@@ -758,7 +758,7 @@
                           (args (spopn fs (length (functype-params ft)))))
                      (declare (ignore _tab))
                      (push-call-results fs (functype-results ft)
-                                        `(funcall (the function (svref cl-linux.kernel::**table** ,i)) ,@args))))
+                                        `(funcall (the function (cl-linux.kernel::table-function ,i ,(type-number ft))) ,@args))))
       ;; ---- parametric ----
       ((= op #x1a) (spop fs))
       ((or (= op #x1b) (= op #x1c))

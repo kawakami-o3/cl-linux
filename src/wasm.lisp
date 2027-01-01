@@ -58,6 +58,16 @@
     (#x70 :funcref) (#x6f :externref)))
 
 (defstruct functype params results)
+(defun type-number (ft)
+  "A number for a function's type: the same for the same type in any module, and never 0. Signals an error for a
+   type that has none: one with several results, with vectors or references, or with too many parameters."
+  (flet ((digit (vt) (or (position vt '(nil :i32 :i64 :f32 :f64)) (error "no number for a function type with ~a" vt))))
+    (when (rest (functype-results ft)) (error "no number for a function type with several results"))
+    ;; Digits from 1 to 4 in base 4: also lists of different lengths differ
+    (let ((n (+ 1 (digit (first (functype-results ft)))
+                (* 5 (reduce (lambda (n vt) (+ (* 4 n) (digit vt))) (functype-params ft) :initial-value 0)))))
+      (unless (typep n '(unsigned-byte 32)) (error "no number for a function type with ~d parameters" (length (functype-params ft))))
+      n)))
 (defstruct import module name kind desc)
 (defstruct global type mutable init)
 (defstruct func index type locals body-start body-end)

@@ -2224,7 +2224,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (flet ((state ()
            (let ((k (new-kernel-state)))
              (with-state (k)
-               (setf cl-linux.kernel::**table** (make-array 2000 :initial-element 'none) *jit-open* t
+               (setf cl-linux.kernel::**table** (make-array 2000 :initial-element 'none)
+                     cl-linux.kernel::**types** (make-array 2000 :element-type '(unsigned-byte 32) :initial-element +jit-type+)
+                     *jit-open* t
                      (gethash 1999 *jit-slots*) (make-jit-slot :stub 'stub :gen 1)))
              k))
          (held (k) (with-state (k) (svref cl-linux.kernel::**table** 1999)))
@@ -2290,6 +2292,29 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
              (and (jit-slot-usable-p (- n 1024)) (jit-slot-usable-p (1- n))
                   (not (jit-slot-usable-p (- n 1025))) (not (jit-slot-usable-p n))
                   (= (jit-host-compile 0 100 (- n 2000) 0) -1)))
+      (let ((types cl-linux.kernel::**types**))
+        (check "all of kwemu's slots have its type" (loop for s from (- n 1024) below n always (jit-slot-usable-p s)))
+        (check "the table's types are its functions'"
+               (and (= n (length types))
+                    (loop for s below n for fi = (gethash s *slot-funcs*)
+                          always (= (aref types s) (if fi (type-number (func-type-of *m* fi)) 0)))))
+        ;; The types are all machines'. Not the slot used below: a compile of this may end late
+        (let ((slot (- n 2)) (other (copy-seq types)) (module (wasm-module '(#x20 1))) (at 4096))
+          (setf (aref other slot) (1+ +jit-type+))
+          (flet ((answer (types)
+                   ;; The guest's memory as it was after
+                   (let ((was (copy-out at (length module))) (held (svref cl-linux.kernel::**table** slot)))
+                     (unwind-protect
+                          (progn (setf cl-linux.kernel::**types** types)
+                                 (mem-put at module)
+                                 (list (jit-host-compile at (length module) slot 0) (eq held (svref cl-linux.kernel::**table** slot))))
+                       (mem-put at was)
+                       (jit-host-free slot)))))
+            (unwind-protect
+                 (progn
+                   (check "a slot of another type gets no module, and keeps what it has" (equal '(-1 t) (answer other)))
+                   (check "the same module is taken for one of kwemu's" (= +jit-slow+ (first (answer types)))))
+              (setf cl-linux.kernel::**types** types)))))
       (let ((stub (jit-slot-stub-of slot)))
         (setf (svref cl-linux.kernel::**table** slot) #'identity
               (gethash slot *jit-slots*) (make-jit-slot :stub stub))

@@ -245,7 +245,7 @@
 (defun read-snapshot (source)
   "The snapshot that write-snapshot wrote to source, a file's path or an input stream of octets (of which no more than the
    snapshot is read), for restore-machine; snapshot-close gives its memory back. Read only what you wrote yourself or got from
-   someone you trust: a snapshot is a whole machine, and one made on purpose could get out of the guest."
+   someone you trust: a snapshot is a whole machine, and whoever makes one on purpose decides what its kernel does."
   (naming-file-errors ("read the snapshot")
     (if (streamp source)
         (read-snapshot-octets source)

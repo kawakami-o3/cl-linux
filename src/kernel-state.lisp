@@ -116,7 +116,7 @@
       (and (every #'unset-p *state-names*)
            (= +nowhere+ (cl-linux.kernel::k-base k))
            (null (cl-linux.kernel::k-stop k)) (every #'null (cl-linux.kernel::k-imports k))
-           (equal '(0 0 0) (list (length (cl-linux.kernel::k-table k)) (cl-linux.kernel::k-mem-pages k) (cl-linux.kernel::k-max-pages k)))
+           (equal '(0 0 0 0) (list (length (cl-linux.kernel::k-table k)) (length (cl-linux.kernel::k-types k)) (cl-linux.kernel::k-mem-pages k) (cl-linux.kernel::k-max-pages k)))
            (every #'zerop (let ((cl-linux.kernel::*k* k)) (cl-linux.kernel::kernel-globals)))))))
 
 (defmacro with-state ((state) &body body)

@@ -191,9 +191,8 @@
   (loop for g in (module-globals *m*) for i from 0
         do (setf (cl-linux.kernel::global-at i) (eval-const (global-init g)))))
 
-(defun trap-slot (&rest args) (declare (ignore args)) (cl-linux.kernel::trap "call_indirect to an empty table slot"))
-
-(defvar *table-module* nil "The module that *table-slots* and *slot-funcs* are of")
+(defvar *table-module* nil "The module that *table-slots*, *slot-funcs* and *table-types* are of")
+(defvar *table-types* nil "The type-number of the function in each slot of the table, 0 for an empty one: all machines' k-types")
 
 (defun active-elements (function)
   "Call function with each slot of the function table that the module fills, and the index of the function."
@@ -209,11 +208,17 @@
     (setf *table-module* nil)
     (clrhash *table-slots*)
     (clrhash *slot-funcs*)
-    (active-elements (lambda (slot fi) (push slot (gethash fi *table-slots*)) (setf (gethash slot *slot-funcs*) fi)))
+    (let ((types (make-array (limits-min (second (first (module-tables *m*)))) :element-type '(unsigned-byte 32) :initial-element 0)))
+      (active-elements (lambda (slot fi)
+                         (push slot (gethash fi *table-slots*))
+                         (setf (gethash slot *slot-funcs*) fi
+                               (aref types slot) (type-number (func-type-of *m* fi)))))
+      (setf *table-types* types))
     (setf *table-module* *m*))
-  (let ((tab (make-array (limits-min (second (first (module-tables *m*)))) :initial-element #'trap-slot)))
+  ;; An empty slot holds no function: its type, 0, is nobody's
+  (let ((tab (make-array (length *table-types*) :initial-element 0)))
     (active-elements (lambda (slot fi) (setf (svref tab slot) (fdefinition (func-name fi)))))
-    (setf cl-linux.kernel::**table** tab)))
+    (setf cl-linux.kernel::**table** tab cl-linux.kernel::**types** *table-types*)))
 
 ;;; ---- Memory reads and writes (host side) ----
 
@@ -1002,7 +1007,7 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "5"
+(defparameter *translator-version* "6"
   "Bump when the translator's output, or a fix (fix.lisp), changes. It is part of the cache's location, so stale caches are not used.")
 
 (defun default-wasm ()
@@ -1127,7 +1132,8 @@
         (try-to-stop "the translator" #'release-direct)
         (try-to-stop "the memory" #'release-memory))
       ;; Its user may keep the machine for long
-      (setf *initrd* nil cl-linux.kernel::**table** (vector) *console* (make-broadcast-stream))
+      (setf *initrd* nil cl-linux.kernel::**types** (make-array 0 :element-type '(unsigned-byte 32)) cl-linux.kernel::**table** (vector)
+            *console* (make-broadcast-stream))
       (clrhash *files*)
       (let ((state (current-state)))
         (sb-thread:with-mutex (*kernels-lock*) (setf *kernels* (remove state *kernels*)))))))
