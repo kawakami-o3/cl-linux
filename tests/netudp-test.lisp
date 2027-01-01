@@ -189,7 +189,10 @@
   (let ((from (nth-value 1 (got net s))) (f (first (net-all-flows net))))
     (decf (flow-active f) 50) (reply s from "y") (heard net) (expect "one from the remote counts" (< (- (now-seconds) (flow-active f)) 5) t)
     ;; More than the guest takes
-    (dotimes (i 400) (reply s from "flood"))
+    ;; In two parts: a socket of Linux does not hold as many as that
+    (dotimes (i 200) (reply s from "flood"))
+    (rounds-until net (lambda () (= (net-datagrams net) 200)) 3)
+    (dotimes (i 200) (reply s from "flood"))
     (rounds-until net (lambda () (= (net-datagrams net) 256)) 3) (round-of net)
     (expect "of those that wait for the guest, only so many" (list (net-datagrams net) (net-datagrams-waiting net)) '(256 t))
     (expect "nothing spins meanwhile" (sleeps-p net) t)

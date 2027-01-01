@@ -157,7 +157,9 @@
 (defun call-with-files (fn source)
   (let* ((native (native-path source))
          (mode (handler-case (sb-posix:stat-mode (sb-posix:stat native)) (sb-posix:syscall-error (e) (host-fail (sb-posix:syscall-errno e))))))
-    (cond ((sb-posix:s-isdir mode)
+    (cond ((and (sb-posix:s-isdir mode) (not (host-dirs-p)))
+           (error 'no-host-dirs :message "a directory can be read on macOS only: make a tar archive of it"))
+          ((sb-posix:s-isdir mode)
            (let ((d nil))
              (unwind-protect
                   (progn

@@ -60,7 +60,7 @@ Options of `run`, which go before the image. What is behind the image is the pro
 | Option | |
 |---|---|
 | `-p [HOST:]HOSTPORT:PORT[/udp]` | A port of this computer that leads to one of the program's. HOST is an IPv4 address, 127.0.0.1 unless given; HOSTPORT 0 is one that is free. Which it is, is written to standard error |
-| `-v DIR:PATH[:ro]` | A directory of this computer at PATH (on macOS). It is made if it is not there. DIR begins with `/`, `.` or `..`: there are no named volumes |
+| `-v DIR:PATH[:ro]` | A directory of this computer at PATH (on macOS only, so far; an error on Linux). It is made if it is not there. DIR begins with `/`, `.` or `..`: there are no named volumes |
 | `-e NAME=VALUE` | The environment; `-e NAME` passes this process's value on |
 | `-w DIR` `-u USER` | The program's directory and user |
 | `--entrypoint PROGRAM` | Instead of the image's; the image's default arguments are left out too |
@@ -103,7 +103,7 @@ needs no files of these, no Roswell and no cache. Without an image it is the com
 
 - All arguments of the executable are the program's; if there are any, they replace ARG... It has no options of its own.
 - The options are read at each start: `-v ./site:...` is a directory where it is started, `-e NAME` has the value of that time.
-- It runs on the operating system and processor that it was made on. One made with Homebrew's SBCL needs Homebrew's `zstd` there too; one made with Roswell's does not.
+- It runs on the operating system and processor that it was made on; on Linux, with a glibc no older than SBCL needs there. One made with Homebrew's SBCL needs Homebrew's `zstd` there too; one made with Roswell's does not.
 - What the kernel compiled on this computer so far is in it. Functions that are used for the first time are compiled as they are needed, and kept in the user's cache if that can be written to.
 - On macOS it cannot be signed, as is so for all of SBCL's executables.
 - Values of `-e NAME=VALUE` are in it, for all who have the file, and paths of the computer that it was made on.

@@ -53,7 +53,9 @@
 
 ## 必要なもの
 
+- arm64 の macOS か Linux。Linux (glibc。Debian 13 で確認済み) では、ホストのディレクトリのマウントと `:jit :direct` はまだ使えない。
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
+- `curl`。下のファイルと、コンテナのイメージの取得に使う。
 - カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
   [直してある](docs/development.md#how-it-fits-together)。
 - (コンテナのイメージ、コピー、Lisp の関数で作るゲストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム

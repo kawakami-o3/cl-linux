@@ -226,6 +226,10 @@
           (attempt (format nil "the published port ~a:~d: not all that was sent has been taken" (published-port-host p) (published-port-port p))
                    (lambda (seconds) (published-port-shutdown p :timeout seconds))))))))
 
+(defun check-volumes (volumes)
+  "An error if there are some where they cannot be: before an image is pulled."
+  (when (and volumes (not (host-dirs-p))) (error 'no-host-dirs :message "linux: -v works on macOS only")))
+
 (defun call-with-mounts (fn volumes)
   (let ((directories '()))
     (unwind-protect
@@ -305,6 +309,7 @@
           (jit (jit-option options)))
       (failing-with 125
         (lambda ()
+          (check-volumes volumes)
           (check-kernel)
           (let ((image (if own-image (funcall own-image) (oci :ensure-image name))))
             (lambda ()

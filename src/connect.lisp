@@ -218,6 +218,7 @@
   (cv (sb-thread:make-waitqueue))
   (carrying 0)                          ; connections whose guest's side has not ended, and the serving
   (outside nil)                         ; the host's sockets it carries
+  (server nil)                          ; the thread that serves it, while it does
   (closer nil)                          ; what machine-close calls for it
   (closed nil))
 
@@ -386,9 +387,12 @@
           (sb-thread:make-thread (lambda ()
                                    (unwind-protect
                                         ;; Whatever fails in the serving ends it, not the process
-                                        (ignore-errors (if (string= network "tcp") (serve-tcp p) (serve-udp p)))
+                                        (ignore-errors
+                                         (sb-thread:with-mutex ((published-port-lock p)) (setf (published-port-server p) sb-thread:*current-thread*))
+                                         (if (string= network "tcp") (serve-tcp p) (serve-udp p)))
                                      ;; The socket is closed by published-port-close alone (under its lock)
                                      (published-port-close p)
+                                     (sb-thread:with-mutex ((published-port-lock p)) (setf (published-port-server p) nil))
                                      (port-release p)))
                                  :name (format nil "publish ~a" host-address))
           p)))))
@@ -399,13 +403,20 @@
     (unless (published-port-closed p)
       (setf (published-port-closed p) t)
       ;; At once: a connection made after the close must not be taken
+      ;; On Linux a socket that is closed while the serving thread polls it lives until that returns, which the shutdown has it do
+      (ignore-errors (sb-bsd-sockets:socket-shutdown (published-port-socket p) :direction :io))
       (ignore-errors (sb-bsd-sockets:socket-close (published-port-socket p)))
       (when (published-port-closer p)
         (remove-machine-closer (published-port-machine p) (published-port-closer p))))
     ;; Once the machine has stopped, the host's side of what it carries is ended too
     (when (machine-stopped-p (published-port-machine p))
       (dolist (s (published-port-outside p))
-        (ignore-errors (sb-bsd-sockets:socket-shutdown s :direction :io)))))
+        (ignore-errors (sb-bsd-sockets:socket-shutdown s :direction :io))))
+    ;; And the port is free for another only then. The shutdown makes that soon, unless the thread is busy with a datagram
+    #-darwin
+    (loop with deadline = (deadline-from 0.2)
+          until (or (member (published-port-server p) (list nil sb-thread:*current-thread*)) (past-p deadline))
+          do (timed-wait (published-port-cv p) (published-port-lock p) deadline)))
   nil)
 
 (defun published-port-shutdown (p &key timeout)

@@ -334,6 +334,14 @@
 
 ;;; ---- The host's resolver: this host alone ----
 (expect "localhost" (resolve-host "localhost") '(#x7f000001))
+(let ((*hosts-file* (format nil "~a/dns-test-hosts-~d" (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")) (sb-posix:getpid))))
+  (with-open-file (s *hosts-file* :direction :output :if-exists :supersede)
+    (format s "# 10.0.0.9 commented~%10.0.0.1~cone.test  One-Alias.test # two.test~%~%::1 one.test six.test~%10.0.0.2 one.test~%10.0.0.1 one.test~%300.1.1.1 bad.test~%::FFFF:10.0.0.4 mapped.test~%10.0.0.3" #\Tab))
+  (expect "names of a hosts file" (mapcar #'addresses-in-hosts-file '("one.test" "ONE-ALIAS.test" "two.test" "six.test" "bad.test" "commented" "10.0.0.1" "" "mapped.test"))
+          '((#x0a000001 #x0a000002) (#x0a000001) () () () () () () (#x0a000004)))
+  (expect "they come before the resolver's" (resolve-host "one.test") '(#x0a000001 #x0a000002))
+  (delete-file *hosts-file*)
+  (expect "one that is not there has none" (addresses-in-hosts-file "one.test") nil))
 (let ((threads (loop repeat 8 collect (sb-thread:make-thread (lambda () (loop repeat 50 always (equal (resolve-host "localhost") '(#x7f000001))))))))
   (dotimes (i 20) (sb-ext:gc))
   (expect "asked by many threads amid garbage collections" (mapcar #'sb-thread:join-thread threads) (make-list 8 :initial-element t)))

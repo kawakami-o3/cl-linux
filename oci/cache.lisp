@@ -131,7 +131,7 @@
 
 (defun load-image (source &key cache-directory)
   "The image in source as a file that new-machine takes as :image, whose programs then run in a container of the image. source is a tar
-   archive that docker save, podman save or another tool wrote, or the directory of an OCI image layout. The image is converted once: the
+   archive that docker save, podman save or another tool wrote, or (on macOS only, so far) the directory of an OCI image layout. The image is converted once: the
    file is kept in cache-directory (cl-linux/images in the user's cache directory). Of several variants the one for linux/arm64 is
    taken; no-variant if there is none."
   (call-with-image

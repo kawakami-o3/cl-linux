@@ -86,11 +86,10 @@
              (ignore-errors
               (machine-exec m (list "sh" "-c" "cd /tmp && echo a | cat > cl-linux.$$ && ls -l / > /dev/null; rm -f cl-linux.$$
 if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeout 60)))))
-    (let ((fs (open-host-dir directory)))
-      (unwind-protect (handler-case (try (list (make-mount :path "/mnt" :fs fs)))
-                        ;; Mounts need macOS
-                        (error () (try '())))
-        (host-dir-close fs)))))
+    (if (host-dirs-p)
+        (let ((fs (open-host-dir directory)))
+          (unwind-protect (try (list (make-mount :path "/mnt" :fs fs))) (host-dir-close fs)))
+        (try '()))))
 
 (defun warm-up-in-child (options image)
   (let ((directory (sb-posix:mkdtemp (format nil "~a/cl-linux-XXXXXX" (directory-for-temporaries)))))
@@ -156,7 +155,7 @@ if cd /mnt; then echo a > f; cat f; ls -l; mkdir d; mv f d; rm -r d; fi") :timeo
     (let ((file (getf options :output)) (image nil) (option-argv (ldiff argv rest)))
       (when (or (null file) (string= file "") (and (null rest) (cddr options))) (usage))
       ;; What is wrong is told now, not when the executable runs
-      (mapc #'parse-port (getf options :publish)) (mapc #'parse-volume (getf options :volume)) (parse-env (getf options :env))
+      (mapc #'parse-port (getf options :publish)) (check-volumes (mapcar #'parse-volume (getf options :volume))) (parse-env (getf options :env))
       (network options) (jit-option options)
       (when (and (equal (getf options :entrypoint) "") (null (rest rest))) (misuse "--entrypoint \"\" leaves no program to run: give one after IMAGE"))
       (when (ignore-errors (= sb-posix:s-ifdir (logand sb-posix:s-ifmt (sb-posix:stat-mode (sb-posix:stat file))))) (misuse "-o ~a: it is a directory" file))

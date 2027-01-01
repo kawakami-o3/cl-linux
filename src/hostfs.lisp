@@ -122,10 +122,15 @@
 (defmethod print-object ((d host-dir) s)
   (print-unreadable-object (d s :type t) (format s "~a~:[~; closed~]" (host-dir-path d) (host-dir-closed d))))
 
+(define-condition no-host-dirs (linux-error) ()
+  (:default-initargs :message "linux: host directories are supported on macOS only"))
+
+(defun host-dirs-p () "Whether open-host-dir works on this operating system." #+darwin t #-darwin nil)
+
 (defun open-host-dir (path)
   "Open a directory of the host for a mount. Close it (host-dir-close) after the machines that mount it."
   #-darwin (declare (ignore path))
-  #-darwin (lerror "linux: host directories are supported on macOS only")
+  #-darwin (error 'no-host-dirs)
   #+darwin
   (let* ((name (handler-case (sb-ext:native-namestring (truename (uiop:ensure-directory-pathname path)))
                  (file-error () (p9-fail :enoent))))
