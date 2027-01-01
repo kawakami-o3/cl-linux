@@ -1,7 +1,7 @@
 ;;;; Tests of the public API: the same checks as go-linux's linux_test.go, cmd_errors_test.go, signal_test.go,
 ;;;; the parts of machine_errors_test.go and image_test.go on the base system, mount_test.go, program_test.go,
 ;;;; process_test.go, process_errors_test.go, fs_test.go, fs_links_test.go and oci/machine_test.go (of images, snapshots
-;;;; and the network, what there is so far). Each test boots its own machine and closes it: one runs at a time.
+;;;; and the network, what there is so far). Each test boots its own machine and closes it; those of "many" have several.
 ;;;;
 ;;;;   UNKERNEL_WASM=... GO_LINUX_GUEST_END=.../guest.linux-arm64 \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp
@@ -1253,7 +1253,7 @@
              (/= 0 (exec-result-exit-code (exec-sh m "ls -a / | grep go-linux-fs")))))))
 
 (deftest test-fs-close "fs"
-  ;; TestFSCloseAndMount without the second machine (one machine runs at a time here).
+  ;; TestFSCloseAndMount without the second machine (not possible here yet).
   (with-test-machine (m)
     (sh m "echo shared > /tmp/note")
     (let ((f (machine-fs m :timeout 120)))
@@ -1905,7 +1905,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
            (check-next-machine what)))
 
 (deftest test-no-more-threads "robust"
-  (labels ((busy () "How many threads run a task of the kernel started last." (if *last-booted* (ks-busy-workers *last-booted*) 0))
+  (labels ((busy () "How many threads run a task of a kernel." (reduce #'+ (running-kernels) :key #'ks-busy-workers))
            (without-idle (function)
              (kernel-busy-p)
            (let ((idle (sb-thread:with-mutex (*idle-lock*) (shiftf *idle* nil))))
@@ -2037,7 +2037,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (setf *jit-cache-dir* nil)
       ;; The compiles running when the machine ended still write there
       (loop repeat 600
-            until (sb-thread:with-mutex (*jit-lock*) (zerop *jit-compiling*)) do (sleep 0.1))
+            until (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*)) do (sleep 0.1))
       (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore)))
   (with-test-machine (m)
     (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))
@@ -2243,8 +2243,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
              (and (jit-slot-usable-p (- n 1024)) (jit-slot-usable-p (1- n))
                   (not (jit-slot-usable-p (- n 1025))) (not (jit-slot-usable-p n))
                   (= (jit-host-compile 0 100 (- n 2000) 0) -1)))
-      (let ((stub (sb-thread:with-mutex (*jit-lock*) (jit-slot-stub (jit-slot-of slot)))))
-        (setf (svref cl-linux.kernel::**table** slot) #'identity)
+      (let ((stub (jit-slot-stub-of slot)))
+        (setf (svref cl-linux.kernel::**table** slot) #'identity
+              (gethash slot *jit-slots*) (make-jit-slot :stub stub))
         (jit-host-free slot)
         (check "a free puts back kwemu's stub, compiled (not the stub that compiles itself on its first call)"
                (and (eq (svref cl-linux.kernel::**table** slot) stub)
@@ -2775,9 +2776,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                    (list (loop for fd below 1000 count (eql ino (ignore-errors (sb-posix:stat-ino (sb-posix:fstat fd))))) (length *spare-memory*))))))
     (with-open-file (s image :direction :output :element-type '(unsigned-byte 8)) (write-sequence (make-octets 65536) s))
     (setf before (funcall held))
-    (check "the one reservation is free" (equal before '(0 1)))
+    (check "no reservation is taken" (and (zerop (first before)) (plusp (second before)) (null (running-kernels))))
     (with-test-machine (m :image image)
-      (check "a machine has it, and its disk" (equal (funcall held) (list (1+ (first before)) 0))))
+      (check "a machine has it, and its disk" (equal (funcall held) (list 1 (1- (second before))))))
     (check "closed, it gives back both" (equal (funcall held) before))
     (flet ((fails (what name)
              (check (format nil "~a: no machine" what)
@@ -2802,7 +2803,8 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (let ((m (boot-machine :image image)))
       (failure (machine-exec m '("sh" "-c" "poweroff -f") :timeout 60))
       (check "one that ends by itself and is left" (wait-for 30 (lambda () (machine-stopped-p m))))
-      (with-test-machine (m2) (check "the next has the reservation, and the disk is closed" (equal (funcall held) (list (first before) 0))))
+      (check "it has given back both" (wait-for 10 (lambda () (equal (funcall held) before))))
+      (with-test-machine (m2) (check "the next has the reservation, and the disk is closed" (equal (funcall held) (list 0 (1- (second before))))))
       (machine-close m)
       (check "closed after that one, it gives nothing back twice" (equal (funcall held) before)))))
 
@@ -2827,8 +2829,8 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (with-test-machine (m)
       (check "the next machine has a network" (string= (output m *address*) (nl "10.0.2.15/24"))))))
 
-;;; ---- Snapshots: snapshot_test.go and snapshot_file_test.go, and program_test.go's of restored machines. One machine runs at a time here: where go-linux's tests
-;;; run the saved machine and the restored ones side by side, these run them one after another ----
+;;; ---- Snapshots: snapshot_test.go and snapshot_file_test.go, and program_test.go's of restored machines. Where go-linux's tests
+;;; run the saved machine and the restored ones side by side, these run them one after another; side by side: "many" ----
 
 (defun restore-test-machine (s &rest args)
   (apply #'restore-machine s (append args (list :console *console-log*)
@@ -3078,7 +3080,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         (check "a bad program" (typep (failure (restore-test-machine s :programs (list (make-program :path "bin/tool" :run #'identity)))) 'linux-error))
         (let ((e (failure (restore-test-machine s :mounts (list (make-mount :path "/tmp/file" :fs d))))))
           (check "one the guest cannot make" (and (typep e 'linux-error) (search "mount /tmp/file" (princ-to-string e)))))
-        (check "the machine is closed then" (ks-result *last-booted*))
+        (check "the machine is closed then" (null (running-kernels)))
         (with-restored-test-machine (m s :mounts (list (make-mount :path "/work" :fs d)))
           (check "the next is good" (string= (output m "cat /work/name /tmp/file") (nl "text" "file"))))))))
 
@@ -4109,6 +4111,249 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
               (check (format nil "saved with ~s, restored with ~s" from to) (and (string= (output m sum) want) (string= (output m *still-ticking*) (nl "ticking"))))
               (when to
                 (check "which works there" (plusp (getf (machine-jit-stats m) (if (eq to :direct) :native :requests))))))))))))
+
+;;; ---- Several machines at the same time ----
+
+(defun writable (path) (format nil "~a:rw" path))
+(sb-ext:defglobal **compiles** '())
+
+(defun jits ()
+  "Those that work here."
+  (if (and (member :arm64 *features*) (member :darwin *features*)) '(nil t :direct) '(nil t)))
+
+(defun at-once (&rest functions)
+  "Call the functions, each on a thread of its own, and return what they return, in their order; an error is returned too."
+  (mapcar #'sb-thread:join-thread
+          (loop for f in functions
+                collect (let ((f f)) (sb-thread:make-thread (lambda () (handler-case (funcall f) (error (e) e))) :name "test")))))
+
+(defmacro with-machines ((machines &rest boots) &body body)
+  "Run body with the list of what boots, argument lists of boot-machine, give: started at once."
+  `(let ((,machines (apply #'at-once (mapcar (lambda (args) (lambda () (apply #'boot-machine args))) (list ,@boots)))))
+     (unwind-protect (progn (dolist (m ,machines) (when (typep m 'condition) (error m))) ,@body)
+       (apply #'at-once (mapcar (lambda (m) (lambda () (unless (typep m 'condition) (machine-close m)))) ,machines)))))
+
+(defun tell (in line) (bpipe-write in (utf8 (nl line))))
+(defun answer (out line)
+  "What comes from the pipe out, up to as many octets as line has with its end."
+  (let* ((buf (make-octets (1+ (length line)))) (n 0))
+    (loop while (< n (length buf))
+          do (let ((k (bpipe-read-some out buf n))) (if (and k (plusp k)) (incf n k) (return))))
+    (str (subseq buf 0 n))))
+
+(deftest test-machines-run-at-the-same-time "many"
+  (let ((work "echo $NAME > /tmp/name; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo $((i*7919%65536)); done | sort -n | md5sum; cat /tmp/name; ls /tmp"))
+    (dolist (kinds (append (mapcar (lambda (jit) (list jit jit)) (jits)) (list (append (jits) (jits)))))
+      (with-machines (machines (list :jit (first kinds) :env '("NAME=m0")) (list :jit (second kinds) :env '("NAME=m1"))
+                               (list :jit (or (third kinds) nil) :env '("NAME=m2")))
+        (let* ((alone (output (first machines) work))
+               (sum (subseq alone 0 (position #\Newline alone)))
+               (outs (apply #'at-once (mapcar (lambda (m) (lambda () (output m work))) machines))))
+          (check (format nil "~s: each computes what it should, with its own environment and files" kinds)
+                 (equal outs (loop for i below 3 collect (nl sum (format nil "m~d" i) "name"))))
+          ;; A program of each that runs all the time, and is spoken to in turn
+          (let* ((cats (mapcar (lambda (m) (machine-command m "cat")) machines))
+                 (ins (mapcar #'cmd-stdin-pipe cats)) (outs (mapcar #'cmd-stdout-pipe cats)))
+            (mapc #'cmd-start cats)
+            (check "programs of each run side by side"
+                   (loop for round below 5
+                         always (loop for in in ins for out in outs for i from 0
+                                      always (let ((line (format nil "~d.~d" round i)))
+                                               (tell in line) (string= (nl line) (answer out line))))))
+            (machine-close (first machines))
+            (check "one is closed: its program ends" (typep (failure (cmd-wait (first cats) :timeout 20)) 'machine-stopped))
+            (check "and those of the others go on"
+                   (loop for in in (rest ins) for out in (rest outs)
+                         always (progn (tell in "still") (string= (nl "still") (answer out "still")))))
+            (check "as the machines do" (equal (apply #'at-once (mapcar (lambda (m) (lambda () (output m "cat /tmp/name"))) (rest machines)))
+                                               (list (nl "m1") (nl "m2"))))
+            (check "nothing reaches another through the closed one"
+                   (and (typep (failure (machine-exec (first machines) '("touch" "/tmp/reached"))) 'machine-stopped)
+                        (equal (apply #'at-once (mapcar (lambda (m) (lambda () (output m "ls /tmp"))) (rest machines))) (list (nl "name") (nl "name"))))))))
+      (check "and all have given back what they held" (null (running-kernels))))))
+
+(deftest test-a-machine-that-ends-by-itself-beside-another "many"
+  (let* ((dir (temp-dir "ends")) (image (format nil "~a/disk.img" dir)))
+    (with-open-file (s image :direction :output :element-type '(unsigned-byte 8)) (write-sequence (make-octets 65536) s))
+    (flet ((opened () (let ((ino (sb-posix:stat-ino (sb-posix:stat image))))
+                        (loop for fd below 1000 count (eql ino (ignore-errors (sb-posix:stat-ino (sb-posix:fstat fd))))))))
+      (with-machines (machines '() (list :image (writable image)))
+        (destructuring-bind (stays panics) machines
+          (output panics "true")
+          (check "both run, one with a disk" (and (= 2 (length (running-kernels))) (= 1 (opened))))
+          (let ((crash (machine-command panics "sh" "-c" "echo c > /proc/sysrq-trigger")))
+            (setf (cmd-user crash) "root")
+            (failure (cmd-run crash :timeout 60)))
+          (check "one panics" (eq :panic (first (result-soon panics))))
+          (check "it gives back what it held, though nobody closes it" (wait-for 10 (lambda () (and (= 1 (length (running-kernels))) (zerop (opened))))))
+          (check "its disk is free for the next, to write to" (with-test-machine (m :image (writable image)) (string= (output m "echo up") (nl "up"))))
+          (check "the other runs on" (string= (output stays "echo on") (nl "on"))))))))
+
+(deftest test-a-disk-is-written-by-one-machine "many"
+  (let ((image (format nil "~a/disk.img" (temp-dir "shared"))))
+    (with-open-file (s image :direction :output :element-type '(unsigned-byte 8)) (write-sequence (make-octets 65536) s))
+    (with-test-machine (m :image image)
+      (check "two may read it" (with-test-machine (m2 :image image) (string= (output m2 "echo up") (nl "up"))))
+      (check "one that would write to it is refused" (search "another running machine's" (princ-to-string (failure (boot-machine :image (writable image)))))))
+    (with-test-machine (m :image (writable image))
+      (check "as is any while one writes" (typep (failure (boot-machine :image image)) 'linux-error))
+      (check "which goes on" (string= (output m "echo on") (nl "on"))))))
+
+(deftest test-machines-share-one-kernel "many"
+  (let* ((dir (temp-dir "kernel")) (copy (format nil "~a/copy.wasm" dir)) (other (format nil "~a/other.wasm" dir)) (cache *cache*)
+         (octets (file-octets (default-wasm))))
+    (flet ((file (path &rest more)
+             (with-open-file (s path :direction :output :element-type '(unsigned-byte 8)) (write-sequence octets s) (write-sequence more s))))
+      (file copy)
+      (file other 0 2 1 120)            ; an empty custom section more
+      (with-test-machine (m)
+        (check "the same under another name will do" (with-test-machine (m2 :wasm copy) (string= (output m2 "echo up") (nl "up"))))
+        (let ((e (failure (boot-machine :wasm other))))
+          (check "another is refused, and both are named" (and (typep e 'linux-error) (search other (princ-to-string e)) (search *m-path* (princ-to-string e)) t)))
+        (check "a file that is not there too" (typep (failure (boot-machine :wasm (format nil "~a/none.wasm" dir))) 'linux-error))
+        (setf cache *cache*)
+        (check "another cache is not used meanwhile" (with-test-machine (m2 :cache dir) (and (string= (output m2 "echo up") (nl "up")) (equal cache *cache*))))
+        (check "the kernel cannot be loaded anew" (typep (failure (load-kernel)) 'linux-error))
+        (check "the first one runs on" (string= (output m "echo on") (nl "on")))))))
+
+(deftest test-machines-compile-functions-at-the-same-time "many"
+  ;; Some that every boot calls are not there, nor in the cache
+  (let ((gone (loop for i in (first-function-indices) for k from 0 when (zerop (mod k 20)) collect i)) (dir (temp-dir "compile")))
+    (check "no machine runs" (null (kernel-busy-p)))
+    (mapc #'unload gone)
+    (with-changed (compile-to-cache (lambda (f i) (push i **compiles**) (funcall f i))) ; one at a time
+      (setf **compiles** '())
+      (with-machines (machines (list :cache dir) (list :cache dir) (list :cache dir))
+        (check "machines that need the same functions all boot"
+               (equal (apply #'at-once (mapcar (lambda (m) (lambda () (output m "echo up"))) machines)) (loop repeat 3 collect (nl "up"))))
+        (check "each function was compiled once"
+               (and (intersection gone **compiles**) (= (length **compiles**) (length (remove-duplicates **compiles**)))))))
+    (mapc #'ensure-compiled gone)))
+
+(deftest test-each-table-has-the-compiled-functions "many"
+  (with-test-machine (m) (output m "true"))
+  (let* ((slot (1- (limits-min (second (first (module-tables *m*)))))) (i (gethash slot *slot-funcs*)) (a (new-kernel-state)) (b (new-kernel-state)) (c (new-kernel-state)))
+    (unload i)
+    (dolist (k (list a b c)) (with-state (k) (init-table)))
+    (flet ((held (k) (svref (cl-linux.kernel::k-table k) slot)))
+      (with-state (a) (ensure-compiled i))
+      (check "who has one compiled has it in its table" (eq (held a) (fdefinition (func-name i))))
+      (check "another has its stub yet" (not (eq (held b) (held a))))
+      (with-state (b) (ensure-compiled i))
+      (check "until it asks" (eq (held b) (held a)))
+      (setf (svref (cl-linux.kernel::k-table c) slot) #'identity)
+      (with-state (c) (ensure-compiled i))
+      (check "what the JIT has put there stays" (eq (held c) #'identity)))))
+
+(deftest test-closing-one-machine-holds-up-no-other "many"
+  (let ((stuck (sb-thread:make-semaphore)) (m (boot-machine)) (spare nil))
+    (output m "true")
+    (with-state ((machine-state m))
+      (spawn-task (make-task :id -12) (lambda () (sb-thread:wait-on-semaphore stuck))))
+    (let* ((t0 (get-internal-real-time)) (took nil)
+           (closing (sb-thread:make-thread (lambda () (machine-close m) (setf took (- (get-internal-real-time) t0))))))
+      (wait-for 5 (lambda () (machine-stopped-p m)))
+      (check "while one waits for its tasks another starts, runs and is closed"
+             (and (with-test-machine (m2) (string= (output m2 "echo up") (nl "up"))) (null took)))
+      (sb-thread:join-thread closing)
+      (check "it waits for ten seconds" (< 9 (/ took internal-time-units-per-second) 13))
+      (check "and still holds its memory" (and (ks-mem-mapped (machine-state m)) (= 1 (length (running-kernels)))))
+      (check "closing it again does not wait" (let ((t0 (get-internal-real-time))) (machine-close m) (< (- (get-internal-real-time) t0) internal-time-units-per-second)))
+      (setf spare (length *spare-memory*))
+      (sb-thread:signal-semaphore stuck)
+      (check "its last task gives it back" (wait-for 5 (lambda () (and (null (running-kernels)) (= (1+ spare) (length *spare-memory*)))))))))
+
+(deftest test-a-machine-is-closed-by-several "many"
+  (let ((m (boot-machine)) (closed 0) (spare 0))
+    (output m "true")
+    (setf spare (length *spare-memory*))
+    (add-machine-closer m (lambda () (incf closed)))
+    (check "no one fails, and all find it ended"
+           (equal '(t t t t) (apply #'at-once (loop repeat 4 collect (lambda () (machine-close m) (null (running-kernels)))))))
+    (check "it is given back once" (and (= closed 1) (= (length *spare-memory*) (1+ spare))))))
+
+(deftest test-machines-come-and-go "many"
+  (flet ((fds () (loop for fd below 1000 count (ignore-errors (sb-posix:fcntl fd sb-posix:f-getfd)))) (jit (i) (nth (mod i (length (jits))) (jits))))
+    (sb-ext:gc :full t) (sleep 0.2)
+    (let ((before (fds)) (threads nil))
+      (flet ((round-of ()
+               (apply #'at-once (loop for k below 4
+                                      collect (let ((k k))
+                                                (lambda ()
+                                                  (loop for i below 4
+                                                        always (with-test-machine (m :jit (jit (+ i k))) (string= (output m (format nil "echo ~d.~d" k i)) (nl (format nil "~d.~d" k i)))))))))))
+        (check "four at a time, one after another" (equal '(t t t t) (round-of)))
+        (setf threads (length (sb-thread:list-all-threads)))
+        (check "and again" (equal '(t t t t) (round-of)))
+        (check "no more threads are made for them" (<= (length (sb-thread:list-all-threads)) (+ threads 15)))
+        (check "nothing is held" (and (null (running-kernels)) (<= (length *spare-direct-areas*) 1) (<= (length *spare-memory*) 5)))
+        ;; A module that is still being compiled has files open
+        (wait-for 60 (lambda () (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))
+        (sb-ext:gc :full t) (sleep 0.2)
+        (check "nor files" (<= (fds) before))
+        (check "nor is the collector changed" (null *jit-saved-nursery*))))))
+
+(deftest test-machines-of-one-snapshot "many"
+  (with-test-machine (m)
+    (output m "echo saved > /tmp/state")
+    (let ((s (snapshot-in-the-end m)))
+      (unwind-protect
+           (let ((restored (apply #'at-once (loop repeat 3 collect (lambda () (restore-test-machine s))))))
+             (unwind-protect
+                  (let ((all (cons m restored)))
+                    (check "the saved one and three from it have its files, and then their own"
+                           (equal (apply #'at-once (loop for x in all for i from 0
+                                                         collect (let ((x x) (i i)) (lambda () (output x (format nil "cat /tmp/state; echo ~d >> /tmp/state; sleep 0.3; cat /tmp/state" i))))))
+                                  (loop for i below 4 collect (nl "saved" "saved" (princ-to-string i))))))
+               (dolist (r restored) (unless (typep r 'condition) (machine-close r)))))
+        (snapshot-close s)))
+    (check "it runs on" (string= (output m "echo on") (nl "on")))))
+
+(deftest test-a-host-program-uses-another-machine "many"
+  (with-test-machine (inner)
+    (let ((run (lambda (p) (say p "~a" (output inner (format nil "echo ~a; hostname -i 2>/dev/null | wc -l" (second (process-args p))))) 0)))
+      (with-test-machine (outer :programs (list (make-program :path "/usr/bin/there" :run run)))
+        (check "it runs there, and answers here" (string= (output outer "there word | head -1; echo here") (nl "word" "here")))
+        (check "several at once" (string= (output outer "for i in 1 2 3; do there $i | head -1 > /tmp/o$i & done; wait; cat /tmp/o1 /tmp/o2 /tmp/o3") (nl "1" "2" "3")))))))
+
+(deftest test-jits-of-several-machines "jit"
+  (let ((dir (format nil "~a/" (temp-dir "jits"))))
+    (setf *jit-cache-dir* dir)
+    (forget-jit-memo)
+    (unwind-protect
+         (with-machines (machines '(:jit t) '(:jit t) '(:jit t))
+           (apply #'at-once (mapcar (lambda (m) (lambda () (output m "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"))) machines))
+           (wait-for 60 (lambda () (every (lambda (m) (zerop (getf (machine-jit-stats m) :pending))) machines)))
+           (wait-for 60 (lambda () (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))
+           (sleep 0.2)
+           (let ((stats (mapcar #'machine-jit-stats machines)))
+             (flet ((sum (name) (reduce #'+ stats :key (lambda (s) (getf s name)))))
+               (check "each has modules" (every (lambda (s) (plusp (getf s :installed))) stats))
+               (check "no module is compiled twice" (= (sum :compiled) (length (directory (format nil "~a*.fasl" dir)))))
+               (check "what one had compiled the others take" (plusp (sum :memo-hits))))))
+      (setf *jit-cache-dir* nil)))
+  ;; The queue
+  (let ((a (new-kernel-state)) (b (new-kernel-state)) (*jit-queue* (make-array 0 :adjustable t :fill-pointer t)) (*jit-machines* '()) (*jit-in-hand* '()) (*jit-limit* 2))
+    (flet ((job (key k) (vector-push-extend (make-jit-job '(lambda ()) key 1999 1 k) *jit-queue*)) (full-p (k) (with-state (k) (jit-queue-full-p))))
+      (setf *jit-machines* (list a b))
+      (dotimes (i *jit-queue-limit*) (job "x" a))
+      (check "one with its share waiting is refused more, another is not" (and (full-p a) (not (full-p b))))
+      (setf *jit-machines* (loop repeat 24 collect b))
+      (dotimes (i 32) (job "x" b))
+      (check "with many machines the shares are smaller" (full-p b))
+      (setf (fill-pointer *jit-queue*) 0 *jit-in-hand* (list "x"))
+      (job "x" a) (job "y" b)
+      (check "what is being compiled is not taken a second time" (and (equal "y" (jit-job-key (next-jit-job))) (null (next-jit-job)) (= 1 (length *jit-queue*))))
+      (setf *jit-in-hand* '())
+      (check "but then" (equal "x" (jit-job-key (next-jit-job))))))
+  ;; A machine that ends while its module is being read
+  (with-test-machine (m :jit t)
+    (output m "true")
+    (with-state ((machine-state m))
+      (let* ((table cl-linux.kernel::**table**) (slot (1- (length table))) (before nil))
+        (with-changed (jit-module-form (lambda (f bytes) (declare (ignore f bytes)) (stop-jit) (setf before (svref table slot)) '(lambda ())))
+          (check "its module is refused" (= -1 (jit-host-compile 4096 100 slot 0))))
+        (check "and nothing is left of it" (and (eq before (svref table slot)) (zerop (getf (jit-stats) :pending)) (zerop (hash-table-count *jit-slots*))))))))
 
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))

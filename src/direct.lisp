@@ -6,7 +6,7 @@
 (in-package :cl-linux)
 
 (defvar *direct-saved* '() "The kernel's functions that have ours in their place: (symbol function ours)")
-(defvar *spare-direct-areas* '() "Areas that no machine uses: (bytes code state). With *machine-lock* held, as *spare-memory*")
+(defvar *spare-direct-areas* '() "Areas that no machine uses: (bytes code state). One at most, as used memory stays theirs. With *kernels-lock* held")
 ;; Those of the process that saved a core are not this one's
 (defun forget-direct-areas () (setf *spare-direct-areas* '()))
 (pushnew 'forget-direct-areas sb-ext:*init-hooks*)
@@ -699,22 +699,30 @@
   (or (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i)
       (error 'linux-error :message (format nil "linux: :jit :direct: the kernel has no ~a" name))))
 
+(defconstant +state-area-bytes+ (+ +host-page+ +state-end+))
+
+(defun unmap-direct-areas (areas)
+  (destructuring-bind (bytes code state) areas
+    (sb-posix:munmap code bytes)
+    (sb-posix:munmap (sb-sys:sap+ state (- +host-page+)) +state-area-bytes+)))
+
+(defun make-direct-areas (bytes)
+  (let ((state (sb-posix:mmap nil +state-area-bytes+ (logior sb-posix:prot-read sb-posix:prot-write)
+                              (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
+    (list bytes
+          (handler-bind ((error (lambda (e) (declare (ignore e)) (sb-posix:munmap state +state-area-bytes+))))
+            (map-code-area bytes))
+          (sb-sys:sap+ state +host-page+))))
+
 (defun take-direct-areas ()
   "The present state gets an area for code and one that translated code runs on: a machine's before it, or new ones. Interrupts are
    off, or the areas would be nobody's."
-  (let ((bytes *direct-code-bytes*) (state-bytes (+ +host-page+ +state-end+)))
+  (let ((spare (sb-thread:with-mutex (*kernels-lock*) (pop *spare-direct-areas*))))
     ;; The size was changed since
-    (loop for (size code state) in *spare-direct-areas*
-          unless (= size bytes) do (sb-posix:munmap code size) (sb-posix:munmap (sb-sys:sap+ state (- +host-page+)) state-bytes))
-    (setf *spare-direct-areas* (remove bytes *spare-direct-areas* :key #'first :test #'/=))
-    (setf **areas** (or (pop *spare-direct-areas*)
-                        (let ((state (sb-posix:mmap nil state-bytes (logior sb-posix:prot-read sb-posix:prot-write)
-                                                    (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
-                          (list bytes
-                                (handler-bind ((error (lambda (e) (declare (ignore e)) (sb-posix:munmap state state-bytes))))
-                                  (map-code-area bytes))
-                                (sb-sys:sap+ state +host-page+)))))
-    (setf **code-bytes** bytes **code** (second **areas**) **st** (third **areas**))))
+    (when (and spare (/= (first spare) *direct-code-bytes*))
+      (unmap-direct-areas (shiftf spare nil)))
+    (setf **areas** (or spare (make-direct-areas *direct-code-bytes*))
+          **code-bytes** (first **areas**) **code** (second **areas**) **st** (third **areas**))))
 
 (defun start-direct ()
   "Once the boot's memory and functions are there."
@@ -738,11 +746,13 @@
   (when (typep *direct* 'direct-state) (let ((*d* *direct*)) (setf **areas** nil))))
 
 (defun release-direct ()
-  "The machine has ended: its areas are for the next one. Its counts stay."
+  "The machine has ended, and no thread runs its code: its areas are for the next one, if none are there. Its counts stay."
   (when (typep *direct* 'direct-state)
     (let ((*d* *direct*))
       (setf *direct* (direct-stats *d*))
-      (when **areas** (push **areas** *spare-direct-areas*)))))
+      (when **areas**
+        (unless (sb-thread:with-mutex (*kernels-lock*) (unless *spare-direct-areas* (push **areas** *spare-direct-areas*)))
+          (unmap-direct-areas **areas**))))))
 
 ;;; ---- The kernel's functions that are replaced ----
 

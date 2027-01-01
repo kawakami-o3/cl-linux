@@ -25,7 +25,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 
 ## What it does
 
-- Machines with their own memory size, disk image, environment and limits
+- Machines with their own memory size, disk image, environment and limits, [several at a time](docs/guide.md#several-machines) in one process
 - Programs run in the guest, in the shape of `uiop:run-program` or Go's os/exec
 - Host directories, or file systems written in Lisp, mounted in the guest
 - Lisp functions the guest runs as programs

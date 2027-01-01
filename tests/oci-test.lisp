@@ -662,7 +662,6 @@
         (check "the image's program" (string= (let ((o (cmd-output (machine-entrypoint m)))) (if (stringp o) o (from-utf8 o))) (format nil "upper image~%")))
         (check "a file the upper layer removes" (let ((names (says m "ls" "/"))) (and (search "content" names) (not (search "removed" names)))))))
     (let* ((source (as-archive (layout c lower upper))) (image (load-from source cache)) (path (image-file-path image)))
-      ;; One machine at a time: it is closed before another is made of its snapshot
       (let ((s (with-machine (m :image image) (says m "sh" "-c" "echo kept > /kept") (machine-snapshot m))))
         (unwind-protect
              (progn

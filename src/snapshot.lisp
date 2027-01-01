@@ -250,9 +250,8 @@
 (defun restore-machine (snapshot &key image env work-dir user (memory-bytes 0) exec-timeout max-exec-output-bytes mounts programs
                                    max-host-programs network console (wasm (default-wasm)) cache jit)
   "Start a machine that goes on from where snapshot was taken, in a fraction of the time a boot takes. Any number of machines
-   can be restored from a snapshot, one after another: as with new-machine, another machine, the saved one too, has to be
-   closed first. The options are new-machine's, and none is taken over from the saved machine: image has to be the
-   one it had (its size and first 64 KiB are compared); memory-bytes can be left out; network can be given only if it had one, and
+   can be restored from a snapshot, and run at the same time, also with the saved one. The options are new-machine's, and
+   none is taken over from the saved machine: image has to be the one it had (its size and first 64 KiB are compared); memory-bytes can be left out; network can be given only if it had one, and
    without it nothing is reached; jit need not be the same. With mounts or programs, or if the saved machine had some, or on a container's image, this waits
    for the guest to take the saved machine's away and to have these. A host program that ran when the snapshot was taken ends with
    exit code 126 here."

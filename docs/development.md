@@ -53,6 +53,10 @@
   thread that serves one machine can call another's functions, and a function that forgets whose state it needs fails when it reads
   something of it (a write alone is not noticed: the tests look for those at their end). The state of `:jit :direct` is another struct,
   which the functions that replace some of the kernel's bind for each call; in a machine without it they call the kernel's.
+- **What machines share**: the translated functions, so a kernel can only be loaded while none runs (`use-kernel`); the functions' compiling
+  (`ensure-compiled`: each machine puts what it calls into its own function table); the modules compiled for `:jit t`, their queue and threads; the
+  threads kept for reuse; and address ranges that ended machines leave to the next. The order in which their locks are taken is written at `*machine-lock*`
+  in `src/host.lisp`. What a machine held is given back by its last task, or by `machine-close`, whichever comes later (`release-state`).
 - **The host's side** talks to a program in the guest over vsock: programs, mounts (9P), host programs and connections all
   go through it, with go-linux's protocols.
 - **The guest's programs** are aarch64 code, which the kernel interprets, or a [JIT](jit.md) runs.
