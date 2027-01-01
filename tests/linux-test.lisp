@@ -4001,6 +4001,37 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
       (loop for v in variables for value in was do (when value (sb-posix:setenv v value 1)))
       (setf *built-in-kernel* nil *m-path* (or path wasm)))))
 
+(deftest test-the-guests-end-is-missing "copy"
+  (let ((variables '("GO_LINUX_GUEST_END" "XDG_CACHE_HOME")) (was '()) (bytes (guest-end-bytes)))
+    (setf was (mapcar #'sb-posix:getenv variables))
+    (with-test-machine (m)
+      (sh m "true")
+      (unwind-protect
+           (flet ((offered (fn)
+                    "Whether fn lets its caller fetch what is missing, and then goes on."
+                    (setf *guest-end-bytes* nil)
+                    (let ((asked nil))
+                      (handler-bind ((part-missing (lambda (e) (when (find-restart 'fetch-parts e) (setf asked t) (setf *guest-end-bytes* bytes) (invoke-restart 'fetch-parts)))))
+                        (sb-int:encapsulate 'fetch-missing 'test (lambda (f) (declare (ignore f)) (sb-posix:setenv "GO_LINUX_GUEST_END" (first was) 1)))
+                        (unwind-protect (funcall fn) (sb-int:unencapsulate 'fetch-missing 'test) (sb-posix:unsetenv "GO_LINUX_GUEST_END")))
+                      asked)))
+             (sb-posix:unsetenv "GO_LINUX_GUEST_END")
+             (sb-posix:setenv "XDG_CACHE_HOME" (temp-dir "empty") 1)
+             ;; Each catches errors of its own on the way, or has a time limit
+             (check "a published port" (offered (lambda () (published-port-close (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:80")))))
+             (let ((refused nil))                  ; not by check in there, which takes errors too
+               (check "a connection" (offered (lambda ()
+                                                (setf refused (block nil (handler-bind ((linux-error (lambda (e) (unless (typep e 'part-missing) (return t)))))
+                                                                           (machine-dial m "tcp" "127.0.0.1:9") nil))))))
+               (check "which goes on, and is refused" refused))
+             (check "waiting for a server" (offered (lambda () (handler-case (machine-wait-for m "tcp" "127.0.0.1:9" :timeout 1) (deadline-exceeded () nil)))))
+             (check "the file system" (offered (lambda () (guest-fs-close (machine-fs m :timeout 60)))))
+             (check "a copy" (offered (lambda () (machine-copy-from m "/etc/passwd"))))
+             (setf *guest-end-bytes* nil)
+             (check "without a handler it is an error that says what to do" (search "fetch-parts" (princ-to-string (failure (machine-fs m))))))
+        (setf *guest-end-bytes* bytes)
+        (loop for v in variables for value in was do (if value (sb-posix:setenv v value 1) (sb-posix:unsetenv v)))))))
+
 (deftest test-snapshot-files "snapfile"
   (let* ((dir (temp-dir "files")) (file (format nil "~a/a [1]*.snap" dir))
          (jit (and (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") :direct)) (written nil))

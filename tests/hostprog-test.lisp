@@ -198,7 +198,7 @@
 ;;; TestGuestIsAnExecutableForTheGuest
 (let ((g (ignore-errors (guest-end-bytes))))
   (if (null g)
-      (format t "skip the guest's end: GO_LINUX_GUEST_END is unset~%")
+      (format t "skip the guest's end: it is missing (GO_LINUX_GUEST_END, or fetch-parts)~%")
       ;; ELF, 64-bit, little-endian, an executable for AArch64 (machine 183)
       (check "the guest's end is a 64-bit little-endian ELF file for AArch64"
              (and (> (length g) 20) (equalp (subseq g 0 4) #(127 69 76 70)) (= (aref g 4) 2) (= (aref g 5) 1)

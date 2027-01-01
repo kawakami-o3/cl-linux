@@ -163,6 +163,7 @@
   (unless (or (member network *stream-networks* :test #'string=) (member network *datagram-networks* :test #'string=))
     (dial-failed network address (format nil "unknown network ~a" network)))
   (check-live m)
+  (guest-end-bytes)
   (let* ((deadline (deadline-from timeout))
          (conn (handler-case (dial-forwarder m deadline)
                  ((or machine-stopped deadline-exceeded) (e) (error e))
@@ -195,6 +196,8 @@
    succeeds. Past timeout (seconds), deadline-exceeded, whose cause is the last failure; a machine that stops,
    machine-stopped. For datagrams there is nothing to wait for: a datagram socket connects to any address. Paths
    are as machine-dial's."
+  (check-live m)
+  (guest-end-bytes)                     ; below, its lack would be one more failure to wait out
   (let ((deadline (deadline-from timeout)))
     (loop
       (let ((failure (handler-case (progn (close (machine-dial m network address :timeout (remaining deadline))) nil)
@@ -357,6 +360,7 @@
   (check-live m)
   (unless (member network '("tcp" "udp") :test #'string=)
     (lerror "linux: publish: unknown network ~a" network))
+  (guest-end-bytes)                     ; its connections would only be closed without it
   (multiple-value-bind (host port) (parse-host-address host-address)
     (let ((socket (make-instance 'sb-bsd-sockets:inet-socket :type (if (string= network "tcp") :stream :datagram)
                                                              :protocol (if (string= network "tcp") :tcp :udp))))

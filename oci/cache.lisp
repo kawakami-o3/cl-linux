@@ -75,13 +75,7 @@
 
 (defun cache-directory (given)
   "The directory for converted images, made if it is missing; for this user alone."
-  (let* ((base (sb-ext:posix-getenv "XDG_CACHE_HOME"))
-         ;; Not by uiop:xdg-cache-home, which takes a [ in it for a pattern. The variable counts only if it is absolute
-         (native (string-right-trim "/" (native-path (or given
-                                                         (format nil "~a/cl-linux/images"
-                                                                 (if (and base (plusp (length base)) (char= #\/ (char base 0)))
-                                                                     (string-right-trim "/" base)
-                                                                     (format nil "~a.cache" (sb-ext:native-namestring (user-homedir-pathname))))))))))
+  (let ((native (string-right-trim "/" (native-path (or given (user-cache-directory "images"))))))
     (ensure-directories-exist (sb-ext:parse-native-namestring native nil *default-pathname-defaults* :as-directory t) :mode #o700)
     native))
 

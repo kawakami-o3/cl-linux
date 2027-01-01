@@ -75,11 +75,6 @@
       (dolist (name '("silent" "show-error" "globoff" "include" "suppress-connect-headers")) (setting name))
       (format o "connect-timeout = 30~%speed-time = 60~%speed-limit = ~d~%~@[max-time = ~d~%~]" (if document-p 1 1024) (and document-p +document-seconds+)))))
 
-(defun without-users (text)
-  "text without the name and password that a URL in it, a proxy's, may have."
-  (let* ((start (search "://" text)) (end (position #\@ text :from-end t)))
-    (if (and start end (< start end)) (format nil "~a://...~a" (subseq text 0 start) (subseq text end)) text)))
-
 (defun check-ended (process)
   "An error unless curl has ended well."
   (sb-ext:process-wait process)

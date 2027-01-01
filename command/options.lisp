@@ -20,10 +20,11 @@ usage: cl-linux [--image PATH] [--memory MIB] [--allow HOST[:PORT]]... [--allow-
        cl-linux save -o FILE IMAGE
        cl-linux bundle -o FILE [run's options] IMAGE [ARG...]    an executable that does what run would; its arguments replace ARG...
        cl-linux bundle -o FILE                                   an executable of this command, with the kernel in it
+       cl-linux fetch [-y]                                       get the kernel and the guest's end, which the others need; -y: do not ask
 HOST: example.com, '*.example.com', 203.0.113.0/24, or '*' (quote a *: the shell would take it for files)
 --allow-private is --allow for internal networks and this host too; give it addresses, with their ports
 IMAGE: a registry's (redis:7, ghcr.io/owner/name), an id that images shows, or the path of an archive of docker save
-A program of the guest called run, pull, images, rmi, save or bundle: cl-linux -- run
+A program of the guest called run, pull, images, rmi, save, bundle or fetch: cl-linux -- run
 ")
   (leave 2))
 
@@ -35,7 +36,7 @@ A program of the guest called run, pull, images, rmi, save or bundle: cl-linux -
   '((:image :value "--image") (:memory :number "--memory" "-m") (:user :value "--user" "-u") (:timeout :number "--timeout")
     (:allow :list "--allow") (:allow-private :list "--allow-private") (:terminal :flag "-t" "--tty") (:interactive :flag "-i" "--interactive")
     (:publish :list "-p" "--publish") (:volume :list "-v" "--volume") (:env :list "-e" "--env") (:directory :value "-w" "--workdir")
-    (:entrypoint :value "--entrypoint") (:jit :value "--jit") (:output :value "-o" "--output"))
+    (:entrypoint :value "--entrypoint") (:jit :value "--jit") (:output :value "-o" "--output") (:yes :flag "-y" "--yes"))
   "Each option: its key, what is behind it (a :list is of those of all its uses) and how it is written.")
 
 (defun read-options (argv known)

@@ -1047,6 +1047,7 @@
   "Open the machine's file system. It starts a guest process, which takes about as long as an exec and lives until
    guest-fs-close. timeout (seconds) bounds the start."
   (check-live m)
+  (guest-end-bytes)
   (let* ((deadline (deadline-from timeout))
          ;; The process runs a host program's file made for this guest-fs alone: the host serves the first process
          ;; that sends its content, and the file is gone once that one has started. Its name is no secret (ls / shows

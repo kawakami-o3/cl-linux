@@ -8,7 +8,7 @@
   (multiple-value-bind (options rest) (read-options argv '(:image :memory :timeout :allow :allow-private))
     (when rest (usage))
     (let* ((machine (machine-options options))
-           (why (progn (compile-first) (apply #'run-console :timeout (getf options :timeout) machine))))
+           (why (progn (check-kernel :guest-end nil) (compile-first) (apply #'run-console :timeout (getf options :timeout) machine))))
       (case (first why) ((:panic :error) 1) (:timeout 124) (t 0)))))
 
 (defun program (argv)
@@ -16,6 +16,7 @@
     ;; A program run by hand has no time limit: it ends when its user ends it
     (when (or (null program) (and (getf options :terminal) (getf options :timeout))) (usage))
     (let ((user (getf options :user)) (machine (machine-options options)))
+      (check-kernel :guest-end (container-image-p (getf options :image)))
       (compile-first)
       (with-machine (m :image (getf machine :image) :memory-bytes (getf machine :memory-bytes) :network (getf machine :network) :user user)
         (if (getf options :terminal)
@@ -36,7 +37,7 @@
 
 (defun run (argv)
   "Do what argv says: the exit code, and whether this process is to end with it at once, as threads may be left that do not end."
-  (let ((image-command (cdr (assoc (first argv) '(("run" . run-image) ("pull" . pull) ("images" . images) ("rmi" . rmi) ("save" . save))
+  (let ((image-command (cdr (assoc (first argv) '(("run" . run-image) ("pull" . pull) ("images" . images) ("rmi" . rmi) ("save" . save) ("fetch" . fetch))
                                    :test #'equal))))
     (cond ((eq image-command 'run-image) (values (catch 'leave (run-image (rest argv))) t))
           (image-command (values (call-with-signals (lambda () (funcall image-command (rest argv)))) t))

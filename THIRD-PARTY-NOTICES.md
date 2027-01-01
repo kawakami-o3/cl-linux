@@ -31,10 +31,11 @@ SOFTWARE.
 
 ## Not included
 
-- **The kernel** (unkernel's `unkernel-up.wasm`, GPL-2.0-or-later) is not in this repository. Users provide it, and it
+- **The kernel** (unkernel's `unkernel-up.wasm`, GPL-2.0-only: Linux, and BusyBox) is not in this repository. Users provide it, or
+  cl-linux fetches it from unkernel's release once they agree; the source is at https://github.com/pithings/unkernel. It
   is translated to Common Lisp at run time. What is translated (the cache's `.lisp` and `.fasl` files) and a core with
-  it loaded are made from the kernel, so distributing them is subject to GPL-2.0-or-later.
+  it loaded are made from the kernel, so distributing them is subject to GPL-2.0-only.
 - **go-linux's guest program** (`internal/hostprog/guest.linux-arm64`, MIT), which `CopyTo` / `CopyFrom` put in the guest,
-  is not in this repository (its path is given in the environment variable `GO_LINUX_GUEST_END`).
+  is not in this repository (it is fetched from go-linux's once the user agrees, or `GO_LINUX_GUEST_END` names it).
 - **Modus** (`modus-linux-arm64`, MIT), which [examples/two-lisps](examples/two-lisps/README.md) runs in the guest, is not
   in this repository (its path is given in the environment variable `MODUS`).

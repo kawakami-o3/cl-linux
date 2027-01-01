@@ -6,7 +6,7 @@ Roswell itself reads the fourth line, which has to be that one. The third opens 
 are opened would take their places, and a guest would read or write those.
 |#
 ;;;; cl-linux: programs of a Linux guest, and containers' images, from a shell. Without arguments it says how it is used; docs/command.md
-;;;; says more. The kernel is given by the environment variable UNKERNEL_WASM.
+;;;; says more. cl-linux fetch gets the kernel.
 (progn
   (ros:ensure-asdf)
   #+quicklisp (ql:quickload '(:cl-linux/command) :silent t)

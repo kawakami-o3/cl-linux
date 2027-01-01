@@ -38,7 +38,7 @@
                (:file "container")
                (:file "connect")
                (:file "netserve") (:file "netlocal") (:file "netjoin")
-               (:file "snapshot") (:file "snapfile")
+               (:file "snapshot") (:file "snapfile") (:file "fetch")
                (:file "erofs") (:file "rootfs") (:file "imagefile")
                (:file "api")
                (:file "console")))

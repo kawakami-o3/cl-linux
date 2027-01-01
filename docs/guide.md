@@ -1,8 +1,9 @@
 # Guide
 
 What the library does, by topic. The functions' docstrings have the details: `(describe 'cl-linux:machine-run)`.
-The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requirements) says which parts need
-`GO_LINUX_GUEST_END` too.
+The examples need the kernel, and some go-linux's program in the guest ([Requirements](../README.md#requirements)). `(cl-linux:fetch-parts)` says what is
+missing and from where it comes, asks, and [fetches it](command.md#the-kernel-and-the-guests-program); `:ask nil` does not ask. What needs one that is
+missing signals `cl-linux:part-missing`, whose restart `cl-linux:fetch-parts` fetches it and goes on. Nothing is fetched otherwise.
 
 - [Machines](#machines)
 - [Several machines](#several-machines)
@@ -418,7 +419,7 @@ Machines of this process that are given the same network find each other by name
 - `machine-network-disconnect` hides a machine from the others until `machine-network-connect`. Its connections go on, and its own programs still
   reach the others. `:disconnected t` has a machine join hidden.
 - A machine is on one network at most, and keeps its place until it is closed.
-- It needs `GO_LINUX_GUEST_END`, for the program in the guest that takes the connections.
+- It needs go-linux's program in the guest, which takes the connections.
 
 ### Servers of this process, and connections from it
 
@@ -503,8 +504,8 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - `ensure-image` finds an image wherever it is: a path, the cache, or else the registry. `save-image` copies one from the cache to a file that
   running needs `cl-linux` alone for. From a shell: [`cl-linux run`](command.md#containers-images).
 - `(cl-linux:open-image-file "program" :start 1000 :size 8192000)` is an image that lies in another file. `:image` takes it.
-- `(cl-linux:load-kernel)` makes the kernel this program's own, before `sb-ext:save-lisp-and-die`: what is saved needs no file of the kernel, nor of
-  `GO_LINUX_GUEST_END`, if that was set. It is an error while a machine runs. A machine with another `:wasm` takes its place. [`cl-linux bundle`](command.md#executables)
+- `(cl-linux:load-kernel)` makes the kernel this program's own, before `sb-ext:save-lisp-and-die`: what is saved needs no file of the kernel, nor
+  go-linux's program in the guest, if that was there. It is an error while a machine runs. A machine with another `:wasm` takes its place. [`cl-linux bundle`](command.md#executables)
   makes an executable with an image in it.
 - `(cl-linux/oci:convert-image "redis.tar" "redis.img")` makes a file of your own instead. Running it needs `cl-linux` alone:
   `:image "redis.img"`.
