@@ -53,7 +53,8 @@
 ## 必要なもの
 
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
-- カーネル: go-linux が使う unkernel の `unkernel-up.wasm`。このリポジトリには入っていない。環境変数
+- カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
+  [直してある](docs/development.md#how-it-fits-together)。このリポジトリには入っていない。環境変数
   `UNKERNEL_WASM` でそのパスを指す。
 - (`machine-copy-to` / `machine-copy-from`、Lisp の関数で作るゲストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム
   `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。

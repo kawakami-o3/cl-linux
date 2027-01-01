@@ -6,6 +6,7 @@
 |---|---|
 | `cl-linux.asd` | The system definition |
 | `src/wasm.lisp` `translate.lisp` `state.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, the state its functions read, and the runtime helpers |
+| `src/fix.lisp` | Faults of the kernel that are corrected as its functions are translated |
 | `src/kernel-state.lisp` | What the host keeps of each running kernel, and which threads see it |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
 | `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`) |
@@ -45,6 +46,12 @@
   the cache: one directory per kernel, translator, layout of the state (`src/state.lisp`) and SBCL version. Those that most machines call (`src/first.lisp`, made by
   `scripts/first-functions.lisp`) are compiled at once in forks and kept as one file (`src/pack.lisp`).
   Of the others, those that have come together since are put into a second file when a machine starts.
+- **Faults of the kernel** that lose or falsify data, and are not corrected in any release yet, are corrected in `src/fix.lisp`: it replaces a few
+  calls and loads in the translated functions, some of them as Linux's own later fixes do in C. They are for one build of the kernel, known by its MD5; any other runs as it is.
+  Now these are faults of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, programs that
+  appended to one file at the same time overwrote each other's lines, and what the host added to a file that the guest had read was
+  zeros to the guest. Group `mount` of `tests/linux-test.lisp` fails with a kernel that has them. Whoever moves to another kernel looks at each: what that
+  kernel has corrected goes, and the rest is written anew for it.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
 - **The state of a kernel** is one struct (`src/kernel-state.lisp`): names such as `*net*` read a slot of the one that `*k*` is bound to.
