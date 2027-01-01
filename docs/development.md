@@ -26,6 +26,7 @@
 | `src/nettcp.lisp` | The guest's TCP connections, as a state machine without sockets (go-linux's `internal/netstack`) |
 | `src/netudp.lisp` | The guest's UDP flows, on sockets of the host (go-linux's `internal/netstack`) |
 | `src/netsock.lisp` | What carries those connections on sockets of the host (go-linux's `internal/egress`, `internal/netstack`) |
+| `src/fetch.lisp` | The kernel and go-linux's program in the guest: where they are looked for, and fetching them |
 | `src/snapshot.lisp` `snapfile.lisp` | Snapshots of a running machine, and their files (go-linux's `snapshot.go`) |
 | `src/erofs.lisp` `rootfs.lisp` | Images made of the layers of containers (go-linux's `internal/erofs`, `internal/rootfs`) |
 | `src/imagefile.lisp` | The file a container's image is converted to: its file system and what it says of its programs |
@@ -73,8 +74,8 @@
 ## Tests
 
 ```sh
-export UNKERNEL_WASM=/path/to/unkernel-up.wasm
-export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64
+export UNKERNEL_WASM=/path/to/unkernel-up.wasm            # ~/.cache/cl-linux/parts/unkernel-up-*.wasm, once fetched
+export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64      # ~/.cache/cl-linux/parts/go-linux-guest-*
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
 ```
 
@@ -90,7 +91,8 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `net-test.lisp` | The network device: ARP, DHCP, ping |
 | `tar-test.lisp` | tar (needs go) |
 | `p9-test.lisp` `hostfs-test.lisp` | The file server and host directories |
-| `hostprog-test.lisp` | Host programs (needs `GO_LINUX_GUEST_END`) |
+| `hostprog-test.lisp` | Host programs (needs go-linux's program in the guest) |
+| `fetch-test.lisp` | Fetching the kernel and the guest's program, from a server of the test's own (loopback alone; needs the program `curl`) |
 | `netrule-test.lisp` | Rules for where a guest may connect to |
 | `image-test.lisp` | Archives read as they come, and images made of layers (no kernel) |
 | `oci-test.lisp` | Images from archives, layouts and a registry of the test's own (it needs the program `curl`). Needs the libraries of `cl-linux/oci`: load that system before it. It runs machines too, but for `OCI_TEST=unit` |
@@ -106,7 +108,7 @@ Running programs in the guest:
 | Test | Of |
 |---|---|
 | `exec-test.lisp` | Sessions with the guest: on the base system, or on a distribution with `EXEC_TEST=image BOOT_DISKS=alpine.erofs` |
-| `linux-test.lisp` | The public API. Copying, host programs and `machine-fs` need `GO_LINUX_GUEST_END` |
+| `linux-test.lisp` | The public API. Copying, host programs and `machine-fs` need go-linux's program in the guest |
 
 `linux-test.lisp` reads:
 

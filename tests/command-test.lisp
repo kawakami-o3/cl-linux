@@ -122,6 +122,53 @@
                                        (unwind-protect (command "MAIN" "console") (sb-int:unencapsulate 'uiop:quit 'test))) 124)))))
   (expect "an error that is not a linux-error" (first (quietly (lambda () (let ((*m-path* nil)) (let ((kernel (sb-posix:getenv "UNKERNEL_WASM"))) (sb-posix:setenv "UNKERNEL_WASM" "/nowhere/to.wasm" 1) (unwind-protect (command "RUN" '("true")) (sb-posix:setenv "UNKERNEL_WASM" kernel 1))))))) 1))
 
+;;; ---- The kernel and the guest's end, if they are missing ----
+(let ((home (format nil "~a/command-fetch-~a" (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")) (random-hex 6)))
+      (was (loop for v in '("XDG_CACHE_HOME" "UNKERNEL_WASM" "GO_LINUX_GUEST_END") collect (cons v (sb-posix:getenv v))))
+      (terminal t) (fetched 0) (*built-in-kernel* nil) (*guest-end-bytes* nil))
+  (flet ((answered (input &rest argv)
+           "The exit code, whether anything was fetched, and what was said."
+           (setf fetched 0)
+           (let* ((errors (make-string-output-stream))
+                  (code (let ((*error-output* errors) (*standard-output* (make-broadcast-stream)) (*standard-input* (make-string-input-stream input))) (funcall (find-symbol "RUN" :cl-linux/command) argv))))
+             (list code fetched (get-output-stream-string errors))))
+         (shows (texts r) (loop for s in texts collect (and (search s (third r)) t))))
+    (unwind-protect
+         (progn
+           (sb-posix:setenv "XDG_CACHE_HOME" home 1) (sb-posix:unsetenv "UNKERNEL_WASM") (sb-posix:unsetenv "GO_LINUX_GUEST_END")
+           ;; Nothing is fetched here: fetch-test does, from a server of its own
+           (sb-int:encapsulate 'fetch-missing 'test (lambda (f) (declare (ignore f)) (incf fetched) (lerror "linux: as if it had failed")))
+           (sb-int:encapsulate 'fd-terminal-p 'test (lambda (f fd) (declare (ignore f fd)) terminal))
+           (loop for (argv code) in '((("true") 1) (("console") 1) (("run" "x/y") 125) (("bundle" "-o" "none" "x/y") 1) (("fetch") 1))
+                 do (let ((no (apply #'answered (format nil "n~%") argv)) (none (apply #'answered "" argv)) (yes (apply #'answered (format nil "y~%") argv)))
+                      (expect (format nil "~{~a~^ ~}: asked, no, no answer, and yes" argv) (list (subseq no 0 2) (subseq none 0 2) (subseq yes 0 2)) `((,code 0) (,code 0) (,code 1)))
+                      (expect (format nil "~{~a~^ ~}: what is shown first" argv) (shows (append (loop for p in *parts* collect (part-url p)) '("10.8 MB" "2.7 MB" "GPL-2.0-only" "MIT") (list home)) no) '(t t t t t t t)))
+                    (setf terminal nil)
+                    (let ((r (apply #'answered (format nil "y~%") argv)))
+                      (expect (format nil "~{~a~^ ~}: without a terminal a y is no answer" argv) (list (first r) (second r) (shows '("cl-linux fetch -y") r)) `(,code 0 (t))))
+                    (setf terminal t))
+           (setf terminal nil)
+           (expect "fetch -y does not ask, but says what" (let ((r (answered "" "fetch" "-y"))) (list (first r) (second r) (shows '("unkernel-up.wasm" "[y/N]") r))) '(1 1 (t nil)))
+           (expect "fetch takes nothing else" (first (answered "" "fetch" "x")) 2)
+           (sb-posix:setenv "UNKERNEL_WASM" "/nowhere/k" 1) (sb-posix:setenv "GO_LINUX_GUEST_END" "/nowhere/g" 1)
+           (expect "fetch fails if the user's own file is not there, and fetches none" (subseq (answered "" "fetch" "-y") 0 2) '(1 0))
+           (let ((own (sb-ext:native-namestring *load-truename*)))
+             (sb-posix:setenv "UNKERNEL_WASM" own 1) (sb-posix:setenv "GO_LINUX_GUEST_END" own 1)
+             (expect "with the user's own files there is nothing to fetch" (subseq (answered "" "fetch") 0 2) '(0 0)))
+           (sb-posix:unsetenv "UNKERNEL_WASM") (sb-posix:unsetenv "GO_LINUX_GUEST_END")
+           (expect "nor with both in this program" (let* ((names '(*built-in-kernel* *m-path* *guest-end-bytes*)) (were (mapcar #'sb-ext:symbol-global-value names)))
+                                                     ;; Not by let, which the command's own thread does not see
+                                                     (loop for n in names for v in (list t "k" (utf8 "g")) do (setf (sb-ext:symbol-global-value n) v))
+                                                     (unwind-protect (subseq (answered "" "fetch") 0 2)
+                                                       (loop for n in names for v in were do (setf (sb-ext:symbol-global-value n) v))))
+                   '(0 0))
+           (sb-posix:setenv "UNKERNEL_WASM" "/nowhere/k" 1) (sb-posix:setenv "GO_LINUX_GUEST_END" "/nowhere/g" 1)
+           (expect "one that is not there is an error, not fetched" (let ((r (answered (format nil "y~%") "run" "x/y"))) (list (first r) (second r) (shows '("/nowhere/k" "UNKERNEL_WASM") r))) '(125 0 (t t))))
+      (sb-int:unencapsulate 'fetch-missing 'test)
+      (sb-int:unencapsulate 'fd-terminal-p 'test)
+      (loop for (v . value) in was do (if value (sb-posix:setenv v value 1) (sb-posix:unsetenv v)))
+      (sb-ext:run-program "/bin/rm" (list "-r" home)))))
+
 ;;; ---- As a process ----
 (defparameter *dir* (format nil "~a/command-test-~a" (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")) (random-hex 6)))
 (defparameter *ros* (sb-ext:native-namestring (truename (merge-pathnames "../roswell/cl-linux.ros" *load-truename*))))
@@ -292,6 +339,9 @@ echo listening; wait"))
 
 (defcase "a program without an image"
   (expect "as before" (call '("--memory" "64" "--" "sh" "-c" "echo out; echo err >&2; exit 5")) (list 5 (lines "out") (lines "err")))
+  (expect "without a kernel: nobody is asked, and nothing is fetched"
+          (let ((r (call '("true") :environment (list "UNKERNEL_WASM=" "GO_LINUX_GUEST_END=" (format nil "XDG_CACHE_HOME=~a" (in-dir "nothing")))))) (list (first r) (second r) (and (search "cl-linux fetch -y" (third r)) t)))
+          '(1 "" t))
   (expect "one called as a command" (let ((r (call '("--" "rmi")))) (list (first r) (and (search "rmi" (third r)) (not (search "usage" (third r)))))) '(1 t)))
 
 (defcase "signals"

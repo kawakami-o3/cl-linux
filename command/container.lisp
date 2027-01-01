@@ -242,11 +242,41 @@
   (let ((jit (getf options :jit)))
     (cond ((null jit) nil) ((string= jit "on") t) ((string= jit "direct") :direct) (t (misuse "--jit ~a: want on or direct" jit)))))
 
-(defun check-kernel ()
-  "Signal an error if there is no kernel or no guest's end: before an image is pulled for nothing."
-  (unless (or (built-in-kernel-p) (probe-file (sb-ext:parse-native-namestring (default-wasm))))
-    (lerror "linux: there is no kernel ~a (UNKERNEL_WASM)" (default-wasm)))
-  (guest-end-bytes))
+(defun ask-to-fetch (missing)
+  "Fetch the parts that are missing if the user, on this terminal, wants them; an error if not."
+  (unless (and (fd-terminal-p 0) (fd-terminal-p 2))
+    (lerror "linux: missing: ~{~a~^ and ~}: cl-linux fetch says what it is, and gets it (without a terminal: cl-linux fetch -y)" (mapcar #'part-what missing)))
+  (check-can-fetch)
+  (describe-missing *error-output* missing)
+  (format *error-output* "Fetch? [y/N] ")
+  (finish-output *error-output*)
+  (unless (member (string-trim " " (or (read-line *standard-input* nil) "")) '("y" "yes") :test #'string-equal)
+    (lerror "linux: nothing was fetched"))
+  (fetch-missing))
+
+(defun check-kernel (&key (guest-end t))
+  "See to it that there is a kernel and, with guest-end, the guest's end, asking whether to fetch them: before an image is pulled for nothing,
+   and before a machine starts."
+  (let ((needed (remove-if #'part-loaded-p (cons (find-part :kernel) (when guest-end (list (find-part :guest-end)))))))
+    ;; What is asked about is all that is missing, so that it is asked once
+    (when (notevery #'part-there needed) (ask-to-fetch (missing-parts)))
+    (check-own-files needed))
+  (when guest-end (guest-end-bytes)))
+
+(defun fetch (argv)
+  "The command fetch."
+  (multiple-value-bind (options rest) (read-options argv '(:yes))
+    (when rest (usage))
+    (check-own-files *parts*)
+    (let ((missing (missing-parts)))
+      (cond ((null missing))
+            ((getf options :yes) (check-can-fetch) (describe-missing *error-output* missing) (fetch-missing))
+            (t (ask-to-fetch missing)))
+      (dolist (p *parts* 0)
+        (format t "~a: ~a~%" (part-what p) (let ((file (part-there p)))
+                                             (cond ((part-loaded-p p) "in this program")
+                                                   ((pathnamep file) (sb-ext:native-namestring file))
+                                                   (t (format nil "~a (~a)" file (part-variable p))))))))))
 
 (defun run-image (argv &optional own-image)
   "The command run, on the main thread. own-image: a function that returns the image, whatever name argv has for it."

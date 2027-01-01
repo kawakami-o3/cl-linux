@@ -369,8 +369,9 @@
          (network (or (as-network network) (and peer (make-network))))
          (mounts (resolve-mounts mounts))
          (programs (resolve-programs programs))
-         (m (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                               randomize-addresses console wasm cache jit network peer)))
+         (m (prog2 (need-guest-end programs peer image)
+                (start-new-machine image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                               randomize-addresses console wasm cache jit network peer))))
     (preparing-machine (m)
       (when (and (machine-net m) *wait-for-network*) (wait-for-network m))
       ;; After the network, whose name servers it has, and its own name, and before what lies in it
@@ -379,6 +380,10 @@
         (enter-image m deadline)
         (mount-all m mounts deadline)
         (install-programs m programs max-host-programs deadline)))))
+
+(defun need-guest-end (programs peer image)
+  "Have the guest's end before a machine with these is started: later, the machine and a time limit would wait for the user's answer."
+  (when (or programs peer (container-image-p image)) (guest-end-bytes)))
 
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                           randomize-addresses console wasm cache jit network peer &optional snapshot)
@@ -898,13 +903,15 @@ cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy
 (defvar *guest-end-bytes* nil "The guest end executable (in the core if it was read when building the core)")
 
 (defun guest-end-bytes ()
+  "The guest end executable. part-missing without one: what will need it calls this first, where the user can still be asked."
   (or *guest-end-bytes*
-      (let ((path (or (sb-ext:posix-getenv "GO_LINUX_GUEST_END")
-                      (lerror "linux: GO_LINUX_GUEST_END names no file (go-linux's internal/hostprog/guest.linux-arm64)"))))
-        (setf *guest-end-bytes*
-              (with-open-file (in path :element-type '(unsigned-byte 8))
-                (let ((b (make-array (file-length in) :element-type '(unsigned-byte 8))))
-                  (read-sequence b in) b))))))
+      (setf *guest-end-bytes* (read-guest-end (need-part :guest-end)))))
+
+(defun read-guest-end (file)
+  (let ((bytes (handler-case (read-file-octets (if (stringp file) (native-file file) file))
+                 (error (e) (error 'linux-error :cause e :message (format nil "linux: the guest's end ~a (GO_LINUX_GUEST_END) cannot be read: ~a" file e))))))
+    (check-fetched (find-part :guest-end) file (hex-digest (sb-md5:md5sum-sequence bytes)))
+    bytes))
 
 (defun guest-end-registration ()
   "binfmt_misc rule: run files starting with the magic via the guest end. P (preserve the invoked name), F
@@ -942,6 +949,7 @@ cd \"$(dirname \"$1\")\" && rm -f \"$(basename \"$1\")\" enter forward init copy
   (let ((perr (guest-path-problem name)))
     (when perr (error 'copy-error :path name :said (princ-to-string perr) :cause perr)))
   (check-live m)
+  (guest-end-bytes)
   (let ((deadline (deadline-from timeout)))
     (install-guest-end m deadline)
     (let* ((stderr (make-obuf))

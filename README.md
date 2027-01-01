@@ -53,10 +53,12 @@ Not yet: host directories on Linux hosts.
 
 - SBCL (tested with 2.6). Other implementations are not supported.
 - The kernel: unkernel's `unkernel-up.wasm` of release v0.3.0-261207-8a09fc1, the one go-linux v0.2.0 uses. Faults of its mounted
-  directories are [corrected](docs/development.md#how-it-fits-together) for that one alone. It is not in this repository. Point the
-  environment variable `UNKERNEL_WASM` at it.
-- For `machine-copy-to` / `machine-copy-from`, host programs and `machine-fs`: go-linux's guest program `internal/hostprog/guest.linux-arm64`. Point
-  the environment variable `GO_LINUX_GUEST_END` at it.
+  directories are [corrected](docs/development.md#how-it-fits-together) for that one alone.
+- For containers' images, copying, host programs and `machine-fs`: go-linux's guest program `internal/hostprog/guest.linux-arm64`.
+
+The last two are not in this repository. The command asks whether to fetch them (13.5 MB, from GitHub) when it first needs them, and
+`cl-linux fetch` or `(cl-linux:fetch-parts)` does so before; [more](docs/command.md#the-kernel-and-the-guests-program). To use files of your own, point the
+environment variables `UNKERNEL_WASM` and `GO_LINUX_GUEST_END` at them.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
 (`~/.cache/cl-linux/kernel/`, one directory per kernel and version of cl-linux's translator and SBCL). The command does this once, in about ten
@@ -68,12 +70,12 @@ With Roswell:
 
 ```sh
 ros install kawakami-o3/cl-linux
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # a shell of the guest on this terminal
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # the kernel's console; Ctrl-] leaves
-cl-linux run -it alpine:3.22   # a container's image; with UNKERNEL_WASM and GO_LINUX_GUEST_END set
-cl-linux bundle -o cl-linux-app alpine:3.22   # an executable of it, which needs neither these nor SBCL
+cl-linux uname -a              # asks first whether to fetch what is missing
+cl-linux -t sh                 # a shell of the guest on this terminal
+cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach
+cl-linux console               # the kernel's console; Ctrl-] leaves
+cl-linux run -it alpine:3.22   # a container's image
+cl-linux bundle -o cl-linux-app alpine:3.22   # an executable of it, which needs neither the kernel's file nor SBCL
 ```
 
 With Quicklisp (in `local-projects`):
@@ -99,5 +101,5 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as
 defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-go-linux's license, and what this repository does not include (the kernel is GPL-2.0-or-later), are in
+go-linux's license, and what this repository does not include (the kernel is GPL-2.0-only), are in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

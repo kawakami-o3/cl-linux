@@ -55,10 +55,13 @@
 
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
 - カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
-  [直してある](docs/development.md#how-it-fits-together)。このリポジトリには入っていない。環境変数
-  `UNKERNEL_WASM` でそのパスを指す。
-- (`machine-copy-to` / `machine-copy-from`、Lisp の関数で作るゲストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム
-  `internal/hostprog/guest.linux-arm64`。環境変数 `GO_LINUX_GUEST_END` でそのパスを指す。
+  [直してある](docs/development.md#how-it-fits-together)。
+- (コンテナのイメージ、コピー、Lisp の関数で作るゲストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム
+  `internal/hostprog/guest.linux-arm64`。
+
+後の 2 つは、このリポジトリには入っていない。コマンドは、初めて要るときに、取得するか (GitHub から 13.5 MB) を尋ねる。
+先に取得しておくには `cl-linux fetch` か `(cl-linux:fetch-parts)` を使う ([詳しくは](docs/command.md#the-kernel-and-the-guests-program))。
+自分で用意したファイルを使うなら、環境変数 `UNKERNEL_WASM` と `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに変換・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
 カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは約 10 秒かかる。Lisp からは、
@@ -70,12 +73,12 @@ Roswell:
 
 ```sh
 ros install kawakami-o3/cl-linux
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux uname -a
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux -t sh     # ゲストのシェルをこの端末で
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
-UNKERNEL_WASM=/path/to/unkernel-up.wasm cl-linux console   # カーネルのコンソール。Ctrl-] で抜ける
-cl-linux run -it alpine:3.22   # コンテナのイメージ。UNKERNEL_WASM と GO_LINUX_GUEST_END を設定しておく
-cl-linux bundle -o cl-linux-app alpine:3.22   # その実行ファイル。上の 2 つも SBCL も要らない
+cl-linux uname -a              # 最初に、足りないものを取得するかを尋ねる
+cl-linux -t sh                 # ゲストのシェルをこの端末で
+cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
+cl-linux console               # カーネルのコンソール。Ctrl-] で抜ける
+cl-linux run -it alpine:3.22   # コンテナのイメージ
+cl-linux bundle -o cl-linux-app alpine:3.22   # その実行ファイル。カーネルのファイルも SBCL も要らない
 ```
 
 Quicklisp (`local-projects` に置く):
@@ -98,5 +101,5 @@ git clone https://github.com/kawakami-o3/cl-linux ~/quicklisp/local-projects/cl-
 
 このリポジトリへの貢献は、特に断りがない限り、上の二つのライセンスの下で出されたものとする。
 
-go-linux のライセンスと、同梱しないもの (カーネルは GPL-2.0-or-later) の扱いは
+go-linux のライセンスと、同梱しないもの (カーネルは GPL-2.0-only) の扱いは
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) にある。

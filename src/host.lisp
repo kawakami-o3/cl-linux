@@ -1010,12 +1010,6 @@
 (defparameter *translator-version* "6"
   "Bump when the translator's output, or a fix (fix.lisp), changes. It is part of the cache's location, so stale caches are not used.")
 
-(defun default-wasm ()
-  "The kernel (unkernel's wasm), pointed to by the UNKERNEL_WASM environment variable, unless load-kernel has made one this program's."
-  (or (and *built-in-kernel* *m-path*)
-      (sb-ext:posix-getenv "UNKERNEL_WASM")
-      (error "cl-linux: set UNKERNEL_WASM to the kernel's wasm file (unkernel-up.wasm)")))
-
 (defvar *kernel-digests* (make-hash-table :test 'equal :synchronized t)
   "Kernel MD5s by (path size modification-time): hashing the kernel takes about 30ms, and every new-machine
    asks")
@@ -1029,8 +1023,9 @@
   (let* ((st (sb-posix:stat wasm))
          (key (list (namestring (truename wasm)) (sb-posix:stat-size st) (sb-posix:stat-mtime st))))
     (or (gethash key *kernel-digests*)
-        (setf (gethash key *kernel-digests*)
-              (hex-digest (sb-md5:md5sum-file wasm))))))
+        (let ((digest (hex-digest (sb-md5:md5sum-file wasm))))
+          (check-fetched (find-part :kernel) wasm digest)
+          (setf (gethash key *kernel-digests*) digest)))))
 
 (defvar *module-digest* nil "(module . digest) of the module asked for last")
 (defun module-digest ()
@@ -1076,19 +1071,20 @@
 (defun load-kernel (&key jit (before-each (constantly nil)))
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
    program's own: machines need no file of it any more, nor does a core or an executable that is saved now
-   (sb-ext:save-lisp-and-die, before any machine has started). The guest's end (GO_LINUX_GUEST_END), which images, copies and host
-   programs need, is loaded too if the variable is set. Compiled are the functions that compile-kernel has
+   (sb-ext:save-lisp-and-die, before any machine has started). The guest's end, which images, copies and host
+   programs need, is loaded too if it is there (fetch-parts). Compiled are the functions that compile-kernel has
    compiled and those that machines on this computer have used so far; the others still are when they are first used. before-each is called
    many times while they are loaded, which may take seconds, and may leave. Returns how many there are. An error while a machine runs;
    before-each must not start or close one."
-  (sb-thread:with-mutex (*machine-lock*)
-    (when (kernel-busy-p) (lerror "linux: load-kernel: a machine runs"))
-    (load-own-kernel jit before-each)))
+  (let ((wasm (default-wasm)))          ; without the lock, as the user may be asked about it
+    (sb-thread:with-mutex (*machine-lock*)
+      (when (kernel-busy-p) (lerror "linux: load-kernel: a machine runs"))
+      (load-own-kernel wasm jit before-each))))
 
-(defun load-own-kernel (jit before-each)
-  (let* ((wasm (default-wasm)) (cache (default-cache wasm)))
+(defun load-own-kernel (wasm jit before-each)
+  (let* ((cache (default-cache wasm)))
     (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
-    (when (sb-ext:posix-getenv "GO_LINUX_GUEST_END") (guest-end-bytes))
+    (when (part-there (find-part :guest-end)) (guest-end-bytes))
     (preload cache before-each)
     (when jit (preload-jit))
     (module-digest)                     ; remembered, or every start of the program would compute it

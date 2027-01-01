@@ -9,7 +9,7 @@
   (:import-from :cl-linux #:lerror #:octets #:utf8 #:from-utf8 #:map-tar #:stream-source #:member-parts #:image-file-path #:image-file-start #:image-file-size
                 #:octet-stream #:octet-source-read #:%pread #:sys #:close-fd #:p9-open #:p9-fail #:host-fail #:host-file-fd #:native-path
                 #:write-image-file #:+erofs-super-at+ #:p9-readlink #:*image-magic*
-                #:open-nameless-file #:random-hex #:with-new-file)
+                #:open-nameless-file #:random-hex #:with-new-file #:user-cache-directory #:without-users)
   (:export #:load-image #:convert-image #:pull-image #:ensure-image #:fetch-image #:save-image #:no-variant
            ;; The cache
            #:cached-image #:list-images #:remove-image #:not-cached

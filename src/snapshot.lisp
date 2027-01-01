@@ -260,6 +260,7 @@
   (let ((network (as-network network)) (peer (read-join join name aliases disconnected)) (mounts (resolve-mounts mounts)) (programs (resolve-programs programs)) (m nil))
     (when (and (or network peer) (not (snapshot-network snapshot)))
       (lerror "linux: the snapshot is of a machine without a network: it cannot be given one"))
+    (need-guest-end programs peer image)
     (with-snapshot-area (snapshot)
       (setf m (start-new-machine image env work-dir user (if (zerop memory-bytes) (snapshot-memory-bytes snapshot) memory-bytes)
                                  exec-timeout max-exec-output-bytes nil console wasm cache jit
