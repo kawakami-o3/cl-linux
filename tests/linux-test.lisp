@@ -14,14 +14,13 @@
 
 (defvar *fails* 0)
 (defvar *checks* 0)
-(defvar *skipped* 0 "Tests that cannot be run here: see deftest")
+(defvar *skipped* 0 "Tests that cannot be run here")
 
 (defmacro check (name form)
   `(progn (incf *checks*)
           (handler-case (if ,form
                             (format t "~&ok   ~a~%" ,name)
                             (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
-            (no-host-dirs (e) (decf *checks*) (error e)) ; the test is skipped
             (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
           (finish-output)))
 
@@ -70,8 +69,6 @@
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
        (handler-case (,name)
-         ;; The rest of it then, until there are host directories everywhere
-         (no-host-dirs (e) (incf *skipped*) (format t "~&skip ~a: ~a~%" ',name e))
          (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
 
 (defmacro deftest-direct (name &body body)

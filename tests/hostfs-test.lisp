@@ -23,7 +23,6 @@
           (handler-case (if ,form
                             (format t "~&ok   ~a~%" ,name)
                             (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
-            (no-host-dirs (e) (decf *checks*) (error e)) ; the test is skipped
             (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
           (finish-output)))
 
@@ -34,7 +33,7 @@
 
 (defmacro failure (form)
   "The condition form signals, or nil."
-  `(handler-case (progn ,form nil) (no-host-dirs (e) (error e)) (error (e) e)))
+  `(handler-case (progn ,form nil) (error (e) e)))
 
 (defun fails-with (c key)
   "c is a failure that is key (an errno key or an io/fs category)."
@@ -52,7 +51,6 @@
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
        (handler-case (,name)
-         (no-host-dirs (e) (skip ',name e))
          (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
 
 ;;; ---- Helpers ----
@@ -116,8 +114,6 @@
 (defun libc-path (path &rest extra-octets)
   "path's UTF-8 bytes, then extra-octets, then a NUL: a name Lisp strings cannot spell."
   (coerce (concatenate '(vector (unsigned-byte 8)) (utf8 path) extra-octets '(0)) 'octets))
-
-(defconstant +at-fdcwd+ -2 "macOS's AT_FDCWD")
 
 (defun run-limited (seconds fn)
   "Call fn in a thread, waiting at most seconds: its value, or :timeout."
@@ -1054,7 +1050,9 @@
           (progn
             (%close fd)
             (check "(Lisp) a host name that is not UTF-8 is left out of p9-read-dir"
-                   (equal (mapcar #'pd-name (p9-read-dir d "/")) '("ok"))))))))
+                   (equal (mapcar #'pd-name (p9-read-dir d "/")) '("ok")))
+            ;; Lisp could not name it at the end either
+            (sb-sys:with-pinned-objects (path) (%unlinkat +at-fdcwd+ (sb-sys:vector-sap path) 0)))))))
 
 ;;; ---- What the implementation review found ----
 
@@ -1100,6 +1098,56 @@
     root
     (check "(Lisp) a name with NUL is invalid, not cut short"
            (fails-with (failure (fs-stat d (format nil "..~cx" (code-char 0)))) :einval))))
+
+;; Names that turn into links out of the directory and back, all the while
+(defun swap-names (a b)
+  "Exchange what two paths name, at once."
+  (with-c-names ((p a) (q b))
+    (sb-alien:alien-funcall (sb-alien:extern-alien #+darwin "renameatx_np" #-darwin "renameat2"
+                                                   (function sb-alien:int sb-alien:int sb-alien:system-area-pointer sb-alien:int sb-alien:system-area-pointer sb-alien:unsigned-int))
+                            +at-fdcwd+ p +at-fdcwd+ q 2)))
+
+(deftest test-host-dir-while-names-become-links-out "lisp"
+  (let* ((top (temp-dir)) (in (host-path top "in")) (out (host-path top "out")) (secret (host-path top "out/f")) (rounds 0) (done 0) (swaps 0) (leaks 0) (stop nil))
+    (dolist (d (list in (host-path top "in/d") out)) (sb-posix:mkdir d #o755))
+    (write-host-file top "in/d/f" "inside" #o644) (write-host-file top "in/f" "inside" #o644) (write-host-file top "out/f" "the secret" #o640)
+    (sb-posix:symlink out (host-path top "in/dl")) (sb-posix:symlink secret (host-path top "in/fl"))
+    (flet ((outside ()
+             (let ((s (sb-posix:stat secret)))
+               (list (sb-posix:stat-mode s) (sb-posix:stat-size s) (sb-posix:stat-mtime s) (sb-posix:stat-nlink s) (length (directory (concatenate 'string out "/*")))))))
+      (let* ((before (outside)) (d (open-host-dir in)) (end (+ (now-seconds) 2))
+             (swapper (sb-thread:make-thread (lambda ()
+                                               (loop until stop do (when (zerop (swap-names (host-path in "d") (host-path in "dl"))) (incf swaps))
+                                                                   (swap-names (host-path in "f") (host-path in "fl")))))))
+        (unwind-protect
+             (macrolet ((try (&body body) `(handler-case (progn ,@body (incf done)) (errno () nil))))
+               (loop while (< (now-seconds) end)
+                     do (incf rounds)
+                        (dolist (p '("/d/f" "/f"))
+                          (try (closing (f (open-for d p :read t))
+                                 (let* ((buf (make-array 16 :element-type '(unsigned-byte 8))) (n (pf-read-at f buf 0 16 0)))
+                                   (when (find (char-code #\s) buf :end (min n 5)) (when (= (aref buf 0) (char-code #\t)) (incf leaks))) (when (= n 10) (incf leaks)))))
+                          (try (closing (f (open-for d p :write t :truncate t)) (write-at f "inside" 0)))
+                          (try (p9-setattr d p (setattr :mode #o666)))
+                          (try (p9-setattr d p (setattr :mtime (unix 2001 1 1) :atime (unix 2001 1 1))))
+                          (try (p9-setattr d p (setattr :size 3)))
+                          (try (p9-link d p "/hard")) (try (p9-remove d "/hard" nil)))
+                        (try (pf-close (p9-create d "/d/new" #o644))) (try (p9-rename d "/d/new" "/d/new2")) (try (p9-remove d "/d/new2" nil))))
+          (setf stop t) (sb-thread:join-thread swapper) (host-dir-close d))
+        (check (format nil "(Lisp) nothing outside is read or changed (~d rounds, ~d swaps, ~d operations done)" rounds swaps done)
+               (and (equal before (outside)) (zerop leaks)))
+        (check "(Lisp) the names were swapped, and operations done, all the while" (and (> swaps 100) (> done 100)))))))
+
+(deftest test-host-root-directory "lisp"
+  (let ((d (open-host-dir "/")))
+    (unwind-protect
+         (progn
+           (check "(Lisp) the size of the file system of /" (plusp (pst-blocks (p9-statfs d))))
+           #-darwin
+           (check "(Lisp) a file of /proc does not open: it may be this process's memory"
+                  (and (fails-with (failure (open-for d (format nil "/proc/~d/mem" (sb-posix:getpid)) :write t)) :eperm)
+                       (fails-with (failure (open-for d "/proc/version" :read t)) :eperm))))
+      (host-dir-close d))))
 
 ;;; ---- The end ----
 

@@ -293,18 +293,13 @@
     (expect "a program that ends before its input" (list (ended p) (rest-of-output p)) (list 0 (lines "done")))))
 
 (defcase "mounts"
-  (if (not (host-dirs-p))
-      (dolist (command '(("run" 125) ("bundle" 1 "-o" "never-made")))
-       (let ((r (call `(,(first command) ,@(cddr command) "-v" "./made-too-early:/data" "127.0.0.1:1/nothing:1"))))
-        (expect "without host directories -v is refused before anything else" (list (first r) (and (search "-v works on macOS only" (third r)) t) (probe-file (in-dir "made-too-early"))) (list (second command) t nil))))
-      (progn
-        (write-file "shared[1]/note" (lines "from the host"))
-        (expect "-v, :ro and -m"
-                (call (list "run" "-u" "root" "-m" "128" "-v" "./shared[1]:/mnt/shared:ro" "-v" (format nil "~a:/mnt/written" (in-dir "made/by/it")) *shell*
-                            "cat /mnt/shared/note; touch /mnt/shared/new 2>/dev/null || echo read-only; echo written > /mnt/written/out
-      awk '/^MemTotal:/ { print ($2 > 128 * 1024) ? \"more\" : \"128 MiB or less\" }' /proc/meminfo"))
-                (list 0 (lines "from the host" "read-only" "128 MiB or less") ""))
-        (expect "what the program wrote to the host" (from-utf8 (file-octets (in-dir "made/by/it/out"))) (lines "written")))))
+  (write-file "shared[1]/note" (lines "from the host"))
+  (expect "-v, :ro and -m"
+          (call (list "run" "-u" "root" "-m" "128" "-v" "./shared[1]:/mnt/shared:ro" "-v" (format nil "~a:/mnt/written" (in-dir "made/by/it")) *shell*
+                      "cat /mnt/shared/note; touch /mnt/shared/new 2>/dev/null || echo read-only; echo written > /mnt/written/out
+awk '/^MemTotal:/ { print ($2 > 128 * 1024) ? \"more\" : \"128 MiB or less\" }' /proc/meminfo"))
+          (list 0 (lines "from the host" "read-only" "128 MiB or less") ""))
+  (expect "what the program wrote to the host" (from-utf8 (file-octets (in-dir "made/by/it/out"))) (lines "written")))
 
 (defcase "ports"
   (multiple-value-bind (p errors)
@@ -332,7 +327,7 @@ echo listening; wait"))
     (sb-bsd-sockets:socket-bind taken #(127 0 0 1) 0) (sb-bsd-sockets:socket-listen taken 1)
     (loop for (name code . arguments)
             in `(("no image" 2 "-t") ("an --allow that is no rule" 2 "--allow" ":443" ,*shell*) ("a -v without a path" 2 "-v" "relative" ,*shell*) ("a -p without the host's port" 2 "-p" "80" ,*shell*)
-                 ,@(when (host-dirs-p) `(("a -v of a file" 125 "-v" "./a-file:/data" ,*shell*) ("a -v of one path twice" 125 "-v" ".:/data" "-v" ".:/data" ,*shell*)))
+                 ("a -v of a file" 125 "-v" "./a-file:/data" ,*shell*) ("a -v of one path twice" 125 "-v" ".:/data" "-v" ".:/data" ,*shell*)
                  ("a -p that is taken" 125 "-p" ,(format nil "~d:80" (nth-value 1 (sb-bsd-sockets:socket-name taken))) ,*shell*)
                  ("an image that is not there" 125 "127.0.0.1:1/nothing:1") ("an id that is not there" 125 "sha256:0123456789ab") ("a file system without an image" 125 ,(sb-posix:getenv "LINUX_TEST_IMAGE"))
                  ("no program" 125 "--entrypoint" "" ,*shell*))
@@ -429,14 +424,14 @@ echo listening; wait"))
 (defcase "an executable of an image"
   (ensure-directories-exist (sb-ext:parse-native-namestring (in-dir "b [1]*/")))
   (let ((app (in-dir "b [1]*/app")))
-    (expect "bundle" (call (append '("bundle" "-o" "b [1]*/app" "-e" "GIVEN=then" "-e" "PASSED") (when (host-dirs-p) '("-v" "./there:/data")) (list "--" *shell* "read line; echo \"$line $GIVEN $PASSED\"; [ ! -d /data ] || echo written > /data/f; exit 5"))
+    (expect "bundle" (call (list "bundle" "-o" "b [1]*/app" "-e" "GIVEN=then" "-e" "PASSED" "-v" "./there:/data" "--" *shell* "read line; echo \"$line $GIVEN $PASSED\"; echo written > /data/f; exit 5")
                            :environment '("PASSED=then"))
             '(0 "" ""))
     (expect "who may run it" (logand #o777 (sb-posix:stat-mode (sb-posix:stat app))) (logandc2 #o777 (cl-linux/oci::umask)))
     (expect "no directory of this computer was made for it" (probe-file (in-dir "there")) nil)
     (let ((p (start (list "-i" "HOME=/var/empty" "PASSED=now" app) :program "/usr/bin/env" :input (write-file "typed-2" (lines "typed")) :directory (progn (ensure-directories-exist (in-dir "at/")) (in-dir "at/")))))
       (expect "its own program, where nothing can be cached" (list (ended p) (rest-of-output p)) (list 5 (lines "typed then now"))))
-    (when (host-dirs-p) (expect "a directory where it was started" (from-utf8 (file-octets (in-dir "at/there/f"))) (lines "written")))
+    (expect "a directory where it was started" (from-utf8 (file-octets (in-dir "at/there/f"))) (lines "written"))
     (expect "other arguments, none of them SBCL's" (bare app "echo \"$@\"" "sh" "--version" "--end-runtime-options" "--help" "é") (list 0 (lines "--version --end-runtime-options --help é") ""))
     (expect "arguments that are no text" (let ((r (call (list "-c" (format nil "exec '~a' echo \"$(printf '\\377\\376')\"" app)) :program "/bin/sh"))) (list (first r) (second r))) '(2 ""))
     (let ((odd (in-dir "a\\b?/"))) ; a backslash
@@ -549,6 +544,6 @@ echo listening; wait"))
                                  do (handler-case (funcall (cdr case)) (error (e) (expect (format nil "~a: ~a" (car case) e) :error nil)))))))))
   (sb-ext:run-program "/bin/rm" (list "-r" *dir*)))
 
-(format t "~&command: ~d/~d passed~:[, without those of mounts~;~]~%" (- *checks* *fails*) *checks* (host-dirs-p))
+(format t "~&command: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)
 (sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)

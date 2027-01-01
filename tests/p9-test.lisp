@@ -24,12 +24,10 @@
   (let ((n (gensym "NAME")) (e (gensym "ERROR")))
     `(let ((,n "?"))
        (handler-case (progn (setf ,n ,name) (expect ,n ,form))
-         (no-host-dirs (,e) (error ,e))  ; the test is skipped
          (error (,e) (expect ,n nil (princ-to-string ,e)))))))
 
 ;;; ---- Test runs and their cleanups ----
 
-(defvar *skipped* 0 "Tests that need host directories, on an operating system without")
 (defvar *cleanups* nil "What the running test undoes when it ends, last first.")
 (defun cleanup (fn) (push fn *cleanups*))
 
@@ -38,7 +36,6 @@
   (let ((*test* (string-downcase (symbol-name fn))) (*cleanups* nil))
     (unwind-protect
          (handler-case (funcall fn)
-           (no-host-dirs (e) (incf *skipped*) (format t "~&skip ~a: ~a~%" *test* e))
            (error (e) (expect "the test ran to its end" nil (princ-to-string e))))
       (dolist (f *cleanups*)
         (handler-case (funcall f)
@@ -1180,5 +1177,5 @@
             (mapc #'run-test *tests*))
   (uiop:delete-directory-tree (pathname *tmp*) :validate t :if-does-not-exist :ignore))
 
-(format t "~&p9: ~d/~d passed~:[~*~;, ~d tests skipped~]~%" (- *count* *fails*) *count* (plusp *skipped*) *skipped*)
+(format t "~&p9: ~d/~d passed~%" (- *count* *fails*) *count*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1))

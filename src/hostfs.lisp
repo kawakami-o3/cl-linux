@@ -2,18 +2,20 @@
 ;;;; cannot leave, and the fs-* protocol, through which any Lisp object can be a file system.
 (in-package :cl-linux)
 
-;;; ---- The host's system calls (macOS) ----
+;;; ---- The host's system calls (macOS, and Linux on arm64 with glibc) ----
 ;;;
 ;;; SBCL's sb-posix has no *at calls, so libc is called directly. Struct layouts and flag values are macOS's (64-bit
-;;; inodes; checked against the C headers on arm64). Other hosts are refused by open-host-dir: a misread type there
-;;; could be a way out of the directory.
+;;; inodes) and Linux's on arm64, both checked against the C headers. Linux lays struct stat out in another way on other
+;;; processors, and open-host-dir refuses those: a misread type could be a way out of the directory.
 
-(defconstant +o-cloexec+ #x1000000)
-(defconstant +at-symlink-nofollow+ #x20)
-(defconstant +at-removedir+ #x80)
-(defconstant +utime-omit+ -2)
-(defconstant +stat-size+ 144)
-(defconstant +statfs-size+ 2168)
+(defconstant +o-cloexec+ #+darwin #x1000000 #-darwin #x80000)
+(defconstant +at-fdcwd+ #+darwin -2 #-darwin -100)
+(defconstant +at-symlink-nofollow+ #+darwin #x20 #-darwin #x100)
+(defconstant +at-removedir+ #+darwin #x80 #-darwin #x200)
+(defconstant +utime-omit+ #+darwin -2 #-darwin #x3ffffffe)
+(defconstant +stat-size+ #+darwin 144 #-darwin 128)
+(defconstant +statfs-size+ #+darwin 2168 #-darwin 120)
+(sb-alien:define-alien-type mode-t #+darwin sb-alien:unsigned-short #-darwin sb-alien:unsigned-int)
 (defconstant +s-ifmt+ #o170000)
 (defconstant +s-ifdir+ #o040000)
 (defconstant +s-ifreg+ #o100000)
@@ -32,7 +34,7 @@
 (def-libc %fstatat "fstatat" sb-alien:int (dirfd sb-alien:int) (path sb-alien:system-area-pointer)
   (buf sb-alien:system-area-pointer) (flags sb-alien:int))
 (def-libc %fstat "fstat" sb-alien:int (fd sb-alien:int) (buf sb-alien:system-area-pointer))
-(def-libc %mkdirat "mkdirat" sb-alien:int (dirfd sb-alien:int) (path sb-alien:system-area-pointer) (mode sb-alien:unsigned-short))
+(def-libc %mkdirat "mkdirat" sb-alien:int (dirfd sb-alien:int) (path sb-alien:system-area-pointer) (mode mode-t))
 (def-libc %symlinkat "symlinkat" sb-alien:int (target sb-alien:system-area-pointer) (dirfd sb-alien:int)
   (path sb-alien:system-area-pointer))
 (def-libc %readlinkat "readlinkat" sb-alien:long (dirfd sb-alien:int) (path sb-alien:system-area-pointer)
@@ -43,10 +45,11 @@
 (def-libc %linkat "linkat" sb-alien:int (fromfd sb-alien:int) (from sb-alien:system-area-pointer)
   (tofd sb-alien:int) (to sb-alien:system-area-pointer) (flags sb-alien:int))
 (def-libc %fchmodat "fchmodat" sb-alien:int (dirfd sb-alien:int) (path sb-alien:system-area-pointer)
-  (mode sb-alien:unsigned-short) (flags sb-alien:int))
+  (mode mode-t) (flags sb-alien:int))
 (def-libc %utimensat "utimensat" sb-alien:int (dirfd sb-alien:int) (path sb-alien:system-area-pointer)
   (times sb-alien:system-area-pointer) (flags sb-alien:int))
 (def-libc %statfs "statfs" sb-alien:int (path sb-alien:system-area-pointer) (buf sb-alien:system-area-pointer))
+#-darwin (def-libc %fstatfs "fstatfs" sb-alien:int (fd sb-alien:int) (buf sb-alien:system-area-pointer))
 (def-libc %pread "pread" sb-alien:long (fd sb-alien:int) (buf sb-alien:system-area-pointer) (n sb-alien:unsigned-long)
   (offset sb-alien:long))
 (def-libc %pwrite "pwrite" sb-alien:long (fd sb-alien:int) (buf sb-alien:system-area-pointer) (n sb-alien:unsigned-long)
@@ -57,7 +60,7 @@
 (def-libc %fdopendir "fdopendir" sb-alien:system-area-pointer (fd sb-alien:int))
 (def-libc %readdir "readdir" sb-alien:system-area-pointer (dir sb-alien:system-area-pointer))
 (def-libc %closedir "closedir" sb-alien:int (dir sb-alien:system-area-pointer))
-(def-libc %errno-location "__error" sb-alien:system-area-pointer)
+(def-libc %errno-location #+darwin "__error" #-darwin "__errno_location" sb-alien:system-area-pointer)
 
 (defparameter *host-errnos*
   (loop for name in '(:eperm :enoent :eio :ebadf :eacces :ebusy :eexist :exdev :enotdir :eisdir :einval :enfile
@@ -96,16 +99,20 @@
        (sb-sys:with-pinned-objects (,v)
          (let ((,sap (sb-sys:vector-sap ,v))) ,@body)))))
 
+(defun stat-mode (sap)
+  "st_mode of a struct stat: the type and the permissions."
+  #+darwin (sb-sys:sap-ref-16 sap 4) #-darwin (sb-sys:sap-ref-32 sap 16))
+
 (defun stat-attr (sap)
   "A p9-attr of a struct stat: the permission bits only, no size for a directory, a FIFO, socket or device as a
    regular file (it cannot be opened), atime and ctime left to default to mtime (go-linux's attrOf)."
-  (let* ((mode (sb-sys:sap-ref-16 sap 4))
+  (let* ((mode (stat-mode sap)) (mtime #+darwin 48 #-darwin 88)
          (type (case (logand mode +s-ifmt+) (#.+s-ifdir+ :dir) (#.+s-iflnk+ :symlink) (t :file))))
     (make-p9-attr :type type :mode (logand mode #o777)
-                  :size (if (eq type :dir) 0 (max 0 (sb-sys:signed-sap-ref-64 sap 96)))
-                  :nlink (sb-sys:sap-ref-16 sap 6)
-                  :mtime (+ (* (sb-sys:signed-sap-ref-64 sap 48) 1000000000) (sb-sys:signed-sap-ref-64 sap 56))
-                  :ino (sb-sys:sap-ref-64 sap 8) :dev (sb-sys:sap-ref-32 sap 0))))
+                  :size (if (eq type :dir) 0 (max 0 (sb-sys:signed-sap-ref-64 sap #+darwin 96 #-darwin 48)))
+                  :nlink #+darwin (sb-sys:sap-ref-16 sap 6) #-darwin (sb-sys:sap-ref-32 sap 20)
+                  :mtime (+ (* (sb-sys:signed-sap-ref-64 sap mtime) 1000000000) (sb-sys:signed-sap-ref-64 sap (+ mtime 8)))
+                  :ino (sb-sys:sap-ref-64 sap 8) :dev #+darwin (sb-sys:sap-ref-32 sap 0) #-darwin (sb-sys:sap-ref-64 sap 0))))
 
 (defun close-fd (fd) (%close fd))
 
@@ -122,21 +129,16 @@
 (defmethod print-object ((d host-dir) s)
   (print-unreadable-object (d s :type t) (format s "~a~:[~; closed~]" (host-dir-path d) (host-dir-closed d))))
 
-(define-condition no-host-dirs (linux-error) ()
-  (:default-initargs :message "linux: host directories are supported on macOS only"))
-
-(defun host-dirs-p () "Whether open-host-dir works on this operating system." #+darwin t #-darwin nil)
-
 (defun open-host-dir (path)
   "Open a directory of the host for a mount. Close it (host-dir-close) after the machines that mount it."
-  #-darwin (declare (ignore path))
-  #-darwin (error 'no-host-dirs)
-  #+darwin
+  #-(or darwin (and linux arm64)) (lerror "linux: host directories are supported on macOS, and on Linux on arm64, only")
   (let* ((name (handler-case (sb-ext:native-namestring (truename (uiop:ensure-directory-pathname path)))
-                 (file-error () (p9-fail :enoent))))
+                 (file-error () (p9-fail :enoent))
+                 (sb-int:c-string-decoding-error () (lerror "linux: the path of ~a is not UTF-8" path))))
+         (trimmed (string-right-trim "/" name))
          (fd (sys (with-c-names ((p name))
-                    (%openat -2 p (logior sb-posix:o-rdonly sb-posix:o-directory +o-cloexec+) 0)))))
-    (%make-host-dir fd (string-right-trim "/" name))))
+                    (%openat +at-fdcwd+ p (logior sb-posix:o-rdonly sb-posix:o-directory +o-cloexec+) 0)))))
+    (%make-host-dir fd (if (string= trimmed "") "/" trimmed))))
 
 (defun host-dir-close (d)
   "Release the directory. Operations of its mounts fail with EBADF afterwards; one under way finishes first."
@@ -217,9 +219,10 @@
          (loop for ent = (progn (setf (sb-sys:sap-ref-32 (%errno-location) 0) 0)
                                    (%readdir dir))
                until (zerop (sb-sys:sap-int ent))
-               for octets = (let* ((len (sb-sys:sap-ref-16 ent 18))
+               for octets = (let* ((start #+darwin 21 #-darwin 19) ; d_name
+                                   (len #+darwin (sb-sys:sap-ref-16 ent 18) #-darwin (loop for n from 0 when (zerop (sb-sys:sap-ref-8 ent (+ start n))) return n))
                                    (v (make-array len :element-type '(unsigned-byte 8))))
-                              (dotimes (i len v) (setf (aref v i) (sb-sys:sap-ref-8 ent (+ 21 i)))))
+                              (dotimes (i len v) (setf (aref v i) (sb-sys:sap-ref-8 ent (+ start i)))))
                for name = (handler-case (sb-ext:octets-to-string octets :external-format '(:utf-8 :replacement nil))
                             (error () nil))
                for attr = (and name (string/= name ".") (string/= name "..")
@@ -236,19 +239,27 @@
 (defun hf-fd (f)
   (or (host-file-fd f) (p9-fail :ebadf)))
 
+(defun refuse-procfs (fd)
+  "EPERM for a file of Linux's /proc: as regular a file as any, but /proc/PID/mem is the memory of a process, this one's too."
+  #+darwin (declare (ignore fd))
+  #-darwin (with-buffer (buf +statfs-size+)
+             (sys (%fstatfs fd buf))
+             (when (= (sb-sys:sap-ref-64 buf 0) #x9fa0) (p9-fail :eperm))))
+
 (defun open-file-at (fd name flags perm)
   "Open the regular file name of fd: never through a link at the end, never blocking on a FIFO; anything but a
-   regular file is refused (EISDIR for a directory, EPERM otherwise). O_TRUNC applies once the file is known."
+   regular file is refused (EISDIR for a directory, EPERM otherwise), and so is one of /proc. O_TRUNC applies once the file is known."
   (let ((file (with-c-names ((p name))
                 (sys (%openat fd p (logior (logand flags (lognot sb-posix:o-trunc)) sb-posix:o-nofollow
-                                           sb-posix:o-nonblock +o-cloexec+)
+                                           sb-posix:o-nonblock sb-posix:o-noctty +o-cloexec+)
                               (logand perm #o777))))))
     (handler-case
         (progn
           (with-buffer (buf +stat-size+)
             (sys (%fstat file buf))
-            (let ((type (logand (sb-sys:sap-ref-16 buf 4) +s-ifmt+)))
+            (let ((type (logand (stat-mode buf) +s-ifmt+)))
               (unless (= type +s-ifreg+) (p9-fail (if (= type +s-ifdir+) :eisdir :eperm)))))
+          (refuse-procfs file)
           (when (/= 0 (logand flags sb-posix:o-trunc)) (sys (%ftruncate file 0)))
           (make-host-file file))
       (error (e) (close-fd file) (error e)))))
@@ -350,9 +361,13 @@
     (declare (ignore fd))
     (with-buffer (buf +statfs-size+)
       (with-c-names ((p (host-dir-path d))) (sys (%statfs p buf)))
-      (make-p9-statfs :block-size (sb-sys:sap-ref-32 buf 0) :blocks (sb-sys:sap-ref-64 buf 8)
-                      :blocks-free (sb-sys:sap-ref-64 buf 16) :blocks-available (sb-sys:sap-ref-64 buf 24)
-                      :files (sb-sys:sap-ref-64 buf 32) :files-free (sb-sys:sap-ref-64 buf 40)))))
+      ;; Both have these in this order: f_bsize, f_blocks, f_bfree, f_bavail, f_files and f_ffree
+      (flet ((field (n) (sb-sys:sap-ref-64 buf (+ #+darwin 0 #-darwin 8 (* 8 n)))))
+        ;; Linux counts blocks in f_frsize, which some file systems have smaller than f_bsize; 0 if they do not say
+        (make-p9-statfs :block-size (let ((fragment #+darwin 0 #-darwin (sb-sys:sap-ref-64 buf 72)))
+                                      (ldb (byte 32 0) (if (zerop fragment) (field 0) fragment)))
+                        :blocks (field 1) :blocks-free (field 2) :blocks-available (field 3)
+                        :files (field 4) :files-free (field 5))))))
 
 (defmethod pf-read-at ((f host-file) buf start end offset)
   "Read until end or the end of the file."

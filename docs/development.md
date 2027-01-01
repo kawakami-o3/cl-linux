@@ -79,7 +79,7 @@ export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64      # ~/.cache/cl-linux/pa
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
 ```
 
-On Linux, tests that need what works on macOS only (host directories, `:jit :direct`) are skipped, and the last line says so. Run them as a user other than
+On Linux, the tests of `:jit :direct` are skipped, and the last line says so. Run them as a user other than
 root, whom no permission of a file stops, and with a temporary directory on a file system that tells upper from lower case. In a container, have
 it reap processes (`docker run --init`). To run them without a network is fine.
 
