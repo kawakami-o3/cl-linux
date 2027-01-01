@@ -31,6 +31,14 @@
 ;; When the core starts, not when it is saved: saving can fail, and this process goes on with its areas
 (pushnew 'forget-areas sb-ext:*init-hooks*)
 
+;;; What the kernels of this process share, besides the translated functions: who runs, and what the ended ones left to the next
+(defvar *kernels* '() "The states of the kernels that were started and have not given back all they held")
+(defvar *kernels-lock* (sb-thread:make-mutex :name "kernels")
+  "For *kernels*, *spare-memory* and *spare-direct-areas*. Held briefly, and no other lock is taken under it")
+;; Those of a saved core do not run in this process
+(defun forget-kernels () (setf *kernels* '()))
+(pushnew 'forget-kernels sb-ext:*init-hooks*)
+
 (define-kernel-state
   (*made-in* *areas-process* "The process whose addresses and open files are in it (release-state)")
   ;; Its start
@@ -67,6 +75,7 @@
   (*running* nil "The task currently holding the CPU")
   (*busy-workers* 0 "Number of threads running a task (nothing of the kernel's is given back before it is 0)")
   (*workers-idle* (sb-thread:make-waitqueue :name "workers idle") "Signaled when *busy-workers* reaches 0")
+  (*release-lock* (sb-thread:make-mutex :name "release") "Held while what the kernel held is given back (release-state)")
   ;; Its programs, and a snapshot asked for
   (*sessions* nil "Running sessions (session.lisp)")
   (*sessions-lock* (sb-thread:make-mutex :name "sessions"))

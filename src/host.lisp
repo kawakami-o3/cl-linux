@@ -14,7 +14,7 @@
 (defvar *m* nil "The loaded wasm module")
 (defvar *names* nil "Function index -> name")
 (defvar *cache* nil "fasl cache directory (with a trailing /)")
-(defvar *cache-closed* nil "Whether nothing can be written to *cache*: what is not there is compiled all the same (instantiate)")
+(defvar *cache-closed* nil "Whether nothing can be written to *cache*: what is not there is compiled all the same (use-kernel)")
 (defvar *trace-compile* t)
 (defvar *raw-terminal* nil "Whether this process's terminal is raw now (with-raw-terminal): a newline alone does not begin a line there")
 
@@ -84,7 +84,12 @@
       (handler-bind ((warning #'muffle-warning))
         (mapc #'eval (append pieces (list form)))))))
 
-(defun ensure-compiled (i)
+(defvar *compile-lock* (sb-thread:make-mutex :name "compile a function")
+  "Held while a function of the kernel is compiled or loaded, which two machines may ask for at once. One for all functions: SBCL's
+   compiler takes one at a time too")
+
+(defun load-function (i)
+  "With *compile-lock* held."
   (unless (gethash i *compiled*)
     (let ((fasl (format nil "~aF~d.fasl" *cache* i)))
       (unless (probe-file fasl)
@@ -96,12 +101,20 @@
                 (when (> sec 1) (say-compiling "compiled ~a in ~,1fs" (fname-of i) sec))))))
       (unless (and *cache-closed* (not (probe-file fasl)))
         (handler-bind ((warning #'muffle-warning)) (load fasl)))
-      ;; None yet, or no kernel's (load-kernel): init-table will take the function from its name
-      (let ((fn (fdefinition (func-name i))) (table cl-linux.kernel::**table**))
-        (unless (zerop (length table))
-          (dolist (slot (gethash i *table-slots*)) (setf (svref table slot) fn))))
-      (setf (gethash i *compiled*) t)))
-  (fdefinition (func-name i)))
+      (setf (gethash i *compiled*) t))))
+
+(defun ensure-compiled (i)
+  "Function i, compiled. The table of the kernel that asks has it then in place of its stub: also if another kernel had it compiled,
+   which cannot know of this one's table."
+  (unless (gethash i *compiled*)
+    (sb-thread:with-mutex (*compile-lock*) (load-function i)))
+  (let ((fn (fdefinition (func-name i))) (table cl-linux.kernel::**table**))
+    ;; None yet, or no kernel's (load-kernel): init-table will take the function from its name
+    (unless (zerop (length table))
+      (dolist (slot (gethash i *table-slots*))
+        ;; A stub is a closure (make-stub); what the JIT has put there (install-jit) is none, and stays
+        (when (sb-kernel:closurep (svref table slot)) (setf (svref table slot) fn))))
+    fn))
 
 (defun make-stub (i)
   (lambda (&rest args)
@@ -127,7 +140,7 @@
    offset) falls inside. Only the RAM's part can be read and written; the rest faults, as a trap (go-linux's guard
    pages).")
 
-(defvar *spare-memory* '() "Reservations that no kernel uses, all of them guards. With *machine-lock* held")
+(defvar *spare-memory* '() "Reservations that no kernel uses, all of them guards. With *kernels-lock* held")
 ;; Those of the process that saved a core are not this one's
 (defun forget-spare-memory () (setf *spare-memory* '()))
 (pushnew 'forget-spare-memory sb-ext:*init-hooks*)
@@ -144,17 +157,19 @@
     (setf (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
     (let ((sap (shiftf *mem-mapped* nil)))
       (guard-reservation sap)
-      (push sap *spare-memory*))))
+      (sb-thread:with-mutex (*kernels-lock*) (push sap *spare-memory*)))))
 
 (defun init-memory ()
   (unless (<= *ram-bytes* (expt 2 32))
     (error "a guest's memory is at most 4 GiB (wasm32): ~d bytes asked" *ram-bytes*))
   ;; A reservation is used again by later kernels: it is clear, and its RAM part is opened here
-  (let ((sap (or (pop *spare-memory*)
-                 (sb-posix:mmap nil *mem-reserve* sb-posix:prot-none
-                                (logior sb-posix:map-private sb-posix:map-anon)
-                                -1 0))))
-    (setf *mem-mapped* sap cl-linux.kernel::**mem** sap) ; first, so that release-memory has it whatever fails from here on
+  (let ((sap (sb-sys:without-interrupts ; or the reservation could be nobody's
+               ;; First, so that release-memory has it whatever fails from here on
+               (setf *mem-mapped* (or (sb-thread:with-mutex (*kernels-lock*) (pop *spare-memory*))
+                                      (sb-posix:mmap nil *mem-reserve* sb-posix:prot-none
+                                                     (logior sb-posix:map-private sb-posix:map-anon)
+                                                     -1 0))))))
+    (setf cl-linux.kernel::**mem** sap)
     (sb-posix:mprotect sap *ram-bytes* (logior sb-posix:prot-read sb-posix:prot-write))
     ;; The kernel learns the RAM size from memory.size. Grow it to the configured size before booting
     ;; (same as go-linux).
@@ -172,19 +187,26 @@
 
 (defun trap-slot (&rest args) (declare (ignore args)) (cl-linux.kernel::trap "call_indirect to an empty table slot"))
 
+(defvar *table-module* nil "The module that *table-slots* and *slot-funcs* are of")
+
+(defun active-elements (function)
+  "Call function with each slot of the function table that the module fills, and the index of the function."
+  (dolist (e (module-elems *m*))
+    (when (eq (elem-mode e) :active)
+      (loop for fi in (elem-funcs e)
+            for slot from (eval-const (elem-offset e))
+            do (funcall function slot fi)))))
+
 (defun init-table ()
-  (let* ((n (limits-min (second (first (module-tables *m*)))))
-         (tab (make-array n :initial-element #'trap-slot)))
-    ;; Built again at every boot: the slots of the last one are the same, and would pile up
+  ;; Once for each module: the running kernels read them without a lock
+  (unless (eq *table-module* *m*)
+    (setf *table-module* nil)
     (clrhash *table-slots*)
     (clrhash *slot-funcs*)
-    (dolist (e (module-elems *m*))
-      (when (eq (elem-mode e) :active)
-        (loop for fi in (elem-funcs e)
-              for slot from (eval-const (elem-offset e))
-              do (push slot (gethash fi *table-slots*))
-                 (setf (gethash slot *slot-funcs*) fi)
-                 (setf (svref tab slot) (fdefinition (func-name fi))))))
+    (active-elements (lambda (slot fi) (push slot (gethash fi *table-slots*)) (setf (gethash slot *slot-funcs*) fi)))
+    (setf *table-module* *m*))
+  (let ((tab (make-array (limits-min (second (first (module-tables *m*)))) :initial-element #'trap-slot)))
+    (active-elements (lambda (slot fi) (setf (svref tab slot) (fdefinition (func-name fi)))))
     (setf cl-linux.kernel::**table** tab)))
 
 ;;; ---- Memory reads and writes (host side) ----
@@ -583,9 +605,12 @@
       t)))
 
 (defun count-task-ended ()
-  (sb-thread:with-mutex (*idle-lock*)
-    (when (zerop (decf *busy-workers*))
-      (sb-thread:condition-broadcast *workers-idle*))))
+  (when (sb-thread:with-mutex (*idle-lock*)
+          (when (zerop (decf *busy-workers*))
+            (sb-thread:condition-broadcast *workers-idle*)
+            t))
+    ;; The last one, as parked tasks have threads too. Nobody may close a machine that ended by itself
+    (when *result* (release-state))))
 
 (defun worker-loop (w)
   ;; When a task ends (even when the kernel stops and it is unwound), the thread returns to the idle queue and is
@@ -602,9 +627,11 @@
   "When the kernel stops: mark the tasks waiting to be switched to as finished and wake them. The unwound
    threads return to the idle queue.
    A task that is marked does not run any more, whatever it finds then."
-  (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
-    (clrhash *parked*)
-    (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task)))))
+  ;; Left halfway, those taken from the table would sleep for ever: nobody would find them again
+  (sb-sys:without-interrupts
+    (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
+      (clrhash *parked*)
+      (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task))))))
 
 (defun spawn-task (task fn)
   "Run fn as task on a worker's thread. If the host has no more threads, that is an error, and nothing has changed."
@@ -677,6 +704,7 @@
 
 (defstruct disk
   path fd size writable
+  file                                  ; (device . inode)
   (start 0)                             ; where in the file it begins
   config)                               ; of a container's image: what it says of its programs (container.lisp)
 
@@ -696,7 +724,7 @@
            (let ((size (or fs-size size (sb-posix:stat-size (sb-posix:fstat fd)))))
              (unless (and (plusp size) (zerop (mod size +blk-sector+)))
                (error "disk ~a: size ~d is not a positive multiple of 512" path size))
-             (setf disk (make-disk :path path :fd fd :start (or start 0) :size size :writable writable :config config))))
+             (setf disk (make-disk :path path :fd fd :file (let ((s (sb-posix:fstat fd))) (cons (sb-posix:stat-dev s) (sb-posix:stat-ino s))) :start (or start 0) :size size :writable writable :config config))))
       (unless disk (sb-posix:close fd)))))
 
 (defun parse-disk-spec (spec)
@@ -737,10 +765,23 @@
     ;; (go-linux too)
     (loop for (a . rest) on opened
           do (dolist (b rest)
-               (let ((sa (sb-posix:fstat (disk-fd a))) (sb (sb-posix:fstat (disk-fd b))))
-                 (when (and (= (sb-posix:stat-dev sa) (sb-posix:stat-dev sb)) (= (sb-posix:stat-ino sa) (sb-posix:stat-ino sb)))
-                   (warn "BOOT_DISKS: ~a and ~a are the same file" (disk-path a) (disk-path b))))))
+               (when (equal (disk-file a) (disk-file b))
+                 (warn "BOOT_DISKS: ~a and ~a are the same file" (disk-path a) (disk-path b)))))
     (setf *disks* (coerce opened 'vector))))
+
+(defun check-disks-free ()
+  "An error if a disk of the present state is one of another running kernel, and either writes to it: each has its own page cache, and
+   the file system would be destroyed."
+  (flet ((conflict (k)
+           (loop for d across *disks*
+                 thereis (loop for other across (ks-disks k)
+                               thereis (and (equal (disk-file d) (disk-file other)) (or (disk-writable d) (disk-writable other)) d)))))
+    (dolist (k (running-kernels))
+      (when (conflict k)
+        ;; One that has ended is about to let go
+        (when (ks-result k) (with-state (k) (when (wait-workers-idle) (release-state))))
+        (let ((d (conflict k)))
+          (when d (error "the disk ~a is another running machine's, and one of the two would write to it" (disk-path d))))))))
 
 (defun guest-range-p (addr n)
   (and (<= 0 addr) (<= 0 n) (<= (+ addr n) (* cl-linux.kernel::**mem-pages** 65536))))
@@ -1004,16 +1045,22 @@
   (let ((env (sb-ext:posix-getenv "CL_LINUX_CACHE")))
     (cache-in (if (plusp (length env)) env (namestring (uiop:xdg-cache-home "cl-linux" "kernel/"))) wasm)))
 
+;;; The order in which locks are taken, never the other way round:
+;;; - a snapshot's -> *machine-lock* -> *compile-lock* -> the lock of SBCL's compiler;
+;;; - a kernel's *release-lock* -> *jit-lock*, or *kernels-lock*. It may be taken under *machine-lock*.
+;;; Under *jit-lock*, *kernels-lock* and *idle-lock* no other is taken, and nothing is compiled or waited for.
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines")
-  "Held while a machine starts or ends, and while the kernel's module may be replaced")
-(defvar *last-booted* nil "The state of the kernel started last, nil if it is known to have left nothing. One runs at a time")
+  "Held while a machine starts, and while the kernel's module may be replaced. Not while one ends")
+
+(defun running-kernels ()
+  "The states of the kernels that run, or have ended and still hold something."
+  (sb-thread:with-mutex (*kernels-lock*) (copy-list *kernels*)))
 
 (defun kernel-busy-p ()
-  "Whether the kernel started last still runs: :running, or :unwinding if it has ended but its tasks have not within 10 seconds."
-  (when *last-booted*
-    (with-state (*last-booted*)
-      (cond ((null *result*) :running)
-            ((not (wait-workers-idle)) :unwinding)))))
+  "Whether a kernel still runs: :running, or :unwinding if all have ended but the tasks of some have not within 10 seconds."
+  (let ((kernels (running-kernels)) (until (+ (now-seconds) 10)))
+    (cond ((notevery #'ks-result kernels) :running)
+          ((notevery (lambda (k) (with-state (k) (wait-workers-idle (max 0 (- until (now-seconds)))))) kernels) :unwinding))))
 
 (defun load-kernel (&key jit (before-each (constantly nil)))
   "Load the kernel (default-wasm) with all of it that the cache holds compiled, and with jit the modules of :jit t, and make it this
@@ -1058,46 +1105,51 @@
   (ignore-errors (ensure-directories-exist *cache*) (sb-posix:access (string-right-trim "/" *cache*) sb-posix:w-ok) t))
 
 (defun release-state ()
-  "Give back what the kernel held, unless one of its tasks still runs. Safe to call any number of times."
-  (when (zerop *busy-workers*)
-    (stop-jit)
-    (unless (eq *made-in* *areas-process*)
-      ;; It came with a saved core: what lies at these addresses, and what has these numbers, is something else's now
-      (setf *disks* (vector) *mem-mapped* nil (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
-      (forget-direct-areas-of-state))
-    ;; Left halfway (with-timeout), the reservation would be lost, or a disk's number closed again when it is another file's
-    (sb-sys:without-interrupts
-      (close-disks)
-      (release-direct)
-      (release-memory))
-    ;; Its user may keep the machine for long
-    (setf *initrd* nil cl-linux.kernel::**table** (vector) *console* (make-broadcast-stream))
-    (clrhash *files*)))
+  "Give back what the kernel held, unless one of its tasks still runs. Safe to call any number of times, from several threads: its last
+   task does (count-task-ended), and who closes its machine."
+  (sb-thread:with-mutex (*release-lock*)
+    (when (zerop *busy-workers*)
+      (unless (eq *made-in* *areas-process*)
+        ;; It came with a saved core: what lies at these addresses, and what has these numbers, is something else's now
+        (setf *disks* (vector) *mem-mapped* nil (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
+        (forget-direct-areas-of-state))
+      ;; Each whatever the others do: on the last task's thread nobody would handle an error
+      (try-to-stop "the JIT" #'stop-jit)
+      ;; Left halfway (with-timeout), the reservation would be lost, or a disk's number closed again when it is another file's
+      (sb-sys:without-interrupts
+        (try-to-stop "the disks" #'close-disks)
+        (try-to-stop "the translator" #'release-direct)
+        (try-to-stop "the memory" #'release-memory))
+      ;; Its user may keep the machine for long
+      (setf *initrd* nil cl-linux.kernel::**table** (vector) *console* (make-broadcast-stream))
+      (clrhash *files*)
+      (let ((state (current-state)))
+        (sb-thread:with-mutex (*kernels-lock*) (setf *kernels* (remove state *kernels*)))))))
 
-(defun retire-last ()
-  "Before another kernel is started: what the last one left, if nobody closed it."
-  (ecase (kernel-busy-p)
-    ((nil))
-    (:running (error "another kernel runs in this process"))
-    (:unwinding (error "~d kernel tasks of the previous machine are still running" (ks-busy-workers *last-booted*))))
-  (when *last-booted* (with-state ((shiftf *last-booted* nil)) (release-state))))
+(defun same-kernel-p (wasm-path)
+  "Whether the kernel loaded is the one in this file."
+  (and *m* (or (equal *m-path* wasm-path) (string= (kernel-digest wasm-path) (module-digest)))))
 
-(defun instantiate (wasm-path cache-dir)
-  "Make the kernel ready to start, in the present state: a new one, whose disks, network and sizes are set. Where there are
-   machines, with *machine-lock* held."
+(defun use-kernel (wasm-path cache-dir)
+  "Have the kernel at wasm-path loaded, and compiled functions kept in cache-dir. There is one set of functions: while kernels run, it has
+   to be theirs, and stays in the cache it is in. With *machine-lock* held where there are machines."
+  (let ((same (same-kernel-p wasm-path)))
+    (unless (and same (running-kernels))
+      (when (kernel-busy-p)
+        (error "the kernel ~a cannot be used while a machine runs with another one, ~a" wasm-path *m-path*))
+      (unless same (load-module wasm-path))
+      (setf *cache* cache-dir
+            ;; A program that has its kernel in it also runs where it can write nothing
+            *cache-closed* (and *built-in-kernel* (not (cache-writable-p))))
+      (unless *cache-closed*
+        (ensure-directories-exist *cache*)
+        (load-first-functions)))))
+
+(defun ready-state ()
+  "Make the kernel in use ready to start, in the present state: a new one, whose disks, network and sizes are set. Returns its command line."
   (when *result* (error "this state is of a kernel that has ended"))
-  (retire-last)
-  ;; If the core already has the module loaded, use it (its functions are loaded too)
-  (unless (and *m* (equal *m-path* wasm-path))
-    (load-module wasm-path))
-  (setf *cache* cache-dir
-        *start-time* (get-internal-real-time))
+  (setf *start-time* (get-internal-real-time))
   (ensure-task-stack-size)
-  ;; A program that has its kernel in it also runs where it can write nothing
-  (setf *cache-closed* (and *built-in-kernel* (not (cache-writable-p))))
-  (unless *cache-closed*
-    (ensure-directories-exist *cache*)
-    (load-first-functions))
   (init-memory)
   (init-globals)
   (init-table)
@@ -1111,32 +1163,42 @@
     (setf *initrd* (custom-bytes "unkernel.initrd"))
     cmdline))
 
+(defun instantiate (wasm-path cache-dir)
+  "For programs that run a kernel without a machine: use-kernel and ready-state."
+  (use-kernel wasm-path cache-dir)
+  (ready-state))
+
 (defun initial-memory-bytes ()
   "The module's initial memory size (the minimum that holds the kernel image)."
   (let ((l (or (first (module-memories *m*))
                (let ((i (find :memory (module-imports *m*) :key #'import-kind))) (and i (import-desc i))))))
     (* 65536 (limits-min l))))
 
+(defun start-first-task (function)
+  (let ((state (current-state)))
+    (sb-thread:with-mutex (*kernels-lock*) (pushnew state *kernels*)))
+  (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition (func-name function))) (error "the kernel's first task returned"))))
+
 (defun start-machine (&optional resume)
   "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*.
    resume: the memory is a saved kernel's (place-snapshot), which goes on at kw_resume."
-  (setf *last-booted* (current-state))
-  (let ((name (func-name (if resume (export-index "kw_resume" :func) 148))))
-    (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition name)) (error "the kernel's first task returned")))))
+  (start-first-task (if resume (export-index "kw_resume" :func) 148)))
 
 (defun stop-machine ()
   "Stop the kernel. vsock connections are closed, and waiting host-side threads return :closed."
-  (finish-kernel (list :stopped)))
+  (finish-kernel (list :stopped))
+  ;; Again: who ended it may have been interrupted before the tasks were told, and they have to end
+  (setf cl-linux.kernel::**stop** t)
+  (retire-tasks)
+  (sb-thread:signal-semaphore *wake*))
 
 (defun boot (&key (timeout nil))
   "Run _start as the kernel's first task and wait until it finishes."
-  (setf *last-booted* (current-state))
-  (let ((first (make-task :id 0)))
-    (spawn-task first (lambda () (funcall (fdefinition (func-name 148))) (error "_start returned")))
-    (if timeout
-        (wait-semaphore *done* timeout)
-        (sb-thread:wait-on-semaphore *done*))
-    *result*))
+  (start-first-task 148)
+  (if timeout
+      (wait-semaphore *done* timeout)
+      (sb-thread:wait-on-semaphore *done*))
+  *result*)
 ;;; ---- Observation ----
 
 (defun frame-names (thread n)

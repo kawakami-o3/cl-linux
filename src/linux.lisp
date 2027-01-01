@@ -2,8 +2,8 @@
 ;;;; signal.go, copy.go and part of program.go.
 ;;;;
 ;;;; Go's context became a per-call :timeout (seconds; nil means no limit). Internally it is kept as an
-;;;; absolute deadline (now-seconds). What the host keeps of a machine's kernel is in its state (kernel-state.lisp),
-;;;; but not all yet knows of several (new-machine), so only one machine runs at a time.
+;;;; absolute deadline (now-seconds). Any number of machines run at the same time: what the host keeps of a machine's
+;;;; kernel is in its state (kernel-state.lisp), and they share the kernel's translated functions.
 (in-package :cl-linux)
 
 ;;; ---- Failures ----
@@ -303,8 +303,8 @@
 
 (defmacro preparing-machine ((m) &body body)
   "Run body, what the started machine m needs before its user has it, and return m. If it fails m is closed, and the
-   condition is a linux-error. Not with *machine-lock* held, which closing takes. m is closed once the failure has unwound,
-   so that no lock taken where it was signaled is held while the machine stops."
+   condition is a linux-error. m is closed once the failure has unwound, so that no lock taken where it was signaled is
+   held while the machine stops."
   (let ((ok (gensym "OK")))
     `(let ((,ok nil))
        (unwind-protect
@@ -328,7 +328,8 @@
    list of make-program, put in place once the guest has booted and mounted the mounts. mounts is a list of
    make-mount: with mounts, this waits for the guest to boot and mount them (as
    go-linux's New does). console is where the kernel console output goes (nil discards it). cache is where the
-   translated kernel is kept, in a directory of its own there (by default, default-cache). jit true offers
+   translated kernel is kept, in a directory of its own there (by default, default-cache). While
+   other machines run, wasm has to be the kernel that they use, and cache is not looked at: compiled functions go where theirs do. jit true offers
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
    their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
    the guest's code translated to the host's machine code instead.
@@ -352,30 +353,30 @@
 (defun start-new-machine (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                           randomize-addresses console wasm cache jit network &optional snapshot)
   "snapshot: what the machine goes on from (restore-machine) instead of booting."
-  (sb-thread:with-mutex (*machine-lock*)
-    ;; A machine that ended by itself (a panic, a power-off) may still be unwinding its kernel tasks, which use
-    ;; the module that this function may replace
-    (ecase (kernel-busy-p)
-      ((nil))
-      (:running (lerror "linux: another machine runs in this process (one at a time)"))
-      (:unwinding (lerror "linux: ~d kernel tasks of the previous machine are still running" (ks-busy-workers *last-booted*))))
-    (retire-last)
-    (let ((state (new-kernel-state)) (started nil))
-      (with-state (state)
-        (unwind-protect
-             (prog1 (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
-                                    randomize-addresses console wasm cache jit network snapshot)
-               (setf started t))
-          ;; What it was given already; nobody else would give it back
-          (unless started
-            ;; The kernel first: net-close may wait, and be left
-            (unwind-protect (end-kernel)
-              (when *net* (ignore-errors (net-close *net*))))))))))
+  (let ((state (new-kernel-state)) (started nil))
+    (with-state (state)
+      (unwind-protect
+           (prog1 (sb-thread:with-mutex (*machine-lock*)
+                    (start-in-state image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
+                                    randomize-addresses console wasm cache jit network snapshot))
+             (setf started t))
+        ;; What it was given already; nobody else would give it back. Without the lock: it may wait
+        (unless started
+          ;; The kernel first: net-close may wait, and be left
+          (unwind-protect (end-kernel)
+            (when *net* (ignore-errors (net-close *net*)))))))))
+
+(defmacro with-linux-errors ((what) &body body)
+  "An error in body is a linux-error, which says what could not be done if it was none."
+  (let ((e (gensym "E")))
+    `(handler-case (progn ,@body)
+       (linux-error (,e) (error ,e))
+       (error (,e) (error 'linux-error :message (format nil "linux: ~@[~a: ~]~a" ,what ,e) :cause ,e)))))
 
 (defun start-in-state (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                        randomize-addresses console wasm cache jit network snapshot)
   "Fill the present state, a new one, start its kernel and return its machine."
-  (unless (and *m* (equal *m-path* wasm)) (load-module wasm))
+  (with-linux-errors ("kernel") (use-kernel wasm (if cache (cache-in cache wasm) (default-cache wasm))))
   (let ((size (if (zerop memory-bytes) +default-memory-bytes+ memory-bytes))
         (min (initial-memory-bytes)))
     (when (< size min)
@@ -384,23 +385,23 @@
   (when image
     ;; An image-file is one file, whatever its name
     (let ((disks (if (image-file-p image) (list image) (namestring image))))
-      (handler-case (attach-disks disks)
-        (error (e) (error 'linux-error :message (format nil "linux: ~a" e))))))
+      (with-linux-errors (nil)
+        (attach-disks disks)
+        (check-disks-free))))
   (when snapshot (check-snapshot-fits snapshot))
   (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
         *direct* (eq jit :direct)
         *jit* (and jit (not *direct*))
         *console* (or console (make-broadcast-stream))
         *net* (and network (make-net :rules network)))
-  (instantiate wasm (if cache (cache-in cache wasm) (default-cache wasm)))
+  (with-linux-errors ("the kernel cannot be started") (ready-state))
   (when snapshot (place-snapshot snapshot))
   (let ((m (%make-machine :state (current-state) :env env :work-dir work-dir :user user :exec-timeout exec-timeout
                           :max-output max-exec-output-bytes :net *net*
                           :image-config (and (plusp (length *disks*)) (disk-config (aref *disks* 0))))))
     ;; First: if it cannot be started, there is no machine that would seem to run
     (when *net* (start-network m *net*))
-    (handler-case (start-machine snapshot)
-      (error (e) (error 'linux-error :message (format nil "linux: the kernel cannot be started: ~a" e) :cause e)))
+    (with-linux-errors ("the kernel cannot be started") (start-machine snapshot))
     m))
 
 (defun start-network (m net)
@@ -408,29 +409,29 @@
     (error (e) (error 'linux-error :message (format nil "linux: network: ~a" e) :cause e)))
   (add-machine-closer m (lambda () (net-close net))))
 
-(defun end-kernel ()
-  "Stop the kernel of the present state, if it runs, and give back what it held. With *machine-lock* held."
+(defun end-kernel (&optional (timeout 10))
+  "Stop the kernel of the present state, if it runs, and give back what it held: once no task can touch it (go-linux's Close does the same).
+   If a task does not let go within timeout seconds, it does that itself when it ends. Any number of threads may call this."
   (stop-machine)
   (stop-jit)
-  ;; Wait until the kernel task lets go (so the next new-machine need not wait)
-  ;; The memory goes back once no task can touch it (go-linux's Close does the same)
-  (when (wait-workers-idle) (release-state)))
+  (when (wait-workers-idle timeout) (release-state)))
 
 (defun machine-close (m)
   "Stop and release the machine. Running programs end too. Safe to call any number of times."
-  (sb-thread:with-mutex (*machine-lock*)
-    (unless (machine-closed m)
-      (setf (machine-closed m) t)
-      (with-state ((machine-state m)) (end-kernel))))
-  (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m)) (shiftf (machine-closers m) nil)))
-    (ignore-errors (funcall fn)))
+  (unwind-protect
+       ;; Waited for once: also if that was left, or a task did not end
+       (with-state ((machine-state m)) (end-kernel (if (machine-closed m) 0 10)))
+    (dolist (fn (sb-thread:with-mutex ((machine-closers-lock m))
+                  (setf (machine-closed m) t) ; no more come after this
+                  (shiftf (machine-closers m) nil)))
+      (ignore-errors (funcall fn))))
   nil)
 
 (defun machine-stopped-p (m) (and (machine-result m) t))
 
 (defun machine-jit-stats (m)
   "What kwemu's JIT did on machine m since it started, also when it has stopped or is closed, as a plist: :requests (modules kwemu handed over),
-   :compiled, :memo-hits (compiled before, by this or an earlier machine), :disk-hits (compiled by an earlier process, loaded
+   :compiled, :memo-hits (compiled already, for this or another machine), :disk-hits (compiled by an earlier process, loaded
    from the cache), :installed, :stale (compiled after
    kwemu let the slot go), :refused (not of kwemu's form, or not compiled), :queue-full (refused: too many
    waiting), :frees, :compile-seconds and :pending. All

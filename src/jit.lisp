@@ -19,7 +19,8 @@
   "Free heap a compiling thread needs. A big module's compile holds about 90 MB, and the collector needs room to
    copy: four at once on SBCL's default heap (1 GB) exhaust it")
 (defparameter *jit-memo-limit* 2048 "How many compiled modules are kept to be used again (about 50 KB each)")
-(defparameter *jit-queue-limit* 256 "How many modules may wait to be compiled; past it, kwemu's are refused")
+(defparameter *jit-queue-limit* 256 "How many modules of a machine may wait to be compiled; past it, kwemu's are refused")
+(defparameter *jit-queue-total* 768 "What all machines together should not pass (about 160 KB each): with many, each has a smaller share")
 
 (defconstant +jit-cap-available+ 1)
 (defconstant +jit-cap-memory32+ 2)
@@ -35,7 +36,7 @@
 (defvar *jit-ready* (sb-thread:make-waitqueue))
 (defvar *jit-queue* (make-array 0 :adjustable t :fill-pointer t) "Jobs waiting, oldest first")
 (defvar *jit-workers* 0 "Compiling threads running")
-(defvar *jit-compiling* 0 "Compiles running")
+(defvar *jit-in-hand* '() "The keys of the modules that are being compiled")
 (defvar *jit-limit* 1 "How many compiles may run at once, as the last start of a machine set it")
 (defvar *jit-loaded* nil "Set by a module's fasl as it is loaded")
 (sb-ext:defglobal **jit-files** (list 0) "Counts the temporary files made, for their names")
@@ -84,10 +85,10 @@
 (defun start-jit ()
   "Once the boot's table is built."
   (when *jit*
+    (sweep-jit-cache)
     (sb-thread:with-mutex (*jit-lock*)
       (setf *jit-open* t)
       (push (current-state) *jit-machines*)
-      (sweep-jit-cache)
       (setf *jit-limit*
             (or *jit-threads*
                 (max 1 (min 4 (floor (processors) 2)
@@ -281,13 +282,16 @@
   (let ((n (length cl-linux.kernel::**table**)))
     (and (integerp slot) (<= (- n +jit-stub-slots+) slot (1- n)))))
 
-(defun jit-slot-of (slot)
-  "The slot's record. Its stub is compiled now, so that the slot never holds the stub that compiles on its first
+(defun jit-slot-stub-of (slot)
+  "kwemu's stub for a slot that had no module yet. It is compiled now, so that the slot never holds the stub that compiles on its first
    call (and would then write the table itself)."
-  (or (gethash slot *jit-slots*)
-      (let ((fi (gethash slot *slot-funcs*)))
-        (setf (gethash slot *jit-slots*)
-              (make-jit-slot :stub (if fi (ensure-compiled fi) (svref cl-linux.kernel::**table** slot)))))))
+  (let ((fi (gethash slot *slot-funcs*)))
+    (if fi (ensure-compiled fi) (svref cl-linux.kernel::**table** slot))))
+
+(defun jit-queue-full-p ()
+  "Whether the present state's machine has its share of the queue. With *jit-lock* held."
+  (>= (count (current-state) *jit-queue* :key #'jit-job-state)
+      (min *jit-queue-limit* (max 32 (floor *jit-queue-total* (max 1 (length *jit-machines*)))))))
 
 (defun install-jit (table slot fn)
   ;; What the function's code and constants are must be seen by the kernel task before the function is
@@ -309,41 +313,41 @@
   "kw_host_jit_compile: take the module at [ptr, ptr+len) for slot. The answer is at once: +jit-slow+ (taken: its
    compiled function takes the slot when it is ready) or -1 (refused: kwemu never compiles that block)."
   (declare (ignore flags))
-  (sb-thread:with-mutex (*jit-lock*)
-    (jit-stat :requests)
-    (flet ((refuse () (jit-stat :refused) (return-from jit-host-compile -1)))
-      (unless (and *jit-open* (jit-slot-usable-p slot) (< 8 len 1048576)
-                   (guest-range-p (ldb (byte 32 0) ptr) len))
-        (refuse))
-      (let* ((bytes (let ((v (make-array len :element-type '(unsigned-byte 8))))
-                      (dotimes (i len v) (setf (aref v i) (m8 (+ ptr i))))))
-             (key (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-sequence bytes) 'list)))
-             (memo (gethash key *jit-memo*))
-             (disk (unless memo
-                     (let ((path (jit-fasl-path key)))
-                       (when (and path (probe-file path))
-                         (let ((fn (load-jit-fasl path)))
-                           (when fn (memo-put key fn))
-                           fn)))))
-             (fn (or memo disk))
-             (form (unless fn (handler-case (jit-module-form bytes) (serious-condition () nil)))))
-        (unless (or fn form) (refuse))
-        (unless (or fn (< (fill-pointer *jit-queue*) *jit-queue-limit*))
-          (jit-stat :queue-full)
-          (return-from jit-host-compile -1))
-        (let* ((s (jit-slot-of slot))
-               (gen (incf (jit-slot-gen s))))
-          (cond (fn
-                 (jit-stat (if memo :memo-hits :disk-hits))
-                 (jit-stat :installed)
-                 (install-jit cl-linux.kernel::**table** slot fn))
-                (t
-                 ;; The slot's old code is another module's: the stub stands in until this one is compiled
-                 (setf (svref cl-linux.kernel::**table** slot) (jit-slot-stub s))
-                 (vector-push-extend (make-jit-job form key slot gen (current-state)) *jit-queue*)
-                 (ensure-jit-workers)
-                 (sb-thread:condition-notify *jit-ready*))))
-        +jit-slow+))))
+  (flet ((refuse (why) (sb-thread:with-mutex (*jit-lock*) (jit-stat why)) (return-from jit-host-compile -1)))
+    (sb-thread:with-mutex (*jit-lock*) (jit-stat :requests))
+    (unless (and *jit-open* (jit-slot-usable-p slot) (< 8 len 1048576) (guest-range-p (ldb (byte 32 0) ptr) len))
+      (refuse :refused))
+    (let* ((bytes (copy-out (ldb (byte 32 0) ptr) len))
+           (key (format nil "~(~{~2,'0x~}~)" (coerce (sb-md5:md5sum-sequence bytes) 'list))))
+      (multiple-value-bind (memo full s)
+          (sb-thread:with-mutex (*jit-lock*) (values (gethash key *jit-memo*) (jit-queue-full-p) (gethash slot *jit-slots*)))
+        ;; Without the lock, which other machines need: this can take long, and waits while anyone compiles. The slot stays as it is
+        ;; meanwhile, or gets what was compiled for it before: only this machine's kernel asks for it, on this thread
+        (let* ((disk (unless memo
+                       (let ((path (jit-fasl-path key))) (and path (probe-file path) (load-jit-fasl path)))))
+               (form (unless (or memo disk)
+                       (when full (refuse :queue-full))
+                       (or (handler-case (jit-module-form bytes) (serious-condition () nil)) (refuse :refused))))
+               (stub (if s (jit-slot-stub s) (jit-slot-stub-of slot))))
+          (sb-thread:with-mutex (*jit-lock*)
+            ;; The machine has ended
+            (unless *jit-open* (jit-stat :refused) (return-from jit-host-compile -1))
+            (when disk (memo-put key disk))
+            ;; Another machine's may have been compiled meanwhile
+            (let* ((memo (or memo (unless disk (gethash key *jit-memo*)))) (fn (or memo disk))
+                   (s (or s (setf (gethash slot *jit-slots*) (make-jit-slot :stub stub))))
+                   (gen (incf (jit-slot-gen s))))
+              (cond (fn
+                     (jit-stat (if memo :memo-hits :disk-hits))
+                     (jit-stat :installed)
+                     (install-jit cl-linux.kernel::**table** slot fn))
+                    (t
+                     ;; The slot's old code is another module's: the stub stands in until this one is compiled
+                     (setf (svref cl-linux.kernel::**table** slot) (jit-slot-stub s))
+                     (vector-push-extend (make-jit-job form key slot gen (current-state)) *jit-queue*)
+                     (ensure-jit-workers)
+                     (sb-thread:condition-notify *jit-ready*)))))
+          +jit-slow+)))))
 
 (defun jit-host-free (slot)
   "kw_host_jit_free: the slot's stub again."
@@ -369,20 +373,33 @@
              (error () (return)))
            (incf *jit-workers*)))
 
+(defun next-jit-job ()
+  "Take the oldest job from the queue that may be compiled now, nil if there is none. With *jit-lock* held. Not one whose module is being
+   compiled, for another machine: it will be there soon."
+  (let ((i (and (< (length *jit-in-hand*) *jit-limit*)
+                (position-if-not (lambda (job) (member (jit-job-key job) *jit-in-hand* :test #'string=)) *jit-queue*))))
+    (when i
+      (prog1 (aref *jit-queue* i)
+        (replace *jit-queue* *jit-queue* :start1 i :start2 (1+ i))
+        (setf (aref *jit-queue* (1- (fill-pointer *jit-queue*))) nil)
+        (decf (fill-pointer *jit-queue*))))))
+
 (defun take-jit-job ()
   "The oldest job still wanted (hot blocks of the work running now come in order)."
   (sb-thread:with-mutex (*jit-lock*)
     (loop
-      (loop while (or (zerop (fill-pointer *jit-queue*)) (>= *jit-compiling* *jit-limit*))
-            do (sb-thread:condition-wait *jit-ready* *jit-lock*))
-      (let ((job (aref *jit-queue* 0)))
-        (replace *jit-queue* *jit-queue* :start2 1)
-        (setf (aref *jit-queue* (1- (fill-pointer *jit-queue*))) nil)
-        (decf (fill-pointer *jit-queue*))
-        (with-state ((jit-job-state job))
-          (if (jit-job-current-p job)
-              (progn (incf *jit-compiling*) (return job))
-              (jit-stat :stale)))))))
+      (let ((job (next-jit-job)))
+        (if (null job)
+            (sb-thread:condition-wait *jit-ready* *jit-lock*)
+            (with-state ((jit-job-state job))
+              (let ((memo (gethash (jit-job-key job) *jit-memo*)))
+                (cond ((not (jit-job-current-p job)) (jit-stat :stale))
+                      (memo
+                       (jit-stat :memo-hits)
+                       (jit-stat :installed)
+                       (install-jit cl-linux.kernel::**table** (jit-job-slot job) memo))
+                      (t (push (jit-job-key job) *jit-in-hand*)
+                         (return job))))))))))
 
 (defun jit-worker-loop ()
   (unwind-protect
@@ -395,7 +412,9 @@
                 (setf fn (handler-case (jit-compile-job (jit-job-form job) (jit-job-key job))
                            (serious-condition () nil)))
              (sb-thread:with-mutex (*jit-lock*)
-               (decf *jit-compiling*)
+               ;; First, for those that wait for this module
+               (when fn (memo-put (jit-job-key job) fn))
+               (setf *jit-in-hand* (remove (jit-job-key job) *jit-in-hand* :test #'string=))
                ;; One that waits for a compile to end may go
                (sb-thread:condition-broadcast *jit-ready*)))
            (sb-thread:with-mutex (*jit-lock*)
@@ -403,7 +422,6 @@
                (jit-stat :compile-seconds (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second)))
                (cond ((null fn) (jit-stat :refused))
                      (t (jit-stat :compiled)
-                        (memo-put (jit-job-key job) fn)
                         (if (jit-job-current-p job)
                             (progn (jit-stat :installed) (install-jit cl-linux.kernel::**table** (jit-job-slot job) fn))
                             (jit-stat :stale))))))))

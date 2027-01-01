@@ -45,11 +45,11 @@ nothing (`true`) takes 1 to 2 ms with any.
 kwemu hands hot code over as small wasm modules. They go through the same translator as the kernel and SBCL's `compile`,
 on threads of their own while the guest goes on.
 
-- Compiled modules are kept in the process for later machines, and on disk next to the kernel's compiled functions for
+- Compiled modules are kept in the process for all its machines, and on disk next to the kernel's compiled functions for
   later processes; a core built with `scripts/build-core.lisp` holds them too. Few are found again yet, since kwemu's
   modules hold addresses that change from boot to boot.
-- Each compile makes tens of megabytes of garbage. While such a machine runs, the garbage collector runs less often:
-  `bytes-consed-between-gcs` is raised to a quarter of the heap, at most 1 GiB, and set back when the machine ends.
+- Each compile makes tens of megabytes of garbage. While a machine with this JIT runs, the garbage collector runs less often:
+  `bytes-consed-between-gcs` is raised to a quarter of the heap, at most 1 GiB, and set back when the last of them ends.
 - How many compile at once follows the free heap: one for every 384 MB, at most 4.
 
 ## `:jit :direct`

@@ -5,6 +5,7 @@ The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requ
 `GO_LINUX_GUEST_END` too.
 
 - [Machines](#machines)
+- [Several machines](#several-machines)
 - [The first start](#the-first-start)
 - [Running programs](#running-programs)
 - [Mounts](#mounts)
@@ -17,8 +18,8 @@ The examples need the kernel (`UNKERNEL_WASM`); [Requirements](../README.md#requ
 
 ## Machines
 
-`new-machine` starts a machine and `machine-close` stops it; `with-machine` does both, however its body is left. One
-machine runs at a time in a process.
+`new-machine` starts a machine and `machine-close` stops it; `with-machine` does both, however its body is left. Any number
+of them can run at the same time: [Several machines](#several-machines).
 
 ```lisp
 (cl-linux:with-machine (m :memory-bytes (* 512 1024 1024)
@@ -41,6 +42,34 @@ machine runs at a time in a process.
 | `:network` | What the guest may reach outside: [The guest's network](#the-guests-network). Without it, nothing |
 | `:console` | A stream for the kernel's console output (discarded by default) |
 | `:jit` | Makes the guest's programs faster: [JITs](jit.md) |
+
+## Several machines
+
+Machines of a process run at the same time, each on a processor of its own as far as there are some. A thread can use any of
+them, and several threads one.
+
+```lisp
+(cl-linux:with-machine (a :env '("NAME=a"))
+  (cl-linux:with-machine (b :env '("NAME=b"))
+    (list (cl-linux:machine-run a '("sh" "-c" "echo $NAME") :output :string)
+          (cl-linux:machine-run b '("sh" "-c" "echo $NAME") :output :string))))
+;; => ("a
+;; " "b
+;; ")
+```
+
+- **One kernel.** While a machine runs, all others have to use the same kernel: another `:wasm` is an error. Another `:cache` is not
+  used then, nor for a moment after the last one has ended: compiled functions go where the first machine keeps them.
+- **Disks.** Machines can share an image that they only read. One that is written to (`:rw`) is for one machine alone.
+- **What you give to several machines** is called from several threads at once: the file system of a mount, a host program, a predicate
+  of a network, a `:connect` function.
+- **Memory.** A machine takes about 135 MB besides what its programs use. Lisp's heap is shared: with many machines, above all with
+  a JIT, start SBCL with a larger one (`--dynamic-space-size`). A garbage collection stops all machines for some milliseconds.
+- **Open files.** Their limit (`ulimit -n`) is the process's. Mounts, disks, connections and published ports of all machines count.
+- **No wall between them but the kernel's.** Machines do not see each other's files or programs, but they are one process: what ends
+  that, such as an exhausted heap, ends all. Use a process each where that matters.
+- A machine that ends by itself (a panic, `poweroff`) gives back its memory and disks at once. `machine-close` is still needed for its
+  published ports.
 
 ## The first start
 
@@ -406,8 +435,8 @@ there: much sooner than one that boots, and with whatever was set up already.
 ;; ", NIL, 0
 ```
 
-- The saved machine runs on after a few milliseconds. One machine runs at a time in a process, so it has to be closed before one is
-  restored. A snapshot can be restored any number of times.
+- The saved machine runs on after a few milliseconds. A snapshot can be restored any number of times,
+  also while the saved machine and others restored from it run.
 - `snapshot-close` gives back the memory a snapshot takes: what the guest had in use, 17 MB for the machine above.
   `with-snapshot` does it when its body is left. Left to the garbage collector, it can stay for long.
 - `restore-machine` takes `new-machine`'s options, and nothing is taken over from the saved machine: neither `:env` nor
