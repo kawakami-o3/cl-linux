@@ -157,10 +157,27 @@
 
 ;;; ---- The host's resolver ----
 
+(defvar *hosts-file* #+darwin nil #-darwin "/etc/hosts"
+  "The host's file of names that resolve-host looks in itself, or nil: glibc does not find a name in it that ends with a dot")
+
+(defun addresses-in-hosts-file (name)
+  "The IPv4 addresses (integers) that *hosts-file* has for name, also those written ::ffff:a.b.c.d."
+  (when *hosts-file*
+    (with-open-file (in (sb-ext:parse-native-namestring *hosts-file*) :external-format :latin-1 :if-does-not-exist nil)
+      (when in
+        (loop for line = (loop for l = (read-line in nil) while l when (search name l :test #'char-equal) return l) while line
+              for (address . names) = (remove "" (uiop:split-string (subseq line 0 (position #\# line)) :separator '(#\Space #\Tab #\Return)) :test #'string=)
+              for ip = (and (member name names :test #'string-equal) (read-ipv4 (if (eql 7 (mismatch "::ffff:" address :test #'char-equal)) (subseq address 7) address)))
+              when ip collect ip into found
+              finally (return (remove-duplicates found :from-end t)))))))
+
 (defconstant +eai-nodata+ #+darwin 7 #-darwin -5 "sb-bsd-sockets does not define it")
 
 (defun resolve-host (name)
   "The IPv4 addresses (integers) the host's resolver has for name, nil if there are none."
+  (or (ignore-errors (addresses-in-hosts-file name)) (ask-resolver name)))
+
+(defun ask-resolver (name)
   ;; Not sb-bsd-sockets' get-host-by-name, which asks for one name at a time in the whole process: a slow one would hold up all.
   ;; Nor without interrupts, as sb-bsd-sockets calls it: exit would wait for a slow one
   (sb-alien:with-alien ((hints (sb-alien:struct sockint::addrinfo)) (found (* (sb-alien:struct sockint::addrinfo))))

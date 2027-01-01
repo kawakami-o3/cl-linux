@@ -14,12 +14,14 @@
 
 (defvar *fails* 0)
 (defvar *checks* 0)
+(defvar *skipped* 0 "Tests that cannot be run here: see deftest")
 
 (defmacro check (name form)
   `(progn (incf *checks*)
           (handler-case (if ,form
                             (format t "~&ok   ~a~%" ,name)
                             (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
+            (no-host-dirs (e) (decf *checks*) (error e)) ; the test is skipped
             (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
           (finish-output)))
 
@@ -68,7 +70,14 @@
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
        (handler-case (,name)
+         ;; The rest of it then, until there are host directories everywhere
+         (no-host-dirs (e) (incf *skipped*) (format t "~&skip ~a: ~a~%" ',name e))
          (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
+
+(defmacro deftest-direct (name &body body)
+  "A test of :jit :direct."
+  #+(and arm64 darwin) `(deftest ,name "direct" ,@body)
+  #-(and arm64 darwin) `(deftest ,name "direct" (progn ',body (incf *skipped*) (format t "~&skip ~a: :jit :direct needs macOS on arm64~%" ',name))))
 
 ;;; ---- signal_test.go ----
 
@@ -192,7 +201,7 @@
 (deftest test-image-boots-with-its-default-user "image"
   (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (if (not (and path (plusp (length path))))
-        (format t "~&skip TestImageBootsWithItsDefaultUser: LINUX_TEST_IMAGE is unset~%")
+        (progn (incf *skipped*) (format t "~&skip TestImageBootsWithItsDefaultUser: LINUX_TEST_IMAGE is unset~%"))
         (with-test-machine (m :image (open-image-file path))
           (check "default user and distribution"
                  (string= (exec-result-stdout (machine-exec m '("sh" "-c" "id -un; . /etc/os-release; echo $ID")))
@@ -898,7 +907,7 @@
 (deftest test-host-program-has-the-permissions-of-its-process "program"
   (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (if (not (and path (plusp (length path))))
-        (format t "~&skip TestHostProgramHasThePermissionsOfItsProcess: LINUX_TEST_IMAGE is unset~%")
+        (progn (incf *skipped*) (format t "~&skip TestHostProgramHasThePermissionsOfItsProcess: LINUX_TEST_IMAGE is unset~%"))
         (with-test-machine (m :image (open-image-file path)
                          :programs (hosted-program
                                     (lambda (p)
@@ -1767,6 +1776,17 @@ until busybox grep -q ':2329 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (check "the machine's close is the address's"
              (not (host-port-takes-connections-p port))))))
 
+(deftest test-a-closed-port-is-free-at-once "connect"
+  (with-test-machine (m)
+    (dolist (network '("tcp" "udp"))
+      (let ((first (machine-publish m network "127.0.0.1:0" "127.0.0.1:9000")) (failed 0))
+        (published-port-close first)
+        (let ((address (format nil "127.0.0.1:~d" (published-port-port first))))
+          ;; The pause lets the serving thread begin to wait for what comes
+          (dotimes (i 20) (handler-case (let ((p (machine-publish m network address "127.0.0.1:9000"))) (sleep 0.03) (published-port-close p))
+                            (linux-error () (incf failed)))))
+        (check (format nil "~a: a port closed is free for another (~d of 20 were not)" network failed) (zerop failed))))))
+
 (deftest test-published-port-shutdown "connect"
   (with-test-machine (m)
     (let ((p (machine-publish m "tcp" "127.0.0.1:0" "127.0.0.1:9000")))
@@ -1798,7 +1818,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 ;;; ---- robustness (M4) ----
 
 (defun heap-mib () (sb-ext:gc :full t) (/ (sb-kernel:dynamic-usage) 1048576.0))
-(defun open-fds () (length (directory "/dev/fd/*")))
+(defun open-fds () (loop for fd below 1024 count (ignore-errors (sb-posix:fcntl fd sb-posix:f-getfd))))
 
 (deftest test-machines-leave-nothing-behind "robust"
   (dotimes (i 3) (with-test-machine (m) (machine-run m '("true"))))
@@ -2089,8 +2109,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (with-test-machine (m)
     (check "without :jit, kwemu is offered none" (zerop (getf (machine-jit-stats m) :requests)))))
 
-#+(and arm64 darwin)
-(deftest test-direct-prints-what-the-interpreter-does "direct"
+(deftest-direct test-direct-prints-what-the-interpreter-does
   (let ((plain (with-test-machine (m :jit nil) (run-jit-workloads m))))
     (with-test-machine (m :jit :direct)
       (loop for (name) in *jit-workloads* for p in plain for d in (run-jit-workloads m)
@@ -2103,8 +2122,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (check "the machine after it has the kernel's interpreter again"
              (and (string= (output m "echo ok") (nl "ok")) (null (ks-direct (machine-state m))) (null (getf (machine-jit-stats m) :native)))))))
 
-#+(and arm64 darwin)
-(deftest test-machines-with-each-jit-in-turn "direct"
+(deftest-direct test-machines-with-each-jit-in-turn
   (let ((areas nil))
     (flet ((ran (jit)
              (let (closed)
@@ -2133,8 +2151,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
       (ran :direct))))
 
 ;; The kernel's own parameter for it, which turns an instruction off while it boots
-#+(and arm64 darwin)
-(deftest test-direct-translates-what-the-kernel-turned-on "direct"
+(deftest-direct test-direct-translates-what-the-kernel-turned-on
   (flet ((features (m) (uiop:split-string (string-trim '(#\Newline) (machine-run m '("sh" "-c" "grep -m1 Features /proc/cpuinfo") :output :string)) :separator " "))
          (isa (m) (getf (machine-jit-stats m) :isa)))
     ;; The second: to look for them it runs the kernel's functions with ours in the places of some
@@ -2427,8 +2444,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                                (and (>= n k) (string= tail seen :start2 (- n k))))))
       (loop with deadline = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
             do (when (> (get-internal-real-time) deadline) (return nil))
-               (if (listen pty)
-                   (let ((c (read-char-no-hang pty nil :eof)))
+               ;; Linux tells the end of a pty by an error, whichever asks first
+               (if (handler-case (listen pty) (stream-error () (return nil)))
+                   (let ((c (handler-case (read-char-no-hang pty nil :eof) (stream-error () :eof))))
                      (cond ((eq c :eof) (return nil))
                            (c (vector-push-extend c seen)
                               (when (ends-with ask) (pty-type p (format nil "~c[1;1R" (code-char 27))))
@@ -2458,7 +2476,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                            (machine-close m)
                            (sb-ext:exit :code 0 :abort t)))))))
     (if (null p)
-        (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-machine-shell-on-a-terminal)
+        (progn (incf *skipped*) (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-machine-shell-on-a-terminal))
         (unwind-protect
              (progn
                (check "the child Lisp starts" (pty-expect p "ready" 300))
@@ -2497,7 +2515,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                          (format t "~&console-ended ~(~a~)~%" (first why)) (finish-output)
                          (sb-ext:exit :code 0 :abort t))))))
     (if (null p)
-        (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-run-console-on-a-terminal)
+        (progn (incf *skipped*) (format t "~&skip ~a: no pseudo-terminal can be opened here~%" 'test-run-console-on-a-terminal))
         (unwind-protect
              (progn
                (check "the console's shell prompts" (pty-expect p "# " 300))
@@ -3034,7 +3052,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (deftest test-snapshot-of-an-image-machine "snapshot"
   (let ((path (sb-ext:posix-getenv "LINUX_TEST_IMAGE")))
     (if (not (and path (plusp (length path))))
-        (format t "~&skip test-snapshot-of-an-image-machine: LINUX_TEST_IMAGE is unset~%")
+        (progn (incf *skipped*) (format t "~&skip test-snapshot-of-an-image-machine: LINUX_TEST_IMAGE is unset~%"))
         (with-saved (s m (:image path) (output m "echo installed > /usr/share/marker") (machine-snapshot m))
           (with-restored-test-machine (m s :image (open-image-file path))
             (check "goes on over the same image"
@@ -4869,6 +4887,6 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 (check "nothing was written to the state that is nobody's"
        (and (nobodys-state-untouched-p) (nobodys-direct-state-untouched-p)))
 
-(format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)
+(format t "~&linux: ~d/~d passed~:[~*~;, ~d tests skipped~]~%" (- *checks* *fails*) *checks* (plusp *skipped*) *skipped*)
 (finish-output)
 (sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)

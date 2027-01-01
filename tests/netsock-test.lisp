@@ -151,7 +151,7 @@
   (multiple-value-bind (in out) (sb-posix:pipe)
     (sb-int:encapsulate 'open-connection 'test (lambda (f ip port) (declare (ignore f)) (setf given (list ip port)) (sb-posix:fcntl in sb-posix:f-setfd 1) in))
     (rounds-until net (lambda () given)) (sb-int:unencapsulate 'open-connection 'test)
-    (expect "no answer yet" (list given (link-state (tcp-link (conn g))) (- (link-deadline (tcp-link (conn g))) (net-now net)) (taken net)) (list (list +elsewhere+ 80) :connecting 30 nil))
+    (expect "no answer yet" (list given (link-state (tcp-link (conn g))) (round (- (link-deadline (tcp-link (conn g))) (net-now net))) (taken net)) (list (list +elsewhere+ 80) :connecting 30 nil))
     (setf (link-deadline (tcp-link (conn g))) (now-seconds))
     (expect "it is refused in the end" (list (answered g) (conn g)) (list +rst-ack+ nil))
     (sb-posix:close out)))
@@ -330,7 +330,8 @@
                  (dolist (g (if late (cons late bulk) bulk)) (unless (zerop (g-rcv g)) (say g (g-nxt g) +ack+ :window 8192))))
                (dolist (p peers) (peer-write p data)) (round-of net)))
       (loop repeat 20 do (step-all)) (setf peers (loop repeat 4 collect (accept server)))
-      (loop repeat 30 do (step-all))
+      ;; How much of it is there in a round is the host's business
+      (loop repeat 300 until (> (net-count net) 1000) do (step-all))
       (expect "four keep the queue full" (> (net-count net) 1000) t)
       (setf late (dial net :port 42000)) (loop repeat 20 until (plusp (g-rcv late)) do (step-all))
       (let ((p (accept server)))

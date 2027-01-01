@@ -9,7 +9,9 @@
 (defmacro check (name form)
   `(progn (incf *count*)
           (handler-case (if ,form (format t "~&ok   ~a~%" ,name) (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
+            (no-host-dirs () (decf *count*) (incf *skipped*) (format t "~&skip ~a: it reads a directory~%" ,name))
             (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))))
+(defvar *skipped* 0 "Checks that need host directories, on an operating system without")
 
 (defparameter *zstd* (not (null (asdf:find-system "zstd-pure" nil))))
 (when *zstd* (asdf:load-system "cl-linux/oci-zstd"))
@@ -74,7 +76,10 @@
          (loop for (n l) on names-and-layers by #'cddr collect (cons n l))))
 
 (defun new-cache () (new-path "cache"))
-(defun load-from (source &optional (cache (new-cache))) (cl-linux/oci:load-image source :cache-directory cache))
+(defun load-from (source &optional (cache (new-cache)))
+  ;; Where there are no host directories the check is skipped, whatever else is said of it
+  (handler-bind ((linux-error (lambda (e) (when (typep (linux-error-cause e) 'no-host-dirs) (error (linux-error-cause e))))))
+    (cl-linux/oci:load-image source :cache-directory cache)))
 (defun cmd-of (image) (image-config-cmd (image-file-config image)))
 (defun file-names (directory)
   (if (probe-file (sb-ext:parse-native-namestring directory nil *default-pathname-defaults* :as-directory t))
@@ -83,12 +88,17 @@
 (defun refusal (source &optional (cache (new-cache)))
   "(condition) of loading source, or nil; and an error if something is left in the cache."
   (handler-case (progn (load-from source cache) nil)
+    (no-host-dirs (e) (error e))        ; the check is skipped
     (linux-error (e) (when (file-names cache) (error "left in the cache: ~a" (file-names cache))) e)))
 (defmacro check-refused (name said source &optional is)
   `(check ,name (let* ((e (refusal ,source)) (s (princ-to-string e)))
                   (or (and e (search ,said s) ,@(when is `((error-is e ,is)))) (progn (format t "~&got ~a~%" s) nil)))))
 
 ;;; ---- Layouts ----
+;; Where there are no host directories it is refused, and says what to do instead
+(unless (host-dirs-p)
+  (check "a directory is refused" (handler-case (progn (cl-linux/oci:load-image (as-directory (plain)) :cache-directory (new-cache)) nil)
+                                    (linux-error (e) (search "macOS only: make a tar archive" (princ-to-string e))))))
 (check "a directory" (equal '("plain") (cmd-of (load-from (as-directory (plain))))))
 (check "an archive" (equal '("plain") (cmd-of (load-from (as-archive (plain))))))
 (let* ((amd (configuration :architecture "amd64")) (arm (configuration)) (l (content-layer "x")) (m1 (manifest amd l)) (m2 (manifest arm l))
@@ -303,7 +313,7 @@
   (flet ((inode () (sb-posix:stat-ino (sb-posix:stat path))))
     (check "the file of the cache" (and (= 1 (length (file-names cache))) (= #o700 (logand #o777 (sb-posix:stat-mode (sb-posix:stat cache))))))
     (let ((before (inode)))
-      (load-from (as-directory files) cache)
+      (load-from (if (host-dirs-p) (as-directory files) (as-archive files)) cache)
       (check "an image is converted once" (= before (inode))))
     (load-from (as-archive (plain "another")) cache)
     (check "another image has another file" (= 2 (length (file-names cache))))
@@ -656,8 +666,8 @@
          (upper (layer (tar-file "content" "upper" #o644) (tar-file ".wh.removed" "" #o644)))
          (c (configuration :config (object "Env" #("PATH=/bin" "A=image") "Entrypoint" #("/bin/sh" "-c") "Cmd" #("cat /content; echo \" $A\""))))
          (cache (new-cache)))
-    (dolist (source (list (as-archive (layout c (gzipped lower) upper)) (as-directory (layout c lower (if *zstd* (uiop:symbol-call :zstd-pure :compress upper) upper)))
-                          (as-archive (docker-files c "1/layer.tar" lower "2/layer.tar" upper))))
+    (dolist (source (remove nil (list (as-archive (layout c (gzipped lower) upper)) (when (host-dirs-p) (as-directory (layout c lower (if *zstd* (uiop:symbol-call :zstd-pure :compress upper) upper))))
+                          (as-archive (docker-files c "1/layer.tar" lower "2/layer.tar" upper)))))
       (with-machine (m :image (load-from source cache))
         (check "the image's program" (string= (let ((o (cmd-output (machine-entrypoint m)))) (if (stringp o) o (from-utf8 o))) (format nil "upper image~%")))
         (check "a file the upper layer removes" (let ((names (says m "ls" "/"))) (and (search "content" names) (not (search "removed" names)))))))
@@ -680,5 +690,5 @@
 
 (sb-ext:run-program "/bin/chmod" (list "-R" "u+w" *dir*))
 (uiop:delete-directory-tree (sb-ext:parse-native-namestring *dir* nil *default-pathname-defaults* :as-directory t) :validate t :if-does-not-exist :ignore)
-(format t "~&~d checks, ~d failed~%" *count* *fails*)
+(format t "~&~d checks, ~d failed~:[~*~;, ~d skipped~]~%" *count* *fails* (plusp *skipped*) *skipped*)
 (sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)

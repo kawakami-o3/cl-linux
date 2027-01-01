@@ -102,7 +102,7 @@ number of processes, by default half of the processors and at most 8, or what `C
 
 ## Mounts
 
-A host directory (`open-host-dir`, `with-host-dir`; macOS hosts only), or any Lisp object with `fs-*` methods, is seen by
+A host directory (`open-host-dir`, `with-host-dir`; macOS hosts only, so far), or any Lisp object with `fs-*` methods, is seen by
 the guest at a path of its own, served over 9P. The guest cannot leave a host directory, through `..` or through a
 symbolic link. The directory must exist.
 

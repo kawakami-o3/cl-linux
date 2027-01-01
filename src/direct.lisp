@@ -97,7 +97,7 @@
       (incf **code-pos** n))
     (sb-sys:sap-int to))
   #-(and arm64 darwin)
-  (error "a64: ~d words for another host" n))
+  (progn %d (error "a64: ~d words for another host" n)))
 
 (defun/d install-stubs-code ()
   (setf **code-pos** 0)

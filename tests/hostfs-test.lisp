@@ -23,6 +23,7 @@
           (handler-case (if ,form
                             (format t "~&ok   ~a~%" ,name)
                             (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
+            (no-host-dirs (e) (decf *checks*) (error e)) ; the test is skipped
             (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
           (finish-output)))
 
@@ -33,7 +34,7 @@
 
 (defmacro failure (form)
   "The condition form signals, or nil."
-  `(handler-case (progn ,form nil) (error (e) e)))
+  `(handler-case (progn ,form nil) (no-host-dirs (e) (error e)) (error (e) e)))
 
 (defun fails-with (c key)
   "c is a failure that is key (an errno key or an io/fs category)."
@@ -51,6 +52,7 @@
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
        (handler-case (,name)
+         (no-host-dirs (e) (skip ',name e))
          (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
 
 ;;; ---- Helpers ----
