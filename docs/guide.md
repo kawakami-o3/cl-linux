@@ -102,9 +102,14 @@ number of processes, by default half of the processors and at most 8, or what `C
 
 ## Mounts
 
-A host directory (`open-host-dir`, `with-host-dir`; macOS hosts only, so far), or any Lisp object with `fs-*` methods, is seen by
+A host directory (`open-host-dir`, `with-host-dir`), or any Lisp object with `fs-*` methods, is seen by
 the guest at a path of its own, served over 9P. The guest cannot leave a host directory, through `..` or through a
 symbolic link. The directory must exist.
+
+Mount no more of the host than the program needs. With `/`, `/dev` or `/sys` the guest gets at the host's devices and settings as far as this
+process may, above all if that is root's; files of Linux's `/proc` are not opened, as they can be the memory of a process. What the guest makes
+belongs to the user this process runs as. A name that is not UTF-8 is left out of what the guest sees, so a directory that holds one cannot be
+removed though it looks empty.
 
 ```lisp
 ;; A host directory mounted in the guest; output streamed to the REPL as it comes
@@ -497,7 +502,7 @@ in a root of the image's files; neither Docker nor a virtual machine is needed.
 - `pull-image` reads names as `docker pull` does and needs the program `curl`. The image has to be public: there is no way to give a password. The
   registry is asked each time which image the name means; layers are fetched only if the cache does not have the image. Registries are talked to
   over TLS, but for one on this computer (`localhost`, `127.0.0.1`).
-- `load-image` takes a tar archive (not a compressed one) or, on macOS, the directory of an OCI image layout.
+- `load-image` takes a tar archive (not a compressed one) or the directory of an OCI image layout.
 - Both convert an image once and keep the file in `~/.cache/cl-linux/images/` (`$XDG_CACHE_HOME`; or `:cache-directory`). `list-images` tells what is
   there, `cached-image` opens an image without asking the registry, and `remove-image` removes one: by its name, or by its id as `list-images` has it.
   Machines that run on it go on.
@@ -591,4 +596,4 @@ there: much sooner than one that boots, and with whatever was set up already.
 
 ## What is not there yet
 
-Host directories on Linux hosts.
+`:jit :direct` on Linux hosts.

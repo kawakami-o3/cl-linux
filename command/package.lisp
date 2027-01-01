@@ -6,7 +6,7 @@
                 #:exec-result-stdout #:exec-result-stderr #:exec-result-exit-code #:exec-result-signal
                 #:machine-entrypoint #:machine-command #:machine-publish #:machine-kill-image-programs
                 #:published-port-host #:published-port-port #:published-port-shutdown
-                #:make-mount #:open-host-dir #:host-dir-close #:host-dirs-p #:no-host-dirs #:default-wasm #:default-cache
+                #:make-mount #:open-host-dir #:host-dir-close #:default-wasm #:default-cache
                 #:cmd-stdin #:cmd-stdout #:cmd-stderr #:cmd-start #:cmd-signal #:cmd-args)
   ;; What it uses of cl-linux's own parts
   (:import-from :cl-linux #:write-fd #:fd-terminal-p #:shell-on-terminal #:exit-code-of #:cmd-process #:sp-finished #:session-wait

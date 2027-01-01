@@ -60,7 +60,7 @@ Options of `run`, which go before the image. What is behind the image is the pro
 | Option | |
 |---|---|
 | `-p [HOST:]HOSTPORT:PORT[/udp]` | A port of this computer that leads to one of the program's. HOST is an IPv4 address, 127.0.0.1 unless given; HOSTPORT 0 is one that is free. Which it is, is written to standard error |
-| `-v DIR:PATH[:ro]` | A directory of this computer at PATH (on macOS only, so far; an error on Linux). It is made if it is not there. DIR begins with `/`, `.` or `..`: there are no named volumes |
+| `-v DIR:PATH[:ro]` | A directory of this computer at PATH. It is made if it is not there. DIR begins with `/`, `.` or `..`: there are no named volumes. The program can change what is there unless `:ro` is given: [do not give it `/`](guide.md#mounts) |
 | `-e NAME=VALUE` | The environment; `-e NAME` passes this process's value on |
 | `-w DIR` `-u USER` | The program's directory and user |
 | `--entrypoint PROGRAM` | Instead of the image's; the image's default arguments are left out too |

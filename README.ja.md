@@ -39,7 +39,7 @@
 - ゲストのプログラムを速くする JIT (任意): `:jit t`、または `:jit :direct` (実験的。macOS/arm64 のみ)
 - カーネルとコンテナのイメージを 1 つにまとめた実行ファイル: [`cl-linux bundle`](docs/command.md#executables)
 
-まだないもの: Linux ホストでのホストのディレクトリ。
+まだないもの: Linux ホストでの `:jit :direct`。
 
 ## ドキュメント
 
@@ -53,7 +53,7 @@
 
 ## 必要なもの
 
-- arm64 の macOS か Linux。Linux (glibc。Debian 13 で確認済み) では、ホストのディレクトリのマウントと `:jit :direct` はまだ使えない。
+- arm64 の macOS か Linux。Linux (glibc。Debian 13 で確認済み) では、`:jit :direct` はまだ使えない。
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
 - `curl`。下のファイルと、コンテナのイメージの取得に使う。
 - カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
