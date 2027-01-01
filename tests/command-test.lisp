@@ -193,6 +193,9 @@
   (write-file "roswell.lisp"
               (format nil "(require :asdf)
 (setf asdf:*central-registry* (list ~{~s~^ ~}))
+;; What this process compiled: XDG_CACHE_HOME is another one in the tests
+(setf uiop:*user-cache* (uiop:parse-native-namestring ~s))
+(asdf:clear-output-translations)
 (defpackage :ros (:use :cl) (:export #:ensure-asdf))
 (defun ros:ensure-asdf ())
 (let ((arguments (rest sb-ext:*posix-argv*)) (*package* *package*))
@@ -204,7 +207,8 @@
 "
                       (remove-duplicates (loop for s in (asdf:already-loaded-systems)
                                                for d = (ignore-errors (asdf:system-source-directory s)) when d collect (sb-ext:native-namestring d))
-                                         :test #'string=)))
+                                         :test #'string=)
+                      (sb-ext:native-namestring uiop:*user-cache*)))
   ;; An image with a shell, as docker save writes it
   (let ((busybox (with-machine (m) (te-content (first (tar-read (machine-copy-from m "/run/kw-lower/bin/busybox")))))))
     (write-file "image.tar"
@@ -481,9 +485,10 @@ echo listening; wait"))
   (expect "it ends as its program does" (loop repeat 5 collect (first (bare (in-dir "with-jit")))) '(0 0 0 0 0)))
 
 (defcase "a kernel's function where nothing can be cached"
-  (let ((i (loop for f across (module-funcs *m*) for i = (func-index f)
-                 when (and (not (gethash i *compiled*)) (< 100 (- (func-body-end f) (func-body-start f)) 300)) return i))
-        (*cache* "/var/empty/none/") (*cache-closed* t))
+  (let* ((small (loop for f across (module-funcs *m*) when (< 100 (- (func-body-end f) (func-body-start f)) 300) collect (func-index f)))
+         (i (or (find-if-not (lambda (i) (gethash i *compiled*)) small) (first small)))
+         (*cache* "/var/empty/none/") (*cache-closed* t))
+    (remhash i *compiled*)              ; a core may have all of them
     (expect "is compiled" (and (functionp (ensure-compiled i)) (gethash i *compiled*)) t)))
 
 (defcase "a signal while an image is pulled"

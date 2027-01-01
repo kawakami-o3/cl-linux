@@ -228,3 +228,5 @@
     (expect "after stop, a request is reset" t t)))
 
 (format t "~&~d failure(s)~%" *fails*)
+(finish-output)
+(sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)

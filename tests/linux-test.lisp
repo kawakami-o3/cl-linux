@@ -63,8 +63,10 @@
       (loop with start = 0 for p = (position #\, s :start start)
             collect (string-trim " " (subseq s start p)) while p do (setf start (1+ p))))))
 
+(defvar *groups* '() "The groups there are")
 (defmacro deftest (name key &body body)
   `(progn
+     (pushnew ,key *groups* :test #'string=)
      (defun ,name () ,@body)
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
@@ -4884,6 +4886,10 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 ;; This thread and those of the pool never had one: whoever asks for it there took it for a machine's (state-test.lisp)
 (check "nothing was written to the state that is nobody's"
        (and (nobodys-state-untouched-p) (nobodys-direct-state-untouched-p)))
+
+;; One that is not would pass, with nothing run
+(let ((unknown (set-difference *selected* *groups* :test #'string=)))
+  (when unknown (check (format nil "LINUX_TEST names groups that are there, not ~{~a~^, ~}" unknown) nil)))
 
 (format t "~&linux: ~d/~d passed~:[~*~;, ~d tests skipped~]~%" (- *checks* *fails*) *checks* (plusp *skipped*) *skipped*)
 (finish-output)

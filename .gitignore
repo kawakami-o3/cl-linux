@@ -7,3 +7,5 @@
 *.img
 # Local workspace for manual runs and tests: kernel, images, caches, reference sources
 /work/
+# What scripts/ci-setup.sh fetches
+/ci-files/

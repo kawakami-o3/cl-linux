@@ -18,5 +18,7 @@
   ;; And the modules kwemu's JIT compiled (new-machine :jit t), so that a machine of this core finds them at once
   (format t "~&preloaded ~d compiled JIT modules~%" (preload-jit))
   (finish-output)
+  ;; The core would keep where this process reads and writes: of a later one, the environment says it
+  (push (lambda () (uiop:call-image-restore-hook) (asdf:clear-configuration)) sb-ext:*init-hooks*)
   (module-digest)                       ; remembered, or the first machine of every process would compute it (30 ms)
   (sb-ext:save-lisp-and-die out))
