@@ -110,6 +110,30 @@ symbolic link. The directory must exist.
     (cl-linux:machine-run m '("sh" "-c" "ls /mnt/host; echo hi > /mnt/host/from-guest") :output t)))
 ```
 
+### Another machine's files
+
+What `machine-fs` gives can be mounted in another machine, and `guest-fs-sub` gives one of its directories:
+
+```lisp
+(cl-linux:with-machine (a)
+  (cl-linux:machine-run a '("sh" "-c" "echo shared > /tmp/note"))
+  (cl-linux:with-machine-fs (fs a)
+    (cl-linux:with-machine (b :mounts (list (cl-linux:make-mount :path "/mnt/a" :fs (cl-linux:guest-fs-sub fs "tmp"))))
+      (cl-linux:machine-run b '("cat" "/mnt/a/note") :output :string))))
+;; => "shared
+;; "
+```
+
+- Files are read and written in place, by a process of `a` that is root: what `b` makes there is root's in `a`.
+- When `a` ends, or `fs` is closed, the mount's operations fail ("I/O error", "Stale file handle"), and `b` goes on. While `a` does not answer,
+  programs of `b` that use the mount wait and cannot be killed, and `b` cannot be saved as a snapshot. It can be closed.
+- Both may change files, as with a network file system: `b` sees a change within a second, and when both append to one file at a time, one
+  may overwrite what the other added.
+- `guest-fs-sub` is no wall. A program of `b` that can write in the mount can reach `a`'s other files through symbolic links it makes. Give
+  `:read-only t` to a machine that must not.
+- FIFOs, sockets and devices show as files that cannot be opened. Files of `/proc` and `/sys` read as empty, since they tell no size. `df` tells no sizes. If `a`
+  has a directory bound at a second place (`mount --bind`) below itself, `b` may refuse paths there as a loop of links.
+
 ## Copying files, and the guest's files from the host
 
 - `machine-copy-to` and `machine-copy-from` copy as tar archives, as `docker cp` does.

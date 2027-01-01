@@ -1253,7 +1253,7 @@
              (/= 0 (exec-result-exit-code (exec-sh m "ls -a / | grep go-linux-fs")))))))
 
 (deftest test-fs-close "fs"
-  ;; TestFSCloseAndMount without the second machine (not possible here yet).
+  ;; The closes of TestFSCloseAndMount; test-a-machine-mounts-anothers-files has its mount
   (with-test-machine (m)
     (sh m "echo shared > /tmp/note")
     (let ((f (machine-fs m :timeout 120)))
@@ -3471,6 +3471,11 @@ readlink conf/current; cat conf/current outside; conf/run.sh; [ -e /outside ] ||
 (deftest test-fs-of-an-image "container"
   (with-test-machine (m :image (test-image))
     (with-fs (fs m)
+      (with-test-machine (other :mounts (list (make-mount :path "/mnt" :fs (guest-fs-sub fs "data"))))
+        (check "another machine reads and writes it" (string= (output other "cat /mnt/keep; echo more >> /mnt/keep; echo new > /mnt/new") (nl "from the first layer")))
+        (check-says "and it is there" m "cat /data/keep /data/new" (nl "from the first layer" "more" "new"))
+        (fs-remove fs "data/new")
+        (fs-write-file fs "data/keep" (utf8 (nl "from the first layer")) #o644))
       (check "a file" (string= (from-utf8 (fs-open-file fs "data/keep")) (nl "from the first layer")))
       (fs-write-file fs "data/written" (utf8 "w") #o644)
       (check-says "written" m "cat /data/written; ls -a / | tr '\\n' ' '" (format nil "w. .. bin data dev emptied etc home link proc secret sys tmp work "))
@@ -4315,6 +4320,109 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
       (with-test-machine (outer :programs (list (make-program :path "/usr/bin/there" :run run)))
         (check "it runs there, and answers here" (string= (output outer "there word | head -1; echo here") (nl "word" "here")))
         (check "several at once" (string= (output outer "for i in 1 2 3; do there $i | head -1 > /tmp/o$i & done; wait; cat /tmp/o1 /tmp/o2 /tmp/o3") (nl "1" "2" "3")))))))
+
+;; A user's own type that hands on to a guest-fs
+(defclass wrapped-fs () ((of :initarg :of :reader wrapped-of)))
+(defmethod fs-stat ((f wrapped-fs) name) (fs-stat (wrapped-of f) name))
+(defmethod fs-read-dir ((f wrapped-fs) name) (fs-read-dir (wrapped-of f) name))
+(defmethod fs-open-file ((f wrapped-fs) name) (fs-open-file (wrapped-of f) name))
+(defmethod fs-write-file ((f wrapped-fs) name octets perm) (fs-write-file (wrapped-of f) name octets perm))
+
+(defun process-stopped (m fs)
+  "Stop the guest process of fs: it answers nothing more."
+  (sh m (format nil "kill -STOP ~d" (process-pid (guest-fs-process fs)))))
+
+(deftest test-a-machine-mounts-anothers-files "many"
+  ;; TestFSCloseAndMount, and what a mount that can be written does
+  (with-test-machine (a)
+    (sh a "echo shared > /tmp/note; echo other > /root-note; ln -s tmp /up; mkfifo /tmp/fifo; printf x > \"/tmp/$(printf 'bad\\377')\"
+           mkdir /tmp/inner; mount -t tmpfs none /tmp/inner; for i in 1 2 3 4 5 6; do echo inner $i > /tmp/inner/$i; echo outer $i > /tmp/o$i; done
+           ln -s \"$(printf 'to\\377')\" /tmp/badlink; seq 400000 > /tmp/big")
+    (let* ((fs (machine-fs a :timeout 120)) (sub (guest-fs-sub fs "tmp")))
+      (with-test-machine (b :mounts (list (make-mount :path "/mnt/source" :fs sub) (make-mount :path "/mnt/all" :fs fs)
+                                          (make-mount :path "/mnt/link" :fs (guest-fs-sub fs "up"))
+                                          (make-mount :path "/mnt/ro" :fs sub :read-only t)
+                                          ;; Through the fs-* methods alone
+                                          (make-mount :path "/mnt/wrapped" :fs (make-instance 'wrapped-fs :of (guest-fs-sub fs "up")))))
+        (check "the other machine reads" (string= (output b "cat /mnt/source/note /mnt/all/tmp/note /mnt/link/note /mnt/ro/note /mnt/wrapped/note") (nl "shared" "shared" "shared" "shared" "shared")))
+        (check "files of several file systems are told apart"
+               (string= (output b "cd /mnt/all; cat root-note tmp/o[1-6] tmp/inner/[1-6]; ls tmp/inner | tr '\\n' ' '; cd /mnt/wrapped; cat o1 inner/1")
+                        (output a "cd /; cat root-note tmp/o[1-6] tmp/inner/[1-6]; echo '1 2 3 4 5 6 ' | tr -d '\\n'; cat /tmp/o1 /tmp/inner/1")))
+        (check "a listing leaves out names that are not UTF-8" (string= (output b "ls /mnt/source | tr '\\n' ' '") "badlink big fifo inner note o1 o2 o3 o4 o5 o6 "))
+        (check "a link's target that is not UTF-8 is refused" (string= (output b "readlink /mnt/source/badlink || echo no") (nl "no")))
+        (check "a FIFO cannot be opened, and holds up nothing"
+               (string= (output b "cat /mnt/source/fifo 2>/dev/null || echo no; echo x 2>/dev/null > /mnt/source/fifo || echo no; cat /mnt/source/note") (nl "no" "no" "shared")))
+        (check "a big file, read" (string= (output b "md5sum < /mnt/source/big") (output a "md5sum < /tmp/big")))
+        (sh b "seq 300000 > /tmp/w; cp /tmp/w /mnt/source/w; cmp /tmp/w /mnt/source/w")
+        (check "and written" (string= (output b "md5sum < /tmp/w") (output a "md5sum < /tmp/w")))
+        (sh b "cd /mnt/source; umask 000; echo one > new; echo two >> new; chmod 4640 new; echo > open; mkdir -m 1777 d; mkdir d/e; touch -d @1000000 d; mv new d/new; ln d/new d/hard; ln -s new d/soft; rm note
+               printf 0123456789 > cut; truncate -s 4 cut; printf X | dd of=cut bs=1 seek=2 conv=notrunc 2>/dev/null; rmdir d/e; ! rmdir d 2>/dev/null; ! rm inner 2>/dev/null")
+        (check "changes"
+               (string= (output a "cd /tmp; cat d/soft cut; echo; stat -c '%a %h %u' d/new; stat -c %a open d; readlink d/soft; ls d | tr '\\n' ' '; ls note 2>/dev/null; stat -c %Y d")
+                        (nl "one" "two" "01X3" "640 2 0" "666" "777" "new" (format nil "hard new soft ~a" (string-right-trim '(#\Newline) (output a "stat -c %Y /tmp/d"))))))
+        (sh b "touch -d @1000000 /mnt/source/d /mnt/link")
+        (check "times" (string= (output a "stat -c %Y /tmp/d /tmp") (nl "1000000" "1000000")))
+        (check "a file renamed and removed while it is open" (string= (output b "cd /mnt/source; exec 3<>held; echo a >&3; mv held kept; echo b >&3; cat kept; rm kept; echo c >&3; exec 3>&-; ls kept 2>/dev/null; echo on") (nl "a" "b" "on")))
+        (check "what the other adds elsewhere in an open file stays"
+               (progn (sh a "printf aaaaaaaaaa > /tmp/both")
+                      (sh b "exec 3<>/mnt/source/both; printf B >&3; sleep 0.2; exec 3>&-")
+                      (sh a "printf ccc | dd of=/tmp/both bs=1 seek=7 conv=notrunc 2>/dev/null")
+                      (sh b "printf B | dd of=/mnt/source/both bs=1 seek=3 conv=notrunc 2>/dev/null")
+                      (string= (output a "cat /tmp/both") "BaaBaaaccc")))
+        (check "read-only" (string= (output b "echo x 2>/dev/null > /mnt/ro/x || echo no; rm /mnt/ro/big 2>/dev/null || echo no") (nl "no" "no")))
+        (check "through the fs-* methods a file can be made" (string= (output b "echo w > /mnt/wrapped/made; cat /mnt/source/made") (nl "w")))
+        (check "a directory that is not there cannot be mounted" (typep (failure (boot-machine :mounts (list (make-mount :path "/m" :fs (guest-fs-sub fs "none"))))) 'linux-error))
+        (check "nor can a name be that is none" (error-is (failure (guest-fs-sub fs "/tmp")) :invalid))
+        (guest-fs-close sub)
+        (check "after close" (error-is (failure (fs-open-file fs "tmp/big")) :gone))
+        (check "the mounts fail, and the machine goes on" (string= (output b "cat /mnt/source/o1 2>/dev/null || echo no; echo x 2>/dev/null > /mnt/source/o2 || echo no") (nl "no" "no")))
+        (check "a closed one cannot be mounted" (typep (failure (boot-machine :mounts (list (make-mount :path "/m" :fs fs)))) 'linux-error))))))
+
+(deftest test-a-mounted-machine-ends "many"
+  (flet ((reading (a how)
+           "B has the file open and waits for A, whose process does not answer, as A ends."
+           (let ((fs (machine-fs a :timeout 120)))
+             (with-test-machine (b :mounts (list (make-mount :path "/mnt/a" :fs fs)))
+               (sh b "cat /mnt/a/etc/passwd > /dev/null")
+               (process-stopped a fs)
+               (let ((waiting (sb-thread:make-thread (lambda () (output b "ls /mnt/a/usr 2>/dev/null || echo failed")))))
+                 (sleep 0.5)
+                 (check "it waits" (sb-thread:thread-alive-p waiting))
+                 (check "and the rest goes on" (string= (output b "echo on") (nl "on")))
+                 (funcall how a)
+                 (check "it fails as the other ends" (equal (sb-thread:join-thread waiting :timeout 30 :default :waits) (nl "failed")))
+                 (check "and the machine goes on" (string= (output b "echo on") (nl "on"))))))))
+    (with-test-machine (a) (reading a #'machine-close))
+    (with-test-machine (a) (reading a (lambda (a)
+                                         (let ((crash (machine-command a "sh" "-c" "echo c > /proc/sysrq-trigger")))
+                                           (setf (cmd-user crash) "root")
+                                           (check "it panics" (error-is (failure (cmd-run crash)) :stopped)))))))
+  (with-test-machine (a)
+    (let ((fs (machine-fs a :timeout 120)) (b (boot-machine)))
+      (machine-close b)
+      (setf b (boot-machine :mounts (list (make-mount :path "/mnt/a" :fs fs))))
+      (process-stopped a fs)
+      (sb-thread:make-thread (lambda () (ignore-errors (machine-exec b '("ls" "/mnt/a/usr")))))
+      (sleep 0.3)
+      (let ((start (get-internal-real-time)))
+        (machine-close b)
+        (check "the one that mounts can be closed while it waits" (< (- (get-internal-real-time) start) (* 5 internal-time-units-per-second)))))))
+
+(deftest test-close-a-file-system-that-takes-nothing "many"
+  ;; Its process is stopped, and a write fills the connection to it
+  (with-test-machine (a)
+    (let ((fs (machine-fs a :timeout 120)))
+      (with-test-machine (b :mounts (list (make-mount :path "/mnt/a" :fs (guest-fs-sub fs "tmp"))))
+        (sh b "echo > /mnt/a/f")
+        (process-stopped a fs)
+        (let ((writing (sb-thread:make-thread (lambda () (output b "dd if=/dev/zero of=/mnt/a/f bs=128k count=40 2>/dev/null || echo failed"))))
+              (big (sb-thread:make-thread (lambda () (failure (fs-write-file fs "tmp/g" (make-array 20000000 :element-type '(unsigned-byte 8)) #o644))))))
+          (sleep 1)
+          (let ((closing (sb-thread:make-thread (lambda () (guest-fs-close fs) :closed))))
+            (check "what waits for it fails once it is closed" (equal (sb-thread:join-thread writing :timeout 30 :default :waits) (nl "failed")))
+            (check "a large write too" (error-is (sb-thread:join-thread big :timeout 30 :default nil) :gone))
+            (sh a (format nil "kill -CONT ~d" (process-pid (guest-fs-process fs))))
+            (check "and the close returns when it goes on" (eq :closed (sb-thread:join-thread closing :timeout 30 :default :waits)))))))))
 
 (deftest test-jits-of-several-machines "jit"
   (let ((dir (format nil "~a/" (temp-dir "jits"))))

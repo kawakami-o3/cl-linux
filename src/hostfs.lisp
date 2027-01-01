@@ -387,7 +387,8 @@
 
 (defstruct (file-info (:constructor make-file-info (&key name (type :file) (mode #o644) (size 0) (mtime 0) (ino 0))))
   "What fs-stat and fs-read-dir answer. type is :file, :directory or :symlink; mode holds the permission bits;
-   mtime is a Unix time in seconds (an integer or a ratio); ino identifies the file (0 has one made up)."
+   mtime is a Unix time in seconds (an integer or a ratio); ino identifies the file (0 has one made up): a
+   guest-fs's has the number of the guest's file system in it too."
   name type mode size mtime ino)
 
 (defun fs-error (key)
@@ -571,7 +572,7 @@
   (let ((fs (fs-adapter-fs a)) (name (fs-name path)) (mode (logand perm #o777)))
     (unless (fs-has fs #'fs-write-file) (p9-fail :erofs))
     (when (handler-case (progn (fs-stat fs name) t)
-            (errno (e) (if (= (errno-number e) (errno-value :enoent)) nil (error e))))
+            (error (e) (if (= (errno-of e) (errno-value :enoent)) nil (error e))))
       (p9-fail :eexist))
     (fs-write-file fs name (make-array 0 :element-type '(unsigned-byte 8)) mode)
     (sb-thread:with-mutex ((fs-adapter-lock a))
@@ -770,14 +771,16 @@
 
 (defmethod fs-read-link ((d host-dir) name) (p9-readlink d (io-name-path name)))
 
-(defun p9-fs-of (fs)
-  "The server's file system for a mount's fs: a host-dir as it is, anything else through an fs-adapter."
-  (if (host-dir-p fs) fs (make-fs-adapter fs)))
+(defgeneric p9-fs-of (fs)
+  (:documentation "The server's file system for a mount's fs: a host-dir or a guest-fs as it is, anything else through an fs-adapter.")
+  (:method (fs) (make-fs-adapter fs))
+  (:method ((d host-dir)) d))
 
 ;;; ---- Mounts (go-linux's mount.go) ----
 
 (defstruct (mount (:constructor make-mount (&key path fs read-only)))
-  "A file system the guest sees at path. fs is a host-dir (open-host-dir) or any object with fs-* methods.
+  "A file system the guest sees at path. fs is a host-dir (open-host-dir), another machine's files (machine-fs,
+   guest-fs-sub) or any object with fs-* methods.
    read-only refuses every change, whatever fs can do.
 
    The guest sees every file as owned by its default user (uid and gid 1000), and its chown is accepted without

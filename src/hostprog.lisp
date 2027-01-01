@@ -973,7 +973,7 @@
       (when (and entry (not waiter) (< (machine-running m) (machine-max-programs m)))
         (incf (machine-running m))
         (setf admitted t)))
-    (cond (waiter (fs-waiter-serve waiter s))
+    (cond (waiter (fs-waiter-serve waiter s c))
           ((null entry)
            (hp-exit s +hp-cannot-run+ (format nil "go-linux: the file is not a program of this machine's host~%")))
           ((not admitted)
@@ -1009,8 +1009,9 @@
   (cv (sb-thread:make-waitqueue))
   (process nil) (exited nil) (done nil))
 
-(defun fs-waiter-serve (w s)
-  "Hand the process to its guest-fs and keep it until the guest-fs is closed or the process ends."
+(defun fs-waiter-serve (w s c)
+  "Hand the process, whose session s is on the connection c, to its guest-fs and keep it until the guest-fs is closed
+   or the process ends."
   (hp-serve s)
   (sb-thread:with-mutex ((fs-waiter-lock w))
     (setf (fs-waiter-process w) (make-process-of s))
@@ -1020,12 +1021,18 @@
                   (sb-thread:with-mutex ((hs-lock s)) (hs-done s)))
         do (sb-thread:with-mutex ((fs-waiter-lock w))
              (unless (fs-waiter-done w) (timed-wait (fs-waiter-cv w) (fs-waiter-lock w) (+ (now-seconds) 0.5)))))
-  (hp-exit s 0 ""))
+  ;; A process that was stopped takes nothing more, and a write to it may hold the connection: the end of the
+  ;; connection lets go of all that wait for it
+  (let ((exit (spawn (lambda () (hp-exit s 0 "")))))
+    (when (eq :timeout (nth-value 1 (join exit :timeout 3))) (vsock-reset c))))
 
-(defstruct (guest-fs (:constructor %make-guest-fs (machine process waiter exited)))
+(defstruct (guest-fs (:constructor %make-guest-fs (machine process waiter exited &optional (root ""))))
   "A machine's file system as its programs see it, read and written in place, in the guest, as root: an fs (the
-   fs-* generic functions) whose names are io/fs names. Close it with guest-fs-close."
-  machine process waiter exited (closed nil))
+   fs-* generic functions) whose names are io/fs names. Close it with guest-fs-close. It can be the fs of another
+   machine's mount; guest-fs-sub gives one of its directories as such an fs."
+  machine process waiter exited
+  ;; The guest's path of ".", empty for the guest's root
+  root)
 
 (defun random-hex (n)
   (let ((b (make-array n :element-type '(unsigned-byte 8))))
@@ -1090,9 +1097,9 @@
         (error (e) (failed e))))))
 
 (defun guest-fs-close (f)
-  "End the guest-fs's guest process. Files opened through it stop working. Closing again does nothing."
-  (when (sb-ext:compare-and-swap (guest-fs-closed f) nil t)
-    (return-from guest-fs-close nil))
+  "End the guest-fs's guest process. Files opened through it stop working, and so do its mounts in other machines
+   and what guest-fs-sub made of it. Closing again does nothing. It waits for the process to end, which one that
+   was stopped (SIGSTOP) does not before its machine does."
   (let ((w (guest-fs-waiter f)))
     (sb-thread:with-mutex ((fs-waiter-lock w))
       (setf (fs-waiter-done w) t)
@@ -1100,11 +1107,28 @@
   (join (guest-fs-exited f))
   nil)
 
+(defun guest-fs-closed (f)
+  "Whether it, or what it was made of by guest-fs-sub, was closed."
+  (let ((w (guest-fs-waiter f))) (sb-thread:with-mutex ((fs-waiter-lock w)) (fs-waiter-done w))))
+
+(defun guest-fs-sub (f name)
+  "The directory name (an io/fs name) of the guest-fs f as a guest-fs of its own, for a mount of that directory alone.
+   Whether it is there is not looked at. It works through f's guest process: closing either closes both. Names lead
+   no further up than the directory, but it is no wall: a program that can write there can reach the machine's other
+   files through symbolic links it makes."
+  (let ((path (io-guest-path f "sub" name)))
+    (%make-guest-fs (guest-fs-machine f) (guest-fs-process f) (guest-fs-waiter f) (guest-fs-exited f) (if (string= path "/") "" path))))
+
 ;;; io/fs names: slash-separated, without a leading slash, from the root ("." is the root).
 
-(defun io-guest-path (op name)
-  "The guest path of an io/fs name; a name that is not one fails as EINVAL, the guest not asked."
-  (handler-case (io-name-path name)
+(defun below-root (f path)
+  "The guest's path of a path from f's root."
+  (let ((root (guest-fs-root f)))
+    (cond ((string= root "") path) ((string= path "/") root) (t (concatenate 'string root path)))))
+
+(defun io-guest-path (f op name)
+  "The guest path of an io/fs name of f; a name that is not one fails as EINVAL, the guest not asked."
+  (handler-case (below-root f (io-name-path name))
     (errno () (fail-path op name :einval))))
 
 (defmacro with-io-name ((name &optional new) &body body)
@@ -1118,11 +1142,13 @@
   (make-file-info :name name
                   :type (case (guest-stat-type st) ((:directory :symlink) (guest-stat-type st)) (t :file))
                   :mode (logand (guest-stat-mode st) #o777) :size (guest-stat-size st)
-                  :mtime (guest-stat-mtime st) :ino (guest-stat-ino st)))
+                  :mtime (guest-stat-mtime st)
+                  ;; Files of different file systems of the guest often have the same number
+                  :ino (if (zerop (guest-stat-ino st)) 0 (p9-inode name (guest-stat-ino st) (guest-stat-dev st)))))
 
 (defun guest-fs-stat (f name)
   "Describe a file, following a symbolic link (a guest-stat)."
-  (let ((p (io-guest-path "stat" name)))
+  (let ((p (io-guest-path f "stat" name)))
     (with-io-name (name)
       (let ((st (process-stat (guest-fs-process f) p)))
         (setf (guest-stat-name st) (base-name name))
@@ -1130,18 +1156,19 @@
 
 (defun guest-fs-lstat (f name)
   "Describe a file, a symbolic link as itself (a guest-stat)."
-  (let ((p (io-guest-path "lstat" name)))
+  (let ((p (io-guest-path f "lstat" name)))
     (with-io-name (name)
       (let ((st (process-lstat (guest-fs-process f) p)))
         (setf (guest-stat-name st) (base-name name))
         st))))
 
 (defmethod fs-stat ((f guest-fs) name)
-  (stat-info (base-name name) (guest-fs-lstat f name)))
+  ;; The root is a directory also when a link leads to it
+  (stat-info (base-name name) (if (string= name ".") (guest-fs-stat f name) (guest-fs-lstat f name))))
 
 (defun guest-fs-read-dir (f name)
   "The entries of a directory, sorted by name, as (name . guest-stat) of each (a symbolic link as itself)."
-  (let ((p (io-guest-path "readdir" name)))
+  (let ((p (io-guest-path f "readdir" name)))
     (with-io-name (name)
       (let ((dir (process-open (guest-fs-process f) p)) (ok nil))
         (unwind-protect
@@ -1158,18 +1185,18 @@
   (mapcar (lambda (e) (stat-info (car e) (cdr e))) (guest-fs-read-dir f name)))
 
 (defmethod fs-open-file ((f guest-fs) name)
-  (let ((p (io-guest-path "open" name)))
+  (let ((p (io-guest-path f "open" name)))
     (with-io-name (name)
       (let ((file (process-open (guest-fs-process f) p)) (ok nil))
         (unwind-protect (prog1 (guest-file-read-all file) (setf ok t))
           (if ok (guest-file-close file) (ignore-errors (guest-file-close file))))))))
 
 (defmethod fs-read-link ((f guest-fs) name)
-  (let ((p (io-guest-path "readlink" name)))
+  (let ((p (io-guest-path f "readlink" name)))
     (with-io-name (name) (process-readlink (guest-fs-process f) p))))
 
 (defmethod fs-write-file ((f guest-fs) name octets perm)
-  (let ((p (io-guest-path "open" name)))
+  (let ((p (io-guest-path f "open" name)))
     (with-io-name (name)
       (let ((file (process-open-file (guest-fs-process f) p (logior +o-wronly+ +o-create+ +o-trunc+) perm))
             (ok nil))
@@ -1178,30 +1205,140 @@
         nil))))
 
 (defmethod fs-mkdir ((f guest-fs) name perm)
-  (let ((p (io-guest-path "mkdir" name)))
+  (let ((p (io-guest-path f "mkdir" name)))
     (with-io-name (name) (process-mkdir (guest-fs-process f) p perm))))
 
 (defmethod fs-remove ((f guest-fs) name)
-  (let ((p (io-guest-path "remove" name)))
+  (let ((p (io-guest-path f "remove" name)))
     (with-io-name (name) (process-remove (guest-fs-process f) p))))
 
 (defmethod fs-rename ((f guest-fs) old new)
-  (let ((from (io-guest-path "rename" old)) (to (io-guest-path "rename" new)))
+  (let ((from (io-guest-path f "rename" old)) (to (io-guest-path f "rename" new)))
     (with-io-name (old new) (process-rename (guest-fs-process f) from to))))
 
 (defmethod fs-symlink ((f guest-fs) target name)
   ;; The target is stored as given: the guest resolves it, from the link's directory or the root.
-  (let ((p (io-guest-path "symlink" name)))
+  (let ((p (io-guest-path f "symlink" name)))
     (with-io-name (target name) (process-symlink (guest-fs-process f) target p))))
 
 (defmethod fs-link ((f guest-fs) old new)
-  (let ((from (io-guest-path "link" old)) (to (io-guest-path "link" new)))
+  (let ((from (io-guest-path f "link" old)) (to (io-guest-path f "link" new)))
     (with-io-name (old new) (process-link (guest-fs-process f) from to))))
 
 (defmethod fs-chmod ((f guest-fs) name mode)
-  (let ((p (io-guest-path "chmod" name)))
+  (let ((p (io-guest-path f "chmod" name)))
     (with-io-name (name) (process-chmod (guest-fs-process f) p mode))))
 
 (defmethod fs-chtimes ((f guest-fs) name atime mtime)
-  (let ((p (io-guest-path "chtimes" name)))
+  (let ((p (io-guest-path f "chtimes" name)))
     (with-io-name (name) (process-chtimes (guest-fs-process f) p atime mtime))))
+
+;;; ---- A guest-fs as another machine's mount ----
+;;;
+;;; The server reads and writes the files in place, as a host-dir's (go-linux goes through its fs-* methods, which
+;;; know whole files only). A failure is a path-error of the guest's errno, or of process-gone: EIO.
+
+(defmethod p9-fs-of ((f guest-fs))
+  (when (or (guest-fs-closed f) (process-gone-p (guest-fs-process f))) (lerror "linux: mount: the other machine's file system is closed"))
+  f)
+
+(defun guest-attr (st)
+  "The p9-attr of a guest-stat. What is no file, directory or link shows as a file, which cannot be opened."
+  (let ((type (case (guest-stat-type st) (:directory :dir) (:symlink :symlink) (t :file))))
+    (make-p9-attr :type type :mode (logand (guest-stat-mode st) #o777) :size (if (eq type :dir) 0 (max 0 (guest-stat-size st)))
+                  :nlink (guest-stat-nlink st) :ino (guest-stat-ino st) :dev (guest-stat-dev st)
+                  :atime (ns-of (guest-stat-atime st)) :mtime (ns-of (guest-stat-mtime st)) :ctime (ns-of (guest-stat-ctime st)))))
+
+(defun fs-path-stat (f path)
+  (let ((p (guest-fs-process f)) (name (below-root f path)))
+    (if (string= path "/") (process-stat p name) (process-lstat p name))))
+
+(defun check-regular (st)
+  (case (guest-stat-type st) (:file) (:directory (p9-fail :eisdir)) (:symlink (p9-fail :eloop)) (t (p9-fail :eperm))))
+
+(defun open-regular (f path flags)
+  "Open the regular file at path. What is there is looked at first, as opening a FIFO has effects, and again once it is open."
+  (check-regular (fs-path-stat f path))
+  (let ((file (process-open-file (guest-fs-process f) (below-root f path) (logior flags +o-nofollow+ +o-nonblock+))))
+    (handler-case (progn (check-regular (guest-file-stat file)) file)
+      (error (e) (ignore-errors (guest-file-close file)) (error e)))))
+
+(defun open-directory (f path)
+  (process-open-file (guest-fs-process f) (below-root f path)
+                     (logior +o-rdonly+ +o-directory+ (if (string= path "/") 0 +o-nofollow+))))
+
+(defun set-perm (f path type perm)
+  "Set the permission bits of what is at path, of this type: through a descriptor, as a name could have become a link."
+  (let ((file (if (eq type :directory) (open-directory f path) (open-regular f path +o-rdonly+))))
+    (unwind-protect (guest-file-chmod file (logand perm #o777)) (ignore-errors (guest-file-close file)))))
+
+(defmethod p9-stat ((f guest-fs) path) (guest-attr (fs-path-stat f path)))
+
+(defmethod p9-read-dir ((f guest-fs) path)
+  (let ((dir (open-directory f path)))
+    (unwind-protect
+         (sort (loop for e in (guest-file-read-dir dir)
+                     for name = (dir-entry-name e)
+                     ;; A name that is not UTF-8 is left out, and one that went away since
+                     for attr = (and (equalp (utf8 name) (dir-entry-raw e))
+                                     (handler-case (guest-attr (dir-entry-info e))
+                                       (path-error (c) (if (typep (linux-error-cause c) 'errno) nil (error c)))))
+                     when attr collect (make-p9-dirent :name name :type (pa-type attr) :ino (pa-ino attr) :dev (pa-dev attr)))
+               #'string< :key #'pd-name)
+      (ignore-errors (guest-file-close dir)))))
+
+(defmethod p9-open ((f guest-fs) path read write truncate append)
+  (declare (ignore append))           ; the mounting guest's business: its kernel places each write at the end
+  (let ((file (open-regular f path (cond ((and read write) +o-rdwr+) (write +o-wronly+) (t +o-rdonly+)))))
+    (handler-case (progn (when truncate (guest-file-truncate file 0)) file)
+      (error (e) (ignore-errors (guest-file-close file)) (error e)))))
+
+;; The mounting guest has applied its umask: the process's own must take nothing more away
+
+(defmethod p9-create ((f guest-fs) path perm)
+  (let* ((perm (logand perm #o777))
+         (file (process-open-file (guest-fs-process f) (below-root f path) (logior +o-rdwr+ +o-create+ +o-excl+) perm)))
+    (handler-case (progn (guest-file-chmod file perm) file)
+      (error (e) (ignore-errors (guest-file-close file)) (error e)))))
+
+(defmethod p9-mkdir ((f guest-fs) path perm)
+  (process-mkdir (guest-fs-process f) (below-root f path) (logand perm #o777))
+  (set-perm f path :directory perm)
+  nil)
+
+(defmethod p9-symlink ((f guest-fs) path target) (process-symlink (guest-fs-process f) target (below-root f path)))
+
+(defmethod p9-readlink ((f guest-fs) path)
+  (multiple-value-bind (vec start end) (dec-rest (on-path (guest-fs-process f) (below-root f path) +hp-readlinkat+ "readlink" (from-dir)))
+    (handler-case (sb-ext:octets-to-string vec :external-format '(:utf-8 :replacement nil) :start start :end end)
+      (error () (p9-fail :eilseq)))))
+
+(defmethod p9-remove ((f guest-fs) path dir)
+  (let ((p (guest-fs-process f)) (name (below-root f path)))
+    (if dir (process-rmdir p name) (process-unlink p name))))
+
+(defmethod p9-rename ((f guest-fs) from to) (process-rename (guest-fs-process f) (below-root f from) (below-root f to)))
+(defmethod p9-link ((f guest-fs) target path) (process-link (guest-fs-process f) (below-root f target) (below-root f path)))
+
+(defmethod p9-setattr ((f guest-fs) path change)
+  (let ((p (guest-fs-process f)) (name (below-root f path)) (type (guest-stat-type (fs-path-stat f path))))
+    (flet ((seconds (ns) (and ns (/ ns 1000000000))))
+      (when (ps-size change)
+        (when (eq type :symlink) (p9-fail :einval))
+        (let ((file (open-regular f path +o-wronly+)))
+          (unwind-protect (guest-file-truncate file (ps-size change)) (ignore-errors (guest-file-close file)))))
+      ;; A link has no mode of its own on Linux, and its target is not this request's to change
+      (when (and (ps-mode change) (not (eq type :symlink))) (set-perm f path type (ps-mode change)))
+      (when (or (ps-atime change) (ps-mtime change))
+        (funcall (if (string= path "/") #'process-chtimes #'process-lchtimes) p name (seconds (ps-atime change)) (seconds (ps-mtime change))))))
+  nil)
+
+;; The guest's end has no request for it
+(defmethod p9-statfs ((f guest-fs)) (make-p9-statfs))
+
+(defmethod pf-read-at ((f guest-file) buf start end offset) (guest-file-read-at f buf offset :start start :end end))
+(defmethod pf-write-at ((f guest-file) buf start end offset) (guest-file-write-at f buf offset :start start :end end))
+(defmethod pf-stat ((f guest-file)) (guest-attr (guest-file-stat f)))
+(defmethod pf-truncate ((f guest-file) size) (guest-file-truncate f size))
+(defmethod pf-sync ((f guest-file)) (guest-file-sync f))
+(defmethod pf-close ((f guest-file)) (guest-file-close f))
