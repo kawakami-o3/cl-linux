@@ -441,7 +441,10 @@
 
 ;;; ---- image_test.go: TestProgramOnATerminal (the base system) ----
 
-(defun wait-for (buf text limit)
+(defun wait-for (seconds test)
+  (loop repeat (* 100 seconds) do (let ((v (funcall test))) (when v (return v))) (sleep 0.01)))
+
+(defun wait-for-text (buf text limit)
   (loop with deadline = (+ (now-seconds) limit)
         while (< (now-seconds) deadline)
         do (when (search text (obuf-string buf)) (return t))
@@ -467,7 +470,7 @@
                ;; As go-linux's typeLine, the first line the screen does not show ends the test: the shell is
                ;; then out of step with what follows.
                (bpipe-write keys (utf8 line))
-               (check (format nil "after ~s the terminal shows ~s" line until) (wait-for screen until 10))
+               (check (format nil "after ~s the terminal shows ~s" line until) (wait-for-text screen until 10))
                (unless (search until (obuf-string screen))
                  (cmd-signal shell +sigkill+)
                  (error "the terminal shows ~s" (obuf-string screen)))))
@@ -2050,14 +2053,47 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                (> (getf stats :native) (* 50 (getf stats :kwemu))))
         (check "none of its machine code was refused" (= 0 (getf stats :refused)))))
     (with-test-machine (m :jit nil)
-      (check "the machine after it has the kernel's interpreter again" (null *direct-saved*)))))
+      (check "the machine after it has the kernel's interpreter again"
+             (and (string= (output m "echo ok") (nl "ok")) (null (ks-direct (machine-state m))) (null (getf (machine-jit-stats m) :native)))))))
+
+#+(and arm64 darwin)
+(deftest test-machines-with-each-jit-in-turn "direct"
+  (let ((areas nil))
+    (flet ((ran (jit)
+             (let (closed)
+               (with-test-machine (m :jit jit)
+                 (check (format nil ":jit ~(~s~): it works" jit) (string= (output m "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i") (nl "3000")))
+                 (setf closed m)
+                 (when (eq jit :direct) (check "it has the areas" (null *spare-direct-areas*))))
+               (let ((stats (machine-jit-stats closed)))
+                 (check "in its own way, as is told once it is closed"
+                        (ecase jit
+                          (:direct (and (plusp (getf stats :native)) (listp (ks-direct (machine-state closed)))))
+                          ((t) (and (plusp (getf stats :requests)) (null (getf stats :native))))
+                          ((nil) (and (eql 0 (getf stats :requests)) (null (getf stats :native)))))))
+               (cond ((null areas) (setf areas (copy-list *spare-direct-areas*)) (check "its areas are free then" (= 1 (length areas))))
+                     (t (check "the same areas are free" (equal areas *spare-direct-areas*)))))))
+      (mapc #'ran '(:direct nil :direct t :direct))
+      ;; As when compile-kernel or another cache loads the functions
+      (loop for (name fn) in *direct-saved* do (setf (fdefinition name) fn))
+      (ran :direct)
+      (flet ((fails (name)
+               (sb-int:encapsulate name 'test (lambda (f &rest args) (declare (ignore f args)) (error "made up")))
+               (unwind-protect (check (format nil "~(~a~) fails: no machine, and the areas are free" name)
+                                      (and (typep (failure (boot-machine :jit :direct)) 'error) (equal areas *spare-direct-areas*)))
+                 (sb-int:unencapsulate name 'test))))
+        (mapc #'fails '(install-stubs-code host-isa start-machine)))
+      (ran :direct))))
 
 ;; The kernel's own parameter for it, which turns an instruction off while it boots
 #+(and arm64 darwin)
 (deftest test-direct-translates-what-the-kernel-turned-on "direct"
   (flet ((features (m) (uiop:split-string (string-trim '(#\Newline) (machine-run m '("sh" "-c" "grep -m1 Features /proc/cpuinfo") :output :string)) :separator " "))
          (isa (m) (getf (machine-jit-stats m) :isa)))
+    ;; The second: to look for them it runs the kernel's functions with ours in the places of some
+    (with-test-machine (m :jit :direct) (output m "true"))
     (with-test-machine (m :jit :direct)
+      (check "the monitor was found" (getf (machine-jit-stats m) :monitor))
       (check "AES, CRC32 and atomics are there" (subsetp '("aes" "crc32" "atomics") (features m) :test #'string=))
       (check "and translated" (and (logbitp +isa-aes+ (isa m)) (logbitp +isa-crc32+ (isa m)) (logbitp +isa-lse+ (isa m)))))
     (sb-int:encapsulate 'custom-bytes 'without-aes
@@ -2127,8 +2163,57 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     ;; The next collection is due after less than the difference
     (sb-sys:without-gcing
       (setf (sb-alien:extern-alien "auto_gc_trigger" sb-alien:unsigned-long) 1000)
-      (stop-jit))
-    (check "as it was" (= before (sb-ext:bytes-consed-between-gcs)))))
+      (with-state ((new-kernel-state)) (stop-jit)))
+    (check "as it was" (= before (sb-ext:bytes-consed-between-gcs)))
+    (let ((a (new-kernel-state)) (b (new-kernel-state)))
+      (dolist (k (list a b)) (with-state (k) (setf *jit* t) (start-jit)))
+      (check "raised while machines have a JIT" (< before (sb-ext:bytes-consed-between-gcs)))
+      (with-state (a) (stop-jit) (stop-jit))
+      (check "one of two ended: still" (< before (sb-ext:bytes-consed-between-gcs)))
+      (with-state (b) (stop-jit))
+      (check "both: as it was" (= before (sb-ext:bytes-consed-between-gcs))))))
+
+(deftest test-jit-jobs-are-of-their-machine "jit"
+  (flet ((state ()
+           (let ((k (new-kernel-state)))
+             (with-state (k)
+               (setf cl-linux.kernel::**table** (make-array 2000 :initial-element 'none) *jit-open* t
+                     (gethash 1999 *jit-slots*) (make-jit-slot :stub 'stub :gen 1)))
+             k))
+         (held (k) (with-state (k) (svref cl-linux.kernel::**table** 1999)))
+         (queued (k) (with-state (k) (getf (jit-stats) :pending))))
+    (let* ((a (state)) (b (state)) (form (jit-module-form (wasm-module '(#x20 1)))) (going (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore)))
+      (flet ((job (k) (make-jit-job form "test" 1999 1 k)))
+        ;; With the lock, so that no thread takes them meanwhile; what is called here has another to take
+        (sb-thread:with-mutex (*jit-lock*)
+          (dolist (k (list a b a)) (vector-push-extend (job k) *jit-queue*))
+          (let ((*jit-lock* (sb-thread:make-mutex)))
+            (check "each counts its own" (equal '(2 1) (list (queued a) (queued b))))
+            (with-state (a) (stop-jit))
+            (check "one that ends takes its own away" (equal '(0 1) (list (queued a) (queued b))))
+            (with-state (b) (stop-jit)))))
+      ;; One is being compiled when its machine ends, with another's of the same slot
+      (let ((a (state)) (b (state)))
+        (sb-int:encapsulate 'jit-compile-job 'test
+                            (lambda (f form key) (declare (ignore f form key)) (sb-thread:signal-semaphore going) (sb-thread:wait-on-semaphore go-on :timeout 20) 'compiled))
+        (unwind-protect
+             (progn
+               (sb-thread:with-mutex (*jit-lock*)
+                 (vector-push-extend (make-jit-job form "test-a" 1999 1 a) *jit-queue*)
+                 (ensure-jit-workers)
+                 (sb-thread:condition-broadcast *jit-ready*))
+               (check "it is compiled" (sb-thread:wait-on-semaphore going :timeout 20))
+               (with-state (a) (stop-jit))
+               (sb-thread:with-mutex (*jit-lock*)
+                 (vector-push-extend (make-jit-job form "test-b" 1999 1 b) *jit-queue*)
+                 (sb-thread:condition-broadcast *jit-ready*))
+               (sb-thread:signal-semaphore go-on 2)
+               (check "the other's goes into its table" (wait-for 20 (lambda () (eq 'compiled (held b)))))
+               (check "and nothing into that of the one that ended"
+                      (and (wait-for 20 (lambda () (plusp (with-state (a) (getf (jit-stats) :stale))))) (eq 'none (held a)))))
+          (sb-int:unencapsulate 'jit-compile-job 'test)
+          (with-state (b) (stop-jit))
+          (sb-thread:with-mutex (*jit-lock*) (remhash "test-a" *jit-memo*) (remhash "test-b" *jit-memo*)))))))
 
 (deftest test-jit-takes-only-modules-of-its-form "jit"
   (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
@@ -2407,8 +2492,6 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (defvar *asked* nil "The names a test's resolver was asked for, on threads of the pool")
 (defvar *asked-lock* (sb-thread:make-mutex))
 (defun network-threads () (count "network" (sb-thread:list-all-threads) :key #'sb-thread:thread-name :test #'equal))
-(defun wait-for (seconds test)
-  (loop repeat (* 100 seconds) do (let ((v (funcall test))) (when v (return v))) (sleep 0.01)))
 
 (deftest test-guest-looks-names-up "net"
   (let* ((asked nil) (state nil)
@@ -2657,7 +2740,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     (cmd-start cat) (bpipe-write in (utf8 "for the old one"))
     (failure (machine-exec old '("sh" "-c" "poweroff -f") :timeout 60))
     (check "it stops by itself" (wait-for 30 (lambda () (machine-stopped-p old))))
-    (let ((how (machine-result old)))
+    (let ((how (machine-result old)) (requests (getf (machine-jit-stats old) :requests)))
       (with-test-machine (m :jit t)
         (output m "true")
         (let ((sessions (ks-sessions (machine-state m))))
@@ -2675,7 +2758,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
               (setf (net-count net) 0)
               (net-deliver net (list (make-octets 14))))
             (check "a frame for it does not interrupt the next one" (not (member (machine-state m) raised))))
-          (check "it is not the one whose JIT is counted" (typep (failure (machine-jit-stats old)) 'linux-error))
+          (check "its JIT is counted for itself" (and (eql requests (getf (machine-jit-stats old) :requests)) (null (ks-jit-open (machine-state old)))))
           (check "how it ended is still told" (equal how (machine-result old)))
           (check "and that it has" (search "stopped" (princ-to-string old)))
           (machine-close old)
@@ -2867,7 +2950,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (deftest test-snapshot-of-another-process "snapshot"
   (with-saved (s m () (machine-snapshot m))
     ;; What starting a saved core does; that a save that failed does not
-    (check "a failed save leaves it alone" (progn (mapc #'funcall (remove 'forget-direct-areas sb-ext:*save-hooks*)) (area-usable-p (snapshot-area s))))
+    (check "a failed save leaves it alone" (progn (mapc #'funcall sb-ext:*save-hooks*) (area-usable-p (snapshot-area s))))
     (let ((*areas-process* *areas-process*))
       (forget-areas)
       (check "is refused" (search "another process" (princ-to-string (failure (restore-test-machine s)))))
@@ -4032,7 +4115,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 
 ;; This thread and those of the pool never had one: whoever asks for it there took it for a machine's (state-test.lisp)
 (check "nothing was written to the state that is nobody's"
-       (nobodys-state-untouched-p))
+       (and (nobodys-state-untouched-p) (nobodys-direct-state-untouched-p)))
 
 (format t "~&linux: ~d/~d passed~%" (- *checks* *fails*) *checks*)
 (finish-output)

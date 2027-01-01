@@ -5,8 +5,11 @@
 ;;;; Only on macOS on arm64. No block's machine code runs before verify-block (verify.lisp) has checked it.
 (in-package :cl-linux)
 
-(defvar *direct* nil "Whether the machine being started runs the guest's code this way (new-machine's :jit :direct)")
-(defvar *direct-saved* nil "The kernel's functions replaced for the current boot: (symbol function ours)")
+(defvar *direct-saved* '() "The kernel's functions that have ours in their place: (symbol function ours)")
+(defvar *spare-direct-areas* '() "Areas that no machine uses: (bytes code state). With *machine-lock* held, as *spare-memory*")
+;; Those of the process that saved a core are not this one's
+(defun forget-direct-areas () (setf *spare-direct-areas* '()))
+(pushnew 'forget-direct-areas sb-ext:*init-hooks*)
 (defparameter *direct-code-bytes* (* 64 1024 1024) "The code area. Full, it is emptied and filled anew")
 
 (defparameter *direct-links* +max-links+ "Slots for links. Taken, all starts over too")
@@ -40,8 +43,6 @@
 (defconstant +need-write+ #b11010100)
 (defconstant +need-exec+ #b01011000)
 
-(deftype index () '(unsigned-byte 40))
-
 (defstruct (code-block (:conc-name cb-) (:constructor make-code-block (pc n skip code next)))
   (pc 0 :type u64)
   (n 0 :type fixnum)                    ; instructions; 0: the first is kwemu's
@@ -54,44 +55,8 @@
   (copy (make-array 512 :element-type 'u64) :type (simple-array u64 (512))) ; what they were translated from
   (checked 0 :type fixnum))             ; the count of flushes the page was last compared at
 
-(declaim (type sb-sys:system-area-pointer **st** **code**)
-         (type u64 **link-near** **link-far**) (type fixnum **flushes** **code-pos** **stubs-end** **entry**)
-         (type simple-vector **pages**) (type (simple-array (unsigned-byte 8) (*)) **entries**)
-         (type (simple-array bit (65536)) **cached**) (type (simple-array u64 (*)) **stats**)
-         (type (simple-array fixnum (1024)) **fetch-vpn** **fetch-lin** **fetch-flushes**)
-         (type (simple-array fixnum (128)) **filled**) (type fixnum **nfilled** **npages**)
-         (type index **ram**))
-(sb-ext:defglobal **st** (sb-sys:int-sap 0))    ; the state translated code runs on (x25)
-(sb-ext:defglobal **code** (sb-sys:int-sap 0))  ; the code area
-(sb-ext:defglobal **code-pos** 0)       ; the first free word
-(sb-ext:defglobal **stubs-end** 0)
-(sb-ext:defglobal **entry** 0)          ; the host address of emit-entry's code
-(sb-ext:defglobal **link-near** 0)      ; host addresses of what a link's slot holds at first, to its own page or another
-(sb-ext:defglobal **link-far** 0)
-(sb-ext:defglobal **ram** 0)
-(sb-ext:defglobal **flushes** 0)        ; counts the kernel's TLB flushes
-(sb-ext:defglobal **pages** (vector))   ; guest page -> its code-page or nil
-(sb-ext:defglobal **npages** 0)         ; those that are not nil
-(sb-ext:defglobal **entries** (make-array 8192 :element-type '(unsigned-byte 8))) ; cold entries, by a hash of the pc
-(sb-ext:defglobal **cached** (make-array 65536 :element-type 'bit)) ; virtual pages (hashed) in the jump cache
-(sb-ext:defglobal **fetch-vpn** (make-array 1024 :element-type 'fixnum)) ; walks for code, since the last flush
-(sb-ext:defglobal **fetch-lin** (make-array 1024 :element-type 'fixnum))
-(sb-ext:defglobal **fetch-flushes** (make-array 1024 :element-type 'fixnum :initial-element -1))
-(sb-ext:defglobal **filled** (make-array 128 :element-type 'fixnum)) ; TLB sets filled since the last flush of all
-(sb-ext:defglobal **nfilled** 0)        ; 129: more than there is room for
-(sb-ext:defglobal **resv-off** 0)       ; the exclusive monitor's address in struct kw_cpu, and its size (find-monitor)
-(sb-ext:defglobal **resv-size-off** 0)
-(declaim (type index **resv-off** **resv-size-off**))
-(sb-ext:defglobal **isa-off** nil)      ; where struct kw_cpu says which optional instructions kwemu runs, or nil (find-isa)
-(sb-ext:defglobal **host-isa** 0)       ; those the host has, of the ones that are translated
-(declaim (type (or null index) **isa-off**) (type (unsigned-byte 16) **host-isa**))
-(sb-ext:defglobal **kwemu** nil)        ; the kernel's own kw_run
+(sb-ext:defglobal **kwemu** nil)        ; the kernel's own kw_run: the same for all machines
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defparameter *direct-stat-names*
-    '(:native :kwemu :kwemu-calls :blocks :refused :lookups :misses :flushes :dropped :resets)))
-(sb-ext:defglobal **stats** (make-array 10 :element-type 'u64))
-(sb-ext:defglobal **refused** nil)      ; the last block verify-block refused: (pc word reason)
 (defmacro count-direct (name &optional (n 1))
   `(let ((i ,(position name *direct-stat-names*)))
      (setf (aref **stats** i) (u64 (+ (aref **stats** i) ,n)))))
@@ -105,15 +70,13 @@
 ;;; ---- The code area ----
 
 (defconstant +host-page+ 16384)
-(declaim (type (simple-array (unsigned-byte 32) (8192)) **w32**))
-(sb-ext:defglobal **w32** (make-array 8192 :element-type '(unsigned-byte 32))) ; **w** as it goes to the code area
 
 (defun map-code-area (bytes)
   "Memory a thread may either write or run, as it says itself; at first it runs it."
   (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write sb-posix:prot-exec)
                  (logior sb-posix:map-private sb-posix:map-anon #x800) -1 0)) ; MAP_JIT
 
-(defun install-code (n)
+(defun/d install-code (n)
   "Copy the first n words of **w** to the code area's free end."
   (declare (type (integer 0 8192) n))
   #+(and arm64 darwin)
@@ -136,7 +99,7 @@
   #-(and arm64 darwin)
   (error "a64: ~d words for another host" n))
 
-(defun install-stubs-code ()
+(defun/d install-stubs-code ()
   (setf **code-pos** 0)
   (flet ((stub (fn)
            (setf **pos** 0 **at** **code-pos**)
@@ -152,14 +115,14 @@
 
 ;;; ---- The caches of translated code: the TLB and the jump cache ----
 
-(defun clear-set (i)
+(defun/d clear-set (i)
   "The pages go to 0, so that an access the processor starts past a check it mispredicted reads nothing."
   (declare (type (unsigned-byte 10) i))
   (let ((off (+ +tlb+ (* 64 i))))
     (loop for o of-type fixnum from off below (+ off 64) by 16
           do (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0))))
 
-(defun new-epoch ()
+(defun/d new-epoch ()
   "Empty the jump cache: no entry of an older epoch matches. After 2^16 the tags would come round. The links made
    through it to other pages go too."
   (dotimes (i (the (integer 0 #.(ash 1 +linked-bits+)) (st64 +misc-linked+)))
@@ -169,11 +132,11 @@
     (setf (st64 +misc-epoch+) e)
     (when (= e 0) (clear-jump)))
   (fill **cached** 0))
-(defun clear-jump ()
+(defun/d clear-jump ()
   (loop for o of-type fixnum from +jump+ below (+ +jump+ (ash 16 +jump-bits+)) by 16
         do (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0)))
 
-(defun flush-all ()
+(defun/d flush-all ()
   "After kw_set_pgd and kw_flush_tlb_all"
   (count-direct :flushes)
   (if (> **nfilled** 128)
@@ -183,7 +146,7 @@
   (new-epoch)
   (incf **flushes**))
 
-(defun flush-range (start end)
+(defun/d flush-range (start end)
   "After kw_flush_tlb_range. Its pages' code is looked up again before it runs, and compared: a page unmapped here may be
    freed, filled anew by the kernel and mapped at a fault, with no flush."
   (declare (type u64 start end))
@@ -200,7 +163,7 @@
             (when code (new-epoch))
             (incf **flushes**))))))
 
-(defun set-tlb (vpn page write)
+(defun/d set-tlb (vpn page write)
   "The first way of the set; what was there moves to the second."
   (declare (type (unsigned-byte 52) vpn) (type u64 page))
   (let* ((i (logand vpn 1023)) (o (+ +tlb+ (* 64 i) (if write 16 0))))
@@ -211,14 +174,14 @@
         (setf (st64 (+ o 32)) old (st64 (+ o 40)) (st64 (+ o 8)))))
     (setf (st64 o) vpn (st64 (+ o 8)) page)))
 
-(defun protect-page (lin)
+(defun/d protect-page (lin)
   "The page now has translations: every store into it must come to Lisp, at whatever address it is mapped."
   (declare (type index lin))
   (let ((host (+ (mem-base) lin)))
     (loop for o of-type fixnum from (+ +tlb+ 16) below +jump+ by 32
           do (when (= (st64 (+ o 8)) host) (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0)))))
 
-(defun cache-block (b)
+(defun/d cache-block (b)
   "Let dispatch find a block with code. A tag is there only while its address is: a link made from an entry half written
    could stay."
   (let* ((pc (cb-pc b)) (i (jump-index pc)) (epoch (st64 +misc-epoch+)) (tag (logxor pc epoch))
@@ -261,7 +224,7 @@
                             (let ((lin (+ base page)))
                               (return (if (<= lin (- ram +page+)) lin nil)))))))))))
 
-(defun fetch-page (cpu pc)
+(defun/d fetch-page (cpu pc)
   "The page of the code at pc. Walks are kept until a flush, but not those that found nothing: a page is mapped at
    its fault with no flush."
   (declare (type u64 pc))
@@ -282,7 +245,7 @@
 
 (defun page-at (lin) (declare (type index lin)) (svref **pages** (ash lin -12)))
 
-(defun drop-page (lin)
+(defun/d drop-page (lin)
   "Forget the translations of a page, the ways to them first."
   (declare (type index lin))
   (count-direct :dropped)
@@ -295,7 +258,7 @@
   (let ((copy (cp-copy p)))
     (dotimes (i 512 t) (unless (= (aref copy i) (r64 (+ lin (* 8 i)))) (return nil)))))
 
-(defun current-page (lin)
+(defun/d current-page (lin)
   "The page's record, if it has translations and holds what they were made from. Compared once after each flush. Dispatch
    gets back only the block that is looked up: all of a page's would push out of the jump cache many that are in use."
   (let ((p (page-at lin)))
@@ -304,7 +267,7 @@
           ((not (same-as-translated-p p lin)) (drop-page lin) nil)
           (t (setf (cp-checked p) **flushes**) p))))
 
-(defun lookup-block (cpu pc)
+(defun/d lookup-block (cpu pc)
   "The block at pc, translated when it is wanted often enough; nil: kwemu runs what is there, or faults."
   (declare (type index cpu) (type u64 pc))
   (let ((lin (and (zerop (logand pc 3)) (fetch-page cpu pc))))
@@ -320,10 +283,10 @@
                nil)
               (t (make-block lin pc)))))))
 
-(defun make-block (lin pc)
+(defun/d make-block (lin pc)
   (declare (type index lin) (type u64 pc))
   ;; A block of 64 instructions takes less than the 8192 words of **w**
-  (when (or (> (* 4 (+ **code-pos** 8192)) *direct-code-bytes*) (>= **npages** +max-pages+)
+  (when (or (> (* 4 (+ **code-pos** 8192)) **code-bytes**) (>= **npages** +max-pages+)
             (> (+ **nlinks** +max-block+ 1) *direct-links*))
     (reset-code))
   ;; The kernel may have written into the page since the copy was taken (more code read into it), with no flush. All of
@@ -351,7 +314,7 @@
         (when (plusp n) (cache-block b))
         b))))
 
-(defun checked-block (pc n)
+(defun/d checked-block (pc n)
   "n, the instructions of the block just translated, or 0 if its machine code may not run: kwemu gets the block then.
    Never seen but in tests: it is a fault of the translator."
   (declare (type u64 pc) (type fixnum n))
@@ -359,7 +322,7 @@
     (cond (why (count-direct :refused) (setf **refused** (cons pc why)) 0)
           (t n))))
 
-(defun take-links (pc)
+(defun/d take-links (pc)
   "Give the links of the block just translated their slots, not linked yet."
   (declare (type u64 pc))
   (dolist (to (reverse (the list **links**)))
@@ -369,7 +332,7 @@
             (st64 slot) (if (same-page-p to pc) **link-near** **link-far**))
       (incf **nlinks**))))
 
-(defun kwemu-stretch (pc count word)
+(defun/d kwemu-stretch (pc count word)
   "How many instructions from pc on kwemu runs at once: those without a translation, up to one that may store. One that
    may store runs alone: it may change the next."
   (declare (type function word))
@@ -380,7 +343,7 @@
            (when (or (may-store-p w) (emit-insn w)) (return k))
         finally (return k)))
 
-(defun reset-code ()
+(defun/d reset-code ()
   "The code area is full: start over. It is taken for free last, when nothing leads to what is there."
   (count-direct :resets)
   (clear-jump)
@@ -393,7 +356,7 @@
 
 (defun ic-ivau-p (w) (is w #xffffffe0 #xd50b7520))
 
-(defun store-range (w)
+(defun/d store-range (w)
   "The first address the instruction may write and the one past the last, from the guest's registers; nil if it writes
    nothing."
   (declare (type word w))
@@ -448,13 +411,13 @@
 
 ;;; ---- kw_run ----
 
-(defun load-regs (regs)
+(defun/d load-regs (regs)
   (declare (type index regs))
   (dotimes (g 32) (setf (guest-reg g) (r64 (+ regs (* 8 g)))))
   (setf (st64 +misc-nzcv+) (r32 (+ regs +regs-nzcv+))
         (st64 +misc-tpidr+) (r64 (+ regs +regs-tpidr+)))
   (r64 (+ regs +regs-pc+)))
-(defun store-regs (regs pc)
+(defun/d store-regs (regs pc)
   (declare (type index regs) (type u64 pc) (optimize speed))
   (dotimes (g 32) (setf (r64 (+ regs (* 8 g))) (guest-reg g)))
   (setf (r32 (+ regs +regs-nzcv+)) (logand (st64 +misc-nzcv+) #xf0000000)
@@ -469,7 +432,7 @@
         (r32 (+ cpu 44)) 0 (r64 (+ cpu 48)) 0 (r64 (+ cpu 56)) 0)
   kind)
 
-(defun direct-run (cpu regs)
+(defun/d direct-run (cpu regs)
   "kw_run(cpu, regs): run guest code from regs until an event, and answer its kind."
   ;; An interrupt's function may leave translated code by a throw, past its way out: the guest's FPCR would stay
   (let ((modes (sb-vm:floating-point-modes)))
@@ -479,7 +442,7 @@
           (setf (sb-vm:floating-point-modes) modes
                 (st64 +misc-fp+) 0))))))
 
-(defun run-guest (cpu regs)
+(defun/d run-guest (cpu regs)
   (let ((cpu (u64 cpu)) (regs (u64 regs)) (left 0) (pc 0) (last-miss +no-tag+))
     (declare (type u64 left pc last-miss))
     (unless (and (<= cpu (- **ram** +cpu-size+)) (zerop (logand cpu 7))
@@ -641,7 +604,7 @@
           (restore saved-scratch scratch)
           (setf (cl-linux.kernel::kernel-globals) globals))))))
 
-(defun find-monitor (cpu end regs code va data run)
+(defun/d find-monitor (cpu end regs code va data run)
   "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
    different addresses and sizes there, and look for the words that follow them. True if each was found, in one place
    only, and is all that an exclusive store goes by (with several CPUs it also goes by the value that was loaded).
@@ -727,59 +690,97 @@
             sum (ash 1 bit))))
 
 (defun stop-direct ()
-  "Give the kernel its own functions back."
+  "Give the kernel its own functions back. Not while a machine runs that needs ours."
   ;; Only where ours still is: another kernel may have been loaded since, with functions of its own by these names
   (loop for (name fn ours) in *direct-saved* do (when (eq (fdefinition name) ours) (setf (fdefinition name) fn)))
-  (setf *direct-saved* nil))
+  (setf *direct-saved* '()))
 
 (defun kernel-function-index (name)
   (or (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i)
       (error 'linux-error :message (format nil "linux: :jit :direct: the kernel has no ~a" name))))
 
+(defun take-direct-areas ()
+  "The present state gets an area for code and one that translated code runs on: a machine's before it, or new ones. Interrupts are
+   off, or the areas would be nobody's."
+  (let ((bytes *direct-code-bytes*) (state-bytes (+ +host-page+ +state-end+)))
+    ;; The size was changed since
+    (loop for (size code state) in *spare-direct-areas*
+          unless (= size bytes) do (sb-posix:munmap code size) (sb-posix:munmap (sb-sys:sap+ state (- +host-page+)) state-bytes))
+    (setf *spare-direct-areas* (remove bytes *spare-direct-areas* :key #'first :test #'/=))
+    (setf **areas** (or (pop *spare-direct-areas*)
+                        (let ((state (sb-posix:mmap nil state-bytes (logior sb-posix:prot-read sb-posix:prot-write)
+                                                    (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
+                          (list bytes
+                                (handler-bind ((error (lambda (e) (declare (ignore e)) (sb-posix:munmap state state-bytes))))
+                                  (map-code-area bytes))
+                                (sb-sys:sap+ state +host-page+)))))
+    (setf **code-bytes** bytes **code** (second **areas**) **st** (third **areas**))))
+
 (defun start-direct ()
   "Once the boot's memory and functions are there."
-  (stop-direct)
   (when *direct*
     #-(and arm64 darwin) (error 'linux-error :message "linux: :jit :direct needs macOS on arm64")
-    (let ((functions (loop for (name . wrap) in (direct-hooks) collect (cons (kernel-function-index name) wrap))))
-      (let ((map (lambda (bytes) (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write)
-                                                (logior sb-posix:map-private sb-posix:map-anon) -1 0)))
-            (state-bytes (+ +host-page+ +state-end+)))
-        ;; The areas are the process's: a saved core has none (forget-direct-areas)
-        (when (= 0 (sb-sys:sap-int **code**))
-          (let ((state (funcall map state-bytes)))
-            (setf **code** (map-code-area *direct-code-bytes*)
-                  **st** (sb-sys:sap+ state +host-page+)))))
+    (let ((*d* (make-direct-state)))
+      (replace-kernel-functions)
+      (sb-sys:without-interrupts        ; or the areas would be nobody's (release-direct)
+        (take-direct-areas)
+        (setf *direct* *d*))
       (install-stubs-code)
       (setf **ram** *ram-bytes* **pages** (make-array (ceiling *ram-bytes* +page+) :initial-element nil)
-            **npages** 0 **nlinks** 0 (st64 +misc-linked+) 0
-            **nfilled** 129 (st64 +misc-epoch+) 0 (st64 +misc-fp+) 0 (st64 +misc-zero+) 0)
-      (fill **entries** 0)
-      (fill **stats** 0)
+            (st64 +misc-linked+) 0 (st64 +misc-epoch+) 0 (st64 +misc-fp+) 0 (st64 +misc-zero+) 0)
       (clear-jump)
       (flush-all)
-      (setf **isa** 0 **host-isa** (host-isa))
-      (probe-kwemu (lambda () (loop for name in '("kw_cpu_setup" "kw_set_pgd" "kw_run")
-                                    collect (ensure-compiled (kernel-function-index name)))))
-      ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
-      (loop for (i . wrap) in functions
-            do (let* ((fn (ensure-compiled i)) (name (func-name i)) (ours (funcall wrap fn)))
-                 (push (list name fn ours) *direct-saved*)
-                 (setf (fdefinition name) ours))))))
+      (fill **stats** 0)
+      (setf **host-isa** (host-isa))
+      (probe-kwemu (lambda () (mapcar #'kernel-own-function '("kw_cpu_setup" "kw_set_pgd" "kw_run")))))))
+
+(defun forget-direct-areas-of-state ()
+  (when (typep *direct* 'direct-state) (let ((*d* *direct*)) (setf **areas** nil))))
+
+(defun release-direct ()
+  "The machine has ended: its areas are for the next one. Its counts stay."
+  (when (typep *direct* 'direct-state)
+    (let ((*d* *direct*))
+      (setf *direct* (direct-stats *d*))
+      (when **areas** (push **areas** *spare-direct-areas*)))))
+
+;;; ---- The kernel's functions that are replaced ----
+
+(defun kernel-own-function (name)
+  "The kernel's function, not what is in its place."
+  (let* ((i (kernel-function-index name)) (fn (ensure-compiled i)) (saved (assoc (func-name i) *direct-saved*)))
+    (if (and saved (eq fn (third saved))) (second saved) fn)))
+
+(defmacro with-direct-machine ((own &rest args) &body body)
+  "In place of the kernel's function own: body if this kernel's machine runs its guest's code here, with its state; else own."
+  `(let ((d *direct*))
+     (if d
+         (let ((*d* d)) ,@body)
+         (funcall (the function ,own) ,@args))))
 
 (defun direct-hooks ()
-  (list (cons "kw_run" (lambda (fn) (setf **kwemu** fn) #'direct-run))
-        (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (funcall fn pgd) (flush-all) 0)))
-        (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (funcall fn) (flush-all) 0)))
+  (list (cons "kw_run" (lambda (fn)
+                         (setf **kwemu** fn)
+                         (lambda (cpu regs) (with-direct-machine (fn cpu regs) (direct-run cpu regs)))))
+        (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (with-direct-machine (fn pgd) (funcall fn pgd) (flush-all) 0))))
+        (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (with-direct-machine (fn) (funcall fn) (flush-all) 0))))
         (cons "kw_flush_tlb_range"
-              (lambda (fn) (lambda (cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0)))))
+              (lambda (fn)
+                (lambda (cpu start end)
+                  (with-direct-machine (fn cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0))))))
 
-(defun forget-direct-areas ()
-  (stop-direct)
-  (setf **code** (sb-sys:int-sap 0) **st** (sb-sys:int-sap 0) **pages** (vector)))
-(pushnew 'forget-direct-areas sb-ext:*save-hooks*)
+(defun replace-kernel-functions ()
+  "Put ours in the place of the kernel's, where they are not: they stay there, for all machines, but are lost when the functions
+   are loaded anew. Without them the kernel would interpret, and nothing would tell."
+  (loop for (name . wrap) in (direct-hooks)
+        ;; Loaded first: a stub would put the kernel's function back over ours, on its first call
+        do (let* ((i (kernel-function-index name)) (fn (ensure-compiled i)) (symbol (func-name i)) (saved (assoc symbol *direct-saved*)))
+             (unless (and saved (eq fn (third saved)))
+               (let ((ours (funcall wrap fn)))
+                 (setf *direct-saved* (cons (list symbol fn ours) (remove saved *direct-saved*))
+                       (fdefinition symbol) ours))))))
 
-(defun direct-stats ()
+(defun direct-stats (&optional (*d* *d*))
   "Counts; :monitor, whether exclusives are translated (find-monitor); :isa, the optional instructions that are, as bits of
    unkernel's KW_ISA_*, when the guest ran last."
   (append (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i)))

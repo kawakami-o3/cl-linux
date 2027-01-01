@@ -36,12 +36,18 @@
 (check "nor counted a task" (null (kernel-busy-p)))
 
 (check "a write there is found" (unwind-protect (progn (setf cl-linux.kernel::**stop** t) (not (nobodys-state-untouched-p))) (setf cl-linux.kernel::**stop** nil)))
+(check "nor in that of :jit :direct" (nobodys-direct-state-untouched-p))
+(check "a write there is found, and one into an array"
+       (flet ((found-p (write undo) (funcall write) (prog1 (not (nobodys-direct-state-untouched-p)) (funcall undo))))
+         (and (found-p (lambda () (incf **pos**)) (lambda () (decf **pos**)))
+              (found-p (lambda () (setf (aref **w** 7) 1)) (lambda () (setf (aref **w** 7) 0)))
+              (nobodys-direct-state-untouched-p))))
 (check "it can be printed" (search "nobody" (princ-to-string *nobodys-state*)))
 
 ;;; ---- Each has its own ----
 (let ((a (new-kernel-state)) (b (new-kernel-state)))
   (check "no two slots of two states are one object, but for what never changes"
-         (loop for name in *state-names*
+         (loop for name in (remove '*made-in* *state-names*)
                for (va vb) = (loop for k in (list a b) collect (with-state (k) (eval name)))
                always (or (not (eq va vb)) (typep va '(or number null (string 0) stream (simple-vector 0))))))
   (with-state (a)
@@ -57,6 +63,19 @@
     (check "and leaves it when it is closed" (null (ks-net a)))))
 
 ;;; ---- What is given back ----
+
+;; A machine that nobody closed, in a core that was saved: a new process has other things at its addresses and by its numbers
+(let* ((k (new-kernel-state)) (d (make-direct-state)) (fd (sb-posix:open "/dev/null" sb-posix:o-rdonly)) (spare (list *spare-memory* *spare-direct-areas*))
+       (*areas-process* *areas-process*))
+  (with-state (k)
+    (setf *disks* (vector (make-disk :fd fd)) *mem-mapped* (sb-sys:int-sap 4096) *direct* d)
+    (let ((*d* d)) (setf **areas** (list 1 (sb-sys:int-sap 4096) (sb-sys:int-sap 4096))))
+    (forget-areas)
+    (release-state))
+  (check "what another process had is not touched, nor used"
+         (and (sb-posix:fstat fd) (equal spare (list *spare-memory* *spare-direct-areas*)) (zerop (length (ks-disks k))) (listp (ks-direct k))
+              (= +nowhere+ (cl-linux.kernel::k-base k))))
+  (sb-posix:close fd))
 (let ((a (new-kernel-state)) (b (new-kernel-state)) (path (format nil "~a/state-test-~d.img" (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")) (sb-posix:getpid))))
   (with-open-file (s path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8)) (write-sequence (make-octets 4096) s))
   (unwind-protect
@@ -89,7 +108,7 @@
   "The names of define-kernel-state that form binds, itself or in what is in it. More rather than fewer: default values of
    parameters count too."
   (let ((found '()))
-    (labels ((note (x) (dolist (v (leaves x)) (when (member v *state-names*) (push v found))))
+    (labels ((note (x) (dolist (v (leaves x)) (when (or (member v *state-names*) (member v *direct-state-names*)) (push v found))))
              (firsts (bindings) (loop while (consp bindings) do (let ((b (pop bindings))) (note (if (consp b) (first b) b)))))
              (word-p (x &rest words) (and (symbolp x) (member x words :test #'string=)))
              (walk (form)
@@ -116,6 +135,7 @@
                            "(progv '(*net*) '(1) 2)" "(a . (b (let ((*net* 1)) . 2)))" "(multiple-value-bind (a *net*) (f) 2)"
                            "(flet ((f (*net*) 1)) 2)")
              always (let ((*package* (find-package :cl-linux))) (equal '(*net*) (remove-duplicates (bound-names (read-from-string text)))))))
+(check "nor one of :jit :direct's" (equal '(**pos**) (bound-names (let ((*package* (find-package :cl-linux))) (read-from-string "(let ((**pos** 1)) 2)")))))
 (check "and what only uses it is not"
        (loop for text in '("(let ((a *net*)) *net*)" "(setf *net* 1)" "(loop while *net* do (f *net*))" "(defun f (a) *net*)")
              never (let ((*package* (find-package :cl-linux))) (bound-names (read-from-string text)))))

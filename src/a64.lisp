@@ -15,8 +15,6 @@
 ;;;; goes through a TLB check.
 (in-package :cl-linux)
 
-(deftype word () '(unsigned-byte 32))
-(deftype u64 () '(unsigned-byte 64))
 (defconstant +st+ 25)
 (defconstant +left+ 26)
 (defconstant +t0+ 16)
@@ -24,7 +22,6 @@
 (defconstant +t2+ 24)
 (defconstant +t3+ 27)
 (defconstant +zr+ 31)
-(defconstant +max-block+ 64 "Instructions in a block, at most")
 
 ;;; Offsets in the state
 (defconstant +misc-tpidr+ 0)
@@ -63,17 +60,8 @@
 (defconstant +exit-syscall+ 4)
 (defconstant +exit-miss+ 5)
 
-;;; ---- The code being made. One block at a time: the machine's kernel tasks run one at a time ----
+;;; ---- The code being made (its state is in direct-state.lisp) ----
 
-(declaim (type (simple-array word (*)) **w**) (type (integer 0 #.(ash 1 40)) **pos** **at** **stub-exit** **stub-dispatch** **stub-fp-load**)
-         (type fixnum **k** **n** **nlinks**))
-(sb-ext:defglobal **w** (make-array 8192 :element-type 'word))
-(sb-ext:defglobal **pos** 0)            ; the next word's index in **w**
-(sb-ext:defglobal **at** 0)             ; the word of the code area **w** will be copied to
-(sb-ext:defglobal **stub-exit** 0)      ; words of the code area
-(sb-ext:defglobal **stub-dispatch** 0)
-(sb-ext:defglobal **stub-fp-load** 0)
-(sb-ext:defglobal **monitor** nil)      ; whether +misc-resv+ is known (find-monitor): else exclusives are kwemu's
 ;; Instructions that the kernel can turn off, or that a kwemu does not know: bits of unkernel's KW_ISA_*. Those kwemu runs
 ;; now and the host has are translated; none, when it is not known what kwemu runs (find-isa)
 (defconstant +isa-aes+ 0)
@@ -84,24 +72,14 @@
 (defconstant +isa-lse+ 5)
 (defconstant +isa-sha512+ 6)
 (defconstant +isa-sha3+ 7)
-(declaim (type (unsigned-byte 16) **isa**))
-(sb-ext:defglobal **isa** 0)
 (defun feature-p (bit) (declare (type (integer 0 15) bit)) (logbitp bit **isa**))
-(sb-ext:defglobal **block-pc** 0)
-(sb-ext:defglobal **k** 0)              ; the instruction being translated
-(sb-ext:defglobal **n** 0)              ; the block's instructions, once they are known
-(sb-ext:defglobal **cold** '())         ; (branch . function): code after the body, and the branch to it
-(sb-ext:defglobal **starts** (make-array +max-block+ :initial-element 0)) ; the word each instruction starts at
-
-(sb-ext:defglobal **links** '())        ; the pcs the block's links go to, the last one first
-(sb-ext:defglobal **nlinks** 0)         ; slots taken by the blocks before it
 
 (defmacro bits (w hi lo) `(ldb (byte ,(1+ (- hi lo)) ,lo) ,w))
 (defmacro is (w mask value) `(= (logand ,w ,mask) ,value))
 (declaim (inline sext u64 put))
 (defun sext (v n) (if (logbitp (1- n) v) (- v (ash 1 n)) v))
 (defun u64 (v) (ldb (byte 64 0) v))
-(defun put (w)
+(defun/d put (w)
   (declare (type word w))
   (setf (aref **w** **pos**) w)
   (incf **pos**))
@@ -155,12 +133,12 @@
 (defun mrs-fpsr (r) (put (logior #xd53b4420 r)))
 (defun msr-fpsr (r) (put (logior #xd51b4420 r)))
 (defun mask-fpcr (d n) (put (logior #x120a1000 (ash n 5) d))) ; AND Wd, Wn, #+fpcr-bits+
-(defun adr-back (d target)
+(defun/d adr-back (d target)
   "ADR Xd, to word target of **w**, before this one"
   (put (logior #x10000000 (ash (ldb (byte 19 0) (- target **pos**)) 5) d)))
 (defun br (r) (put (logior #xd61f0000 (ash r 5))))
 
-(defun patch (i target)
+(defun/d patch (i target)
   "Make the branch at word i go to word target."
   (let ((w (aref **w** i)) (off (- target i)))
     (flet ((field (bits pos)
@@ -173,7 +151,7 @@
 (defun b-to (target) (put #x14000000) (patch (1- **pos**) target))
 (defun b-to-stub (stub) (b-to (- stub **at**)))
 
-(defun later (fn)
+(defun/d later (fn)
   "The branch just emitted goes to what fn emits, after the body."
   (push (cons (1- **pos**) fn) **cold**))
 
@@ -188,10 +166,10 @@
   (mov-const +t0+ word)
   (b-to-stub **stub-exit**))
 
-(defun insn-pc () (+ **block-pc** (* 4 **k**)))
+(defun/d insn-pc () (+ **block-pc** (* 4 **k**)))
 
 (defun same-page-p (a b) (= (ash a -12) (ash b -12)))
-(defun jump-to (pc &optional (from (insn-pc)))
+(defun/d jump-to (pc &optional (from (insn-pc)))
   "Go on at the guest's pc, from the instruction at from: the block's own start (a loop) at once, any other through a
    link, a slot in the state. It holds the address of a stub that finds the block in the jump cache and puts the block's
    address in its place (emit-dispatch). A link to another page is undone at each new epoch, as the jump cache is. One
@@ -208,7 +186,7 @@
            (put (logior #xf8607800 (ash +t1+ 16) (ash +st+ 5) +t0+)) ; LDR t0, [st, t1, LSL #3]
            (br +t0+))))
 
-(defun side-exit (target)
+(defun/d side-exit (target)
   "The conditional branch just emitted leaves for target; the instructions it skips are given back. One further on
    in the block is reached inside it."
   (let ((k **k**) (pc (insn-pc)))
@@ -587,7 +565,7 @@
   (tlb-check t 6)
   (insert-page-offset +t1+ +t0+)
   (loop for off from 0 below 64 by 16 do (stp-x +zr+ +zr+ +t1+ off)))
-(defun tlb-check (write size)
+(defun/d tlb-check (write size)
   "Check an access of 2^size bytes at t0, and leave the host address of its page in t1. An entry is found by the first
    byte's page and tagged with the last one's, so an access of two pages always misses. The second way is looked at out
    of line; a miss of both leaves the block, before anything of the instruction happened.
@@ -639,7 +617,7 @@
         (:post (add-const +t0+ +t0+ imm) (set-reg rn +t0+)))
       :next)))
 
-(defun aligned-address (rn scale write)
+(defun/d aligned-address (rn scale write)
   "The guest's register rn in t0. What is no multiple of 2^scale leaves as a miss does; filling the TLB does not help it,
    and then it is kwemu's."
   (add-imm +t0+ (load-reg rn +t3+) 0)
@@ -670,7 +648,7 @@
         (let ((g (if cas rs rt))) (unless (= g 31) (finish-reg g (if cas s r)))))
       :next)))
 
-(defun exclusive (w)
+(defun/d exclusive (w)
   "LDXR, STXR, their pairs, LDAR, STLR and the like. There is one CPU: they are plain accesses, but for the monitor, which
    is kwemu's own. So whatever is left to kwemu, every fault among it, finds the monitor as this code left it."
   (let* ((size (bits w 31 30)) (ordered (logbitp 23 w)) (load (logbitp 22 w)) (pair (logbitp 21 w))
@@ -819,7 +797,7 @@
         do (cond ((fp-state-word-p w) (return t))
                  ((or (is w #x7c000000 #x14000000) (is w #xfe000000 #xd6000000) (is w #xffe0001f #xd4000001)) (return nil)))))
 
-(defun translate-block (pc count word)
+(defun/d translate-block (pc count word)
   "Translate the block at the guest's pc, of at most count instructions; (funcall word k) is the k-th. Its code is
    the first **pos** words of **w**, to run at word **at** of the code area. Returns its instructions: it ends at a
    branch that is always taken, an SVC, or before an instruction left to kwemu (0 when that is the first)."
@@ -874,7 +852,7 @@
   (load-slot 23 23) (load-slot 30 30)
   (br +t3+))
 
-(defun unless-equal (a b fn)
+(defun/d unless-equal (a b fn)
   "The code of fn, passed over when registers a and b are the same; a is lost."
   (eor-lsr a a b 0)
   (cbz-x a)
@@ -902,7 +880,7 @@
   (unless-equal +t0+ +t3+ (lambda () (msr-fpcr +t3+)))
   (br +t1+))
 
-(defun emit-exit ()
+(defun/d emit-exit ()
   "t0: an exit-word, t1: the guest's pc"
   (str-imm 3 +t0+ +st+ +misc-reason+)
   (str-imm 3 +t1+ +st+ +misc-pc+)
@@ -938,7 +916,7 @@
   "The jump cache's entry of a pc; the other way is at (logxor index 2^13)."
   (ldb (byte +jump-bits+ 2) (logxor pc (ash pc (- +jump-bits+)))))
 
-(defun emit-dispatch (&optional link)
+(defun/d emit-dispatch (&optional link)
   "Go on at the guest's pc in t1. The flags stay as they are.
    link: a slot goes there (t1: its place in the state, in 8 bytes), and from now on straight to the block found. For :far,
    a link to another page, its address is noted for new-epoch, before anything is in it: an interrupt's throw between the

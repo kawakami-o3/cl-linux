@@ -26,7 +26,13 @@
 
 (defmacro current-state () '(the kernel-state cl-linux.kernel::*k*))
 
+(defvar *areas-process* (list nil) "Of the areas mapped by this process; a core saved from it holds their addresses, not them")
+(defun forget-areas () (setf *areas-process* (list nil)))
+;; When the core starts, not when it is saved: saving can fail, and this process goes on with its areas
+(pushnew 'forget-areas sb-ext:*init-hooks*)
+
 (define-kernel-state
+  (*made-in* *areas-process* "The process whose addresses and open files are in it (release-state)")
   ;; Its start
   (*ram-bytes* (* 256 1024 1024) "The size of the guest's memory")
   (*mem-mapped* nil "The reservation that the guest's memory lies in (init-memory), until release-state")
@@ -66,6 +72,13 @@
   (*sessions-lock* (sb-thread:make-mutex :name "sessions"))
   (*snapshot-request* nil "The snap-request the kernel is asked for")
   (*snapshot-lock* (sb-thread:make-mutex :name "snapshots") "Held by the one who asks: one at a time")
+  ;; What runs the guest's code, if not the kernel's interpreter alone (new-machine's :jit)
+  (*jit* nil "Whether kwemu is offered a JIT (jit.lisp)")
+  (*jit-open* nil "Whether modules are taken, and what was compiled goes into the table: from start-jit to stop-jit")
+  (*jit-slots* (make-hash-table) "Slot of the table -> jit-slot")
+  (*jit-stats* (list :requests 0 :compiled 0 :memo-hits 0 :disk-hits 0 :installed 0 :stale 0 :refused 0
+                     :queue-full 0 :frees 0 :compile-seconds 0.0))
+  (*direct* nil "For :direct: true; its state (direct-state.lisp) once it is started; its counts once the machine has ended")
   ;; For observation
   (*counts* (make-hash-table :test 'equal) "How often the kernel called each of the host's functions")
   (*slept* 0d0 "Seconds in the idle wait")

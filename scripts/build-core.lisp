@@ -18,4 +18,5 @@
   ;; And the modules kwemu's JIT compiled (new-machine :jit t), so that a machine of this core finds them at once
   (format t "~&preloaded ~d compiled JIT modules~%" (preload-jit))
   (finish-output)
+  (module-digest)                       ; remembered, or the first machine of every process would compute it (30 ms)
   (sb-ext:save-lisp-and-die out))

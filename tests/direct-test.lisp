@@ -20,6 +20,13 @@
 
 (use-new-state)
 (setf *ram-bytes* (* 128 1024 1024) *jit* nil)
+(defun release-old () (when (typep *direct* 'direct-state) (release-direct)))
+(defun start-anew ()
+  "Another machine with it, whose state is what this file's functions work on: the machine's own functions bind it themselves."
+  (release-old)
+  (setf *direct* t)
+  (start-direct)
+  (setf *d* *direct*))
 (flet ((booted (direct)
          (setf *direct* direct)
          (instantiate (default-wasm) (default-cache (default-wasm)))
@@ -28,6 +35,7 @@
              (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** 0 (sb-sys:vector-sap memory) 0 *ram-bytes*))
            (list memory (cl-linux.kernel::kernel-globals)))))
   (let ((without (booted nil)) (with (booted t)))
+    (setf *d* *direct*)
     (check "what is looked for before the kernel runs is found, and leaves memory and globals as they were" (and **monitor** **isa-off** (equalp without with)))))
 
 ;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
@@ -1132,7 +1140,7 @@
 
 (clean)
 (reset-code)
-(let ((*direct-code-bytes* (* 4 (+ **code-pos** 8192 2000))) (resets (stat :resets)) (wrong 0))
+(let ((bytes (shiftf **code-bytes** (* 4 (+ **code-pos** 8192 2000)))) (resets (stat :resets)) (wrong 0))
   (loop repeat 1000
         do (let ((n (rnd 65536)))
              (code 0 (mov 1 n) #x91000421 (b 8 #x40))
@@ -1143,6 +1151,7 @@
              (go-at +code-va+)
              (go-at +code-va+)          ; linked
              (unless (= (reg 1) (1+ n)) (incf wrong))))
+  (setf **code-bytes** bytes)
   (check "the code area is emptied when it is full, and the guest goes on" (and (> (stat :resets) (1+ resets)) (zerop wrong))))
 
 (clean)
@@ -1638,26 +1647,49 @@
       (check (format nil "nor to the guest's memory it could not reach~{ ~x~}" (subseq changed 0 (min 8 (length changed)))) (null changed)))
     (reset-code)))
 
+(release-old)
 (setf *direct* nil)
 (let ((name (func-name (loop for i being the hash-keys of *names* using (hash-value v) when (string= v "kw_run") return i))))
   (start-direct)
-  (check "a machine without it gets the kernel's functions back" (eq (fdefinition name) **kwemu**)))
+  (let ((native (stat :native)) (kwemu (stat :kwemu-calls)))
+    (check "in a machine without it, the kernel's own function runs"
+           (progn (clean) (code 0 +svc+) (setf (pc) +code-va+)
+                  (and (not (eq (fdefinition name) **kwemu**)) (= +ev-syscall+ (run (fdefinition name) 5))
+                       (= native (stat :native)) (= kwemu (stat :kwemu-calls))))))
+  (start-anew))
 
 (clean)
 (code 0 (b 0 #x1000))
 (code #x1000 +svc+)
 (go-at +code-va+) (go-at +code-va+)
 (let ((before (list **nlinks** (st64 +misc-linked+))))
-  (setf *direct* t)
-  (start-direct)
+  (start-anew)
   (check "one started after another has none of its links" (and (every #'plusp before) (= 0 **nlinks** (st64 +misc-linked+)))))
 ;; A kernel that has not all that is needed to look for them
 (let* ((i (kernel-function-index "kw_cpu_setup")) (name (gethash i *names*)))
   (setf (gethash i *names*) "gone")
-  (unwind-protect (start-direct) (setf (gethash i *names*) name))
+  (unwind-protect (start-anew) (setf (gethash i *names*) name))
   (check "with nothing found, one starts all the same" (and *direct-saved* (null **monitor**) (null **isa-off**)))
-  (start-direct)
+  (start-anew)
   (check "and the next finds both" (and **monitor** **isa-off**)))
+(let* ((saved (assoc (func-name (kernel-function-index "kw_run")) *direct-saved*)) (ours (third saved)))
+  (start-anew)
+  (check "ours stay in their places" (eq ours (fdefinition (first saved))))
+  (setf (fdefinition (first saved)) (second saved)) ; as when the kernel's functions are loaded anew
+  (start-anew)
+  (check "and are put there again when they were lost" (and (not (eq (second saved) (fdefinition (first saved)))) (= 4 (length *direct-saved*))))
+  (check "over the kernel's own" (eq **kwemu** (second saved)))
+  (check "whose areas are one machine's after the other" (null *spare-direct-areas*))
+  (let* ((areas **areas**) (*direct-code-bytes* (* 2 *direct-code-bytes*)))
+    (setf **code-bytes** 0)
+    (start-anew)
+    (check "unless another size is wanted" (and (null *spare-direct-areas*) (not (eq areas **areas**)) (= *direct-code-bytes* **code-bytes** (first **areas**))))
+    (sb-int:encapsulate 'map-code-area 'test (lambda (f bytes) (declare (ignore f bytes)) (error "no memory")))
+    (setf *direct-code-bytes* (* 2 *direct-code-bytes*))
+    (unwind-protect (check "without room there is an error, and nothing is held"
+                           (and (nth-value 1 (ignore-errors (start-anew))) (null *spare-direct-areas*) (eq *direct* t)))
+      (sb-int:unencapsulate 'map-code-area 'test)))
+  (start-anew))
 (let ((name (first (first *direct-saved*))) (other (lambda ())) (kept (mapcar #'second *direct-saved*)))
   (setf (fdefinition name) other)       ; as another kernel loaded since
   (stop-direct)

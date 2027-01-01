@@ -14,11 +14,6 @@
 ;;; ---- The saved memory ----
 ;;; Outside the Lisp heap: a guest's memory can be larger than what is free there, and it is copied on the kernel's thread.
 
-(defvar *areas-process* (list nil) "Of the areas mapped by this process; a core saved from it holds their addresses, not them")
-(defun forget-areas () (setf *areas-process* (list nil)))
-;; When the core starts, not when it is saved: saving can fail, and this process goes on with its areas
-(pushnew 'forget-areas sb-ext:*init-hooks*)
-
 (defstruct area sap bytes (process *areas-process*) (freed nil))
 
 (defun area-usable-p (a) (and (not (area-freed a)) (eq (area-process a) *areas-process*)))
