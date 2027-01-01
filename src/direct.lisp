@@ -2,7 +2,7 @@
 ;;;; the guest's aarch64 code), blocks of guest code run translated to the host's instructions (a64.lisp); what has no
 ;;;; translation, and every fault, is still kwemu's. A port of go-linux's internal/translate (cpu.go, state.go).
 ;;;;
-;;;; Only on macOS on arm64. No block's machine code runs before verify-block (verify.lisp) has checked it.
+;;;; Only on arm64, on macOS and Linux. No block's machine code runs before verify-block (verify.lisp) has checked it.
 (in-package :cl-linux)
 
 (defvar *direct-saved* '() "The kernel's functions that have ours in their place: (symbol function ours)")
@@ -72,9 +72,20 @@
 (defconstant +host-page+ 16384)
 
 (defun map-code-area (bytes)
-  "Memory a thread may either write or run, as it says itself; at first it runs it."
-  (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write sb-posix:prot-exec)
-                 (logior sb-posix:map-private sb-posix:map-anon #x800) -1 0)) ; MAP_JIT
+  "Memory that can be run, and written only by install-code: on macOS a thread may either write or run it, as it says itself."
+  #+darwin (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-write sb-posix:prot-exec)
+                          (logior sb-posix:map-private sb-posix:map-anon #x800) -1 0) ; MAP_JIT
+  #-darwin (sb-posix:mmap nil bytes (logior sb-posix:prot-read sb-posix:prot-exec) (logior sb-posix:map-private sb-posix:map-anon) -1 0))
+
+#-darwin
+(defun call-with-writable-code (at bytes fn)
+  "Call fn while the pages of these bytes of the code area can be written, and not run: nothing else runs the machine's code then, as
+   its kernel's tasks run one at a time. With interrupts off: one could leave them like that."
+  (let* ((page (sb-posix:getpagesize)) (start (logandc2 at (1- page))) (size (- (logandc2 (+ at bytes page -1) (1- page)) start)))
+    (flet ((protect (what) (sb-posix:mprotect (sb-sys:int-sap start) size (logior sb-posix:prot-read what))))
+      (protect sb-posix:prot-write)
+      ;; What is there already is needed, whatever happens
+      (unwind-protect (funcall fn) (protect sb-posix:prot-exec)))))
 
 (defun/d install-code (n)
   "Copy the first n words of **w** to the code area's free end."
@@ -96,7 +107,15 @@
                               to bytes)
       (incf **code-pos** n))
     (sb-sys:sap-int to))
-  #-(and arm64 darwin)
+  #+(and arm64 linux)
+  (let* ((bytes (* 4 n)) (to (sb-sys:sap+ **code** (* 4 **code-pos**))) (w **w**))
+    (sb-sys:without-interrupts
+      (call-with-writable-code (sb-sys:sap-int to) bytes (lambda () (dotimes (i n) (setf (sb-sys:sap-ref-32 to (* 4 i)) (aref w i)))))
+      (sb-alien:alien-funcall (sb-alien:extern-alien "os_flush_icache" (function sb-alien:void sb-sys:system-area-pointer sb-alien:unsigned-long))
+                              to bytes)
+      (incf **code-pos** n))
+    (sb-sys:sap-int to))
+  #-(and arm64 (or darwin linux))
   (progn %d (error "a64: ~d words for another host" n)))
 
 (defun/d install-stubs-code ()
@@ -634,7 +653,7 @@
   `((,+isa-aes+ #x4e284800 "AES") (,+isa-pmull+ #x0ee0e000 "PMULL") (,+isa-sha1+ #x5e280800 "SHA1") (,+isa-sha2+ #x5e282800 "SHA256")
     (,+isa-crc32+ #x1ac04000 "CRC32") (,+isa-lse+ #xb83f0020 "LSE") (,+isa-sha512+ #xcec08000 "SHA512") (,+isa-sha3+ #xce000000 "SHA3"))
   "Of each feature that is translated: its bit, an instruction that writes the register its last five bits name (LSE's adds
-   0 to a word at X1), its name for macOS")
+   0 to a word at X1), its name for macOS (host-isa has Linux's bits)")
 
 (defun find-isa (cpu end regs code va run)
   "Where in struct kw_cpu kwemu keeps which optional instructions it runs (kw_set_isa), or nil: the one word whose bits
@@ -678,6 +697,12 @@
 
 (defun host-isa ()
   "The optional instructions that are translated and that this computer has"
+  #+linux
+  (let ((hwcap (sb-alien:alien-funcall (sb-alien:extern-alien "getauxval" (function sb-alien:unsigned-long sb-alien:unsigned-long)) 16))) ; AT_HWCAP
+    (loop for (bit hwcap-bit) in `((,+isa-aes+ 3) (,+isa-pmull+ 4) (,+isa-sha1+ 5) (,+isa-sha2+ 6) (,+isa-crc32+ 7) (,+isa-lse+ 8) (,+isa-sha512+ 21)
+                                   (,+isa-sha3+ 17))
+          when (logbitp hwcap-bit hwcap) sum (ash 1 bit)))
+  #-linux
   (flet ((has-p (name)
            (sb-alien:with-alien ((value (array sb-alien:unsigned-char 8)) (size sb-alien:unsigned-long 8))
              (and (= 0 (sb-alien:alien-funcall
@@ -727,7 +752,7 @@
 (defun start-direct ()
   "Once the boot's memory and functions are there."
   (when *direct*
-    #-(and arm64 darwin) (error 'linux-error :message "linux: :jit :direct needs macOS on arm64")
+    #-(and arm64 (or darwin linux)) (error 'linux-error :message "linux: :jit :direct needs an arm64 computer, with macOS or Linux")
     (let ((*d* (make-direct-state)))
       (replace-kernel-functions)
       (sb-sys:without-interrupts        ; or the areas would be nobody's (release-direct)

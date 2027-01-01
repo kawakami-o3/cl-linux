@@ -1121,7 +1121,8 @@
                                                                    (swap-names (host-path in "f") (host-path in "fl")))))))
         (unwind-protect
              (macrolet ((try (&body body) `(handler-case (progn ,@body (incf done)) (errno () nil))))
-               (loop while (< (now-seconds) end)
+               ;; Longer where the host is busy, or swaps slowly
+               (loop while (or (< (now-seconds) end) (and (<= (min swaps done) 100) (< (now-seconds) (+ end 30))))
                      do (incf rounds)
                         (dolist (p '("/d/f" "/f"))
                           (try (closing (f (open-for d p :read t))

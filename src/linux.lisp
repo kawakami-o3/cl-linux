@@ -356,7 +356,7 @@
    translated kernel is kept, in a directory of its own there (by default, default-cache). While
    other machines run, wasm has to be the kernel that they use, and cache is not looked at: compiled functions go where theirs do. jit true offers
    the kernel's interpreter of the guest's code a JIT: it hands hot code over as wasm, compiled here on threads of
-   their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; macOS on arm64 only) runs
+   their own while it goes on interpreting (machine-jit-stats). jit :direct (experimental; on arm64 only) runs
    the guest's code translated to the host's machine code instead.
    network is what the guest may reach outside, by name lookups, TCP and UDP: nil (it has no network device), t (anything
    but internal networks), a list of patterns (destination-matches-p), a predicate of a destination, or what make-network

@@ -37,9 +37,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 - Containers' images, from a registry or as `docker save` writes them, run without Docker: [Containers' images](docs/guide.md#containers-images)
 - An executable with the kernel and a container's image in one file: [`cl-linux bundle`](docs/command.md#executables)
 - Snapshots: a running machine saved with its programs, and restored in a fraction of the time a boot takes, by another process too
-- Optional JITs for the guest's programs: `:jit t`, or `:jit :direct` (experimental, macOS on arm64)
-
-Not yet: `:jit :direct` on Linux hosts.
+- Optional JITs for the guest's programs: `:jit t`, or `:jit :direct` (experimental)
 
 ## Documentation
 
@@ -51,7 +49,7 @@ Not yet: `:jit :direct` on Linux hosts.
 
 ## Requirements
 
-- macOS or Linux, on arm64. On Linux (tested on Debian 13, with glibc) `:jit :direct` does not work yet.
+- macOS or Linux, on arm64. Linux was tested with Debian 13 (glibc).
 - SBCL (tested with 2.6). Other implementations are not supported.
 - The program `curl`, to fetch the files below and containers' images.
 - The kernel: unkernel's `unkernel-up.wasm` of release v0.3.0-261207-8a09fc1, the one go-linux v0.2.0 uses. Faults of its mounted

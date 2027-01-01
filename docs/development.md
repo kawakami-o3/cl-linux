@@ -79,9 +79,8 @@ export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64      # ~/.cache/cl-linux/pa
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
 ```
 
-On Linux, the tests of `:jit :direct` are skipped, and the last line says so. Run them as a user other than
-root, whom no permission of a file stops, and with a temporary directory on a file system that tells upper from lower case. In a container, have
-it reap processes (`docker run --init`). To run them without a network is fine.
+On Linux, run them as a user other than root, whom no permission of a file stops, and with a temporary directory on a file system that tells upper
+from lower case. In a container, have it reap processes (`docker run --init`). To run them without a network is fine.
 
 Each file of `tests/` is run in the same way. Without booting the kernel:
 
@@ -105,7 +104,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 | `nettcp-test.lisp` | The guest's TCP connections, against a guest that loses frames (no kernel, no sockets) |
 | `netudp-test.lisp` | The guest's UDP flows on sockets of the host (no kernel; loopback alone) |
 | `netsock-test.lisp` | The same on sockets of the host (no kernel; loopback alone) |
-| `direct-test.lisp` | `:jit :direct` against kwemu, on random instructions, and its verifier. `DIRECT_TEST_SEED` gives other ones (macOS on arm64) |
+| `direct-test.lisp` | `:jit :direct` against kwemu, on random instructions, and its verifier. `DIRECT_TEST_SEED` gives other ones (arm64) |
 
 Running programs in the guest:
 
