@@ -3,7 +3,7 @@
 `ros install kawakami-o3/cl-linux` installs it. It needs [two files](#the-kernel-and-the-guests-program) that it does not contain,
 and asks whether to fetch them when they are missing.
 
-The first run compiles the part of the kernel that most programs need, which takes ten to forty seconds on half of the processors (`CL_LINUX_JOBS`
+The first run compiles the part of the kernel that most programs need, which takes ten seconds (M3 Max) to about a minute (three processors) on half of the processors (`CL_LINUX_JOBS`
 sets another number of them). Other parts are compiled when they are first used; `[compile ...]` lines on standard error show the large ones.
 
 ## The kernel and the guest's program
