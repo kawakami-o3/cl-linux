@@ -201,9 +201,9 @@
   (check (format nil "200 random programs compute what the model does~@[ (not: ~a)~]" bad) (null bad)))
 
 ;;; ---- Functions split into pieces ----
-(defmacro with-splitting ((size &optional (min 1)) &body body)
-  "Split every function translated in body, however small, into pieces of min to size conses."
-  `(let ((*split-bytes* 0) (*piece-size* ,size) (*piece-min* ,min)) ,@body))
+(defmacro with-splitting ((size &optional (min 1) (loop 0)) &body body)
+  "Split every function translated in body, however small, into pieces of min to size conses, and loops of up to loop conses."
+  `(let ((*split-bytes* 0) (*piece-size* ,size) (*piece-min* ,min) (*loop-size* ,loop)) ,@body))
 (defun split-form (body &rest options)
   "The defun of a function of body, and the defuns of its pieces."
   (let ((m (read-module-octets (apply #'wasm body options))))
@@ -252,7 +252,7 @@
 (let ((*random-state* (sb-ext:seed-random-state 2)) (bad '()) (unbound '()) (pieces 0))
   (dotimes (i 300)
     (let ((body (random-control 8)))
-      (with-splitting ((+ 20 (random 200)) (1+ (random 60)))
+      (with-splitting ((+ 20 (random 200)) (1+ (random 60)) (if (evenp i) 0 (random 1000)))
         (multiple-value-bind (form ps) (split-form body)
           (when (some #'unbound (cons form ps)) (push i unbound)))
         (multiple-value-bind (split n) (split-compiled body)
@@ -271,6 +271,32 @@
                               #x20 4 #x42 1 #x7c #x21 4 #x0c 0 #x0b #x42 0)))
                   (loop for size from 5 to 100 by 5
                         always (with-splitting (size) (= (+ start 28) (funcall (split-compiled body) start 0 0 0)))))))
+(let ((body `(#x03 #x40 #x20 0 #x42 7 #x7c #x21 0 #x20 4 #x42 3 #x51 #x04 #x40 #x20 0 #x0f #x0b #x20 4 #x42 1 #x7c #x21 4 #x0c 0 #x0b #x42 0)))
+  (labels ((calls-p (x names) (if (consp x) (loop for y = x then (cdr y) while (consp y) thereis (calls-p (car y) names)) (member x names)))
+           (looping-calls-p (x names) ; does a loop call one of names?
+             (and (consp x) (or (and (loop-p x) (calls-p x names))
+                                (loop for y = x then (cdr y) while (consp y) thereis (looping-calls-p (car y) names)))))
+           (cut-p (loop-size)
+             (with-splitting (20 1 loop-size)
+               (multiple-value-bind (form pieces) (split-form body)
+                 (and pieces (looping-calls-p (cons form pieces) (mapcar #'second pieces)))))))
+    (let ((size (loop for n from 0 to 1000 while (cut-p n) finally (return n))))
+      (check (format nil "a loop is cut when it is larger than *loop-size*, and otherwise a piece as a whole (~d conses)" size)
+             (and (< 20 size 1000)
+                  (with-splitting (20 1 size) (and (plusp (length (nth-value 1 (split-form body)))) (= 1028 (funcall (split-compiled body) 1000 0 0 0))))
+                  (loop for n from size to (+ size 100) never (cut-p n)))))))
+;; loop { if (++v6 > 20) return -1; loop { v4 += 7; if (v4 > 50) return v4; if (++v5 & 1) again }; again }
+(let ((body `(#x03 #x40 #x20 6 #x42 1 #x7c #x22 6 #x42 20 #x55 #x04 #x40 #x42 ,@(sleb -1) #x0f #x0b
+              #x03 #x40 #x20 4 #x42 7 #x7c #x22 4 #x42 50 #x55 #x04 #x40 #x20 4 #x0f #x0b
+              #x20 5 #x42 1 #x7c #x22 5 #x42 1 #x83 #xa7 #x0d 0 #x0b
+              #x0c 0 #x0b #x42 0)))
+  (check "a local only a whole inner loop uses keeps its value from one pass of the outer loop to the next"
+         (loop for l from 0 to 200 by 5
+               always (with-splitting (20 1 l) (= 56 (funcall (split-compiled body) 0 0 0 0))))))
+(check "a large statement without a loop is cut whatever *loop-size* is"
+       (let ((body `(#x02 #x40 ,@(loop repeat 20 append '(#x20 0 #x20 1 #x7c #x21 0)) #x0b #x20 0)))
+         (flet ((pieces (loop-size) (with-splitting (50 1 loop-size) (length (nth-value 1 (split-form body))))))
+           (< 1 (pieces 0) (1+ (pieces 10000))))))
 (check "a function without results, left from a piece"
        ;; if (v0 == 0) { mem[512] = 1; return }; mem[512] = 2
        (let ((body `(#x20 0 #x50 #x04 #x40 #x41 ,@(sleb 512) #x42 1 #x37 3 0 #x0f #x0b #x41 ,@(sleb 512) #x42 2 #x37 3 0)))
@@ -364,6 +390,13 @@
                        (map 'list (lambda (f) (func-name (func-index f))) large))
                (and (plusp (length large))
                     (every (lambda (f) (let ((pieces (nth-value 2 (translate-function m f)))) (and pieces (notany #'unbound pieces)))) large))))
+      ;; Linux 7.4 has the loop of kwemu's interpreter in user_mode_loop. Should it outgrow *loop-size*, the guest runs at half the speed
+      (let ((f (find "user_mode_loop" (module-funcs m) :test #'equal :key (let ((names (function-names m))) (lambda (f) (gethash (func-index f) names))))))
+        (when (and f (> (- (func-body-end f) (func-body-start f)) *split-bytes*))
+          (labels ((large-loop-p (x)
+                     (and (consp x) (or (and (loop-p x) (> (cons-count x) *piece-size*))
+                                        (loop for y = x then (cdr y) while (consp y) thereis (large-loop-p (car y)))))))
+            (check "the interpreter's loop is a piece as a whole" (some #'large-loop-p (nth-value 2 (translate-function m f)))))))
       (let ((bad '()) (n 0))
         (loop for f across (module-funcs m)
               when (> (- (func-body-end f) (func-body-start f)) 4000)

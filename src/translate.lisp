@@ -374,7 +374,7 @@
 
 (defparameter *split-bytes* 65536
   "Functions of more bytes of wasm than this are split into several (split-body; nil: none).
-   Calling a piece costs: the interpreter's loop (43 KB) is to stay whole.")
+   Calling a piece costs: the interpreter's loop is to stay whole, in a function of its own (43 KB) or as a piece (*loop-size*).")
 
 (defun translate-function (m f)
   "Return function f (a func struct) as a defun form. The second value is the list of unsupported instructions, the
@@ -447,8 +447,9 @@
 ;;;   - The variables it shares with the rest are its arguments (and the function's parameters it uses, and in a loop
 ;;;     the locals); those it sets are returned, and set by the caller.
 ;;;   - A branch that leaves it returns a number, by which the caller branches (0: it ran to its end).
+;;; A loop is a piece as a whole if it is not too large (*loop-size*), so that its passes make no calls.
 
-(defparameter *piece-size* 40000 "How large a piece is at most, in conses of its statements (a larger statement with none inside it stays whole)")
+(defparameter *piece-size* 40000 "How large a piece is at most, in conses of its statements (larger: a statement with none inside it, and a loop, see *loop-size*)")
 (defparameter *piece-min* 2000 "Runs of statements smaller than this stay where they are: the call would be as large")
 
 (defun cons-count (x)
@@ -466,6 +467,13 @@
       ((setq psetq) (loop for (v nil) on (rest x) by #'cddr do (funcall function v)))
       (multiple-value-setq (mapc function (second x))))
     (loop for y = x then (cdr y) while (consp y) do (map-assigned function (car y)))))
+
+(defparameter *loop-size* 80000
+  "How large a loop is at most, in conses, to be a piece as a whole when it is larger than *piece-size*. Cut, it calls pieces at
+   every pass: that of kwemu's interpreter (66,000 conses in Linux 7.4) passed them up to 79 variables for each of the guest's
+   instructions, and took more than twice the time.")
+
+(defun loop-p (x) (and (eq (first x) 'tagbody) (some #'atom (rest x))))
 
 (defun split-body (fs name fname body ret params locals results)
   "Cut pieces out of the statements body of function name (its block: fname), followed by the forms ret. Returns the
@@ -544,8 +552,9 @@
                    (dolist (s statements)
                      (let ((n (cons-count s)))
                        (when (> (+ size n) *piece-size*) (flush))
-                       (cond ((> n *piece-size*) (push (inside s in-loop) out))
-                             (t (push s group) (incf size n)))))
+                       (cond ((<= n *piece-size*) (push s group) (incf size n))
+                             ((and (loop-p s) (<= n *loop-size*)) (setf out (revappend (piece (list s) in-loop) out)))
+                             (t (push (inside s in-loop) out)))))
                    (flush))
                  (nreverse out)))
              (inside (s in-loop)
