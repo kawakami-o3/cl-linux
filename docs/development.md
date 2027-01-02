@@ -50,11 +50,11 @@
   `scripts/first-functions.lisp`) are compiled at once in forks and kept as one file (`src/pack.lisp`).
   Of the others, those that have come together since are put into a second file when a machine starts.
 - **Faults of the kernel** that lose or falsify data, and are not corrected in any release yet, are corrected in `src/fix.lisp`: it replaces a few
-  calls and loads in the translated functions, some of them as Linux's own later fixes do in C. They are for one build of the kernel, known by its MD5; any other runs as it is.
+  calls and loads in the translated functions, some of them as Linux's own later fixes do in C. They are for the builds of the kernel that are listed there, known by their MD5, each with the offsets of its structs; any other runs as it is.
   Now these are faults of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, programs that
   appended to one file at the same time overwrote each other's lines, and what the host added to a file that the guest had read was
-  zeros to the guest. Group `mount` of `tests/linux-test.lisp` fails with a kernel that has them. Whoever moves to another kernel looks at each: what that
-  kernel has corrected goes, and the rest is written anew for it.
+  zeros to the guest. Group `mount` of `tests/linux-test.lisp` fails with a kernel that has them, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
+  kernel has corrected goes, and the rest gets its layout.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
 - **The state of a kernel** is one struct (`src/kernel-state.lisp`): names such as `*net*` read a slot of the one that `*k*` is bound to.
@@ -84,6 +84,11 @@ sh tests/run.sh                                           # all tests; or parts:
 `cl-linux/oci-zstd` where ASDF finds them. GitHub Actions runs it for every pull request, on macOS and Linux (`.github/workflows/`), once
 `scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
+
+The tests run with another kernel in `UNKERNEL_WASM` too (the cache is by the kernel's MD5, so that both can be used in turn). unkernel's release base-v270102-4e37c25
+(Linux 7.4) runs, slower than the one that is fetched, but without a JIT: `:jit` is refused with a kernel whose kwemu has an interface that the JITs are not written
+for (`*jit-abis*`). What is left then is `SKIPS=any sh tests/run.sh units linux-a linux-b linux-c linux-d`. It skips 3 tests in `linux-c` and 1 in `command`, and
+fails at one check of `fetch`, which says that the kernel is not the one that is fetched.
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.

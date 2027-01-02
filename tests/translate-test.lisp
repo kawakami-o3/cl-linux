@@ -374,13 +374,39 @@
         (check (format nil "split, the ~d functions of more than 4,000 bytes bind what they read~@[ (not: ~a)~]" n bad) (null bad)))
       ;; The fixes (fix.lisp): each finds its places, and binds what it reads
       (load-module (default-wasm))
-      (let ((fixes (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal))))
+      (destructuring-bind (&optional layout &rest fixes) (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal))
         (if fixes
             (loop for (name) in fixes for i = (kernel-function-index name)
                   do (let ((form (translate-kernel-function i)))
                        (check (format nil "the fix of ~a" name)
                               (and (null (unbound form)) (not (equal form (translate-function m (func-of i))))))))
             (format t "~&skip the fixes: there are none for this kernel~%"))
+        ;; What a fix puts in is right if the kernel's own functions use the same
+        (labels ((has (part form) (or (equal part form) (and (consp form) (or (has part (car form)) (has part (cdr form))))))
+                 (uses (name &rest parts)
+                   (let ((form (translate-function m (func-of (kernel-function-index name)))))
+                     (check (format nil "the layout agrees with ~a" name) (every (lambda (part) (has part form)) parts)))))
+          (when fixes
+            (destructuring-bind (&key inode position length i-size i-rwsem netfs-flags nrpages mapping start transferred &allow-other-keys) layout
+              (flet ((at (base offset) `(cl-linux.kernel::i64.add ,base ,offset)))
+                (uses "netfs_start_io_direct" (at 'cl-linux.kernel::v0 i-rwsem) (at 'cl-linux.kernel::v0 netfs-flags) (at 'cl-linux.kernel::v4 nrpages))
+                (uses "netfs_end_io_read" (at 'cl-linux.kernel::v0 i-rwsem))
+                (uses "v9fs_refresh_inode_dotl" (at 'cl-linux.kernel::v1 i-size))
+                (uses "v9fs_stat2inode_dotl" (at 'cl-linux.kernel::v0 56)) ; the size in the server's answer
+                ;; It does the same for O_DIRECT writes. The whole of that, as the numbers alone are also those of other fields
+                (check "the layout agrees with netfs_unbuffered_write"
+                       (handler-case
+                           (cl-linux.kernel::replaced
+                            (translate-function m (func-of (kernel-function-index "netfs_unbuffered_write"))) 1
+                            `(let ((?m ,(cl-linux.kernel::field 'cl-linux.kernel::v0 mapping))) ?d1 (setq cl-linux.kernel::v1 ?m2)
+                               (let ((?n ,(cl-linux.kernel::field 'cl-linux.kernel::v1 nrpages))) ?d2
+                                 (block ?b (if ?c (progn (let ((?s ,(cl-linux.kernel::field 'cl-linux.kernel::v0 start))) ?d3 (setq cl-linux.kernel::v2 ?s2)
+                                                           (let ((?w ,(cl-linux.kernel::field 'cl-linux.kernel::v0 transferred))) ?d4 . ?use))) ?else)) . ?rest))
+                            (constantly t))
+                         (error () nil)))
+                ;; The range of pages: the end is the position and the length, less one
+                (uses "netfs_unbuffered_write_iter" (at inode i-size)
+                      `(setq ,length (cl-linux.kernel::i64.sub (cl-linux.kernel::i64.add ,@(sort (list position length) #'string<)) 1)))))))
         (when fixes
           (let ((cl-linux.kernel::*fixes* '()) (i (kernel-function-index (first (first fixes)))))
             (check "another kernel's functions are left alone" (equal (translate-kernel-function i) (translate-function m (func-of i)))))))

@@ -87,9 +87,17 @@
        (handler-case (,name)
          (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
 
+(defun jits ()
+  "Those that work here, and with this kernel."
+  (unless *m* (load-module (default-wasm)))
+  (cond ((not (jit-kernel-p)) '(nil))
+        ((member :arm64 *features*) '(nil t :direct))
+        (t '(nil t))))
+
 (defmacro deftest-direct (name &body body)
   "A test of :jit :direct."
-  #+arm64 `(deftest ,name "direct" ,@body)
+  #+arm64 `(deftest ,name "direct"
+             (if (member :direct (jits)) (progn ,@body) (progn (incf *skipped*) (format t "~&skip ~a: :jit :direct is not for this kernel~%" ',name))))
   #-arm64 `(deftest ,name "direct" (progn ',body (incf *skipped*) (format t "~&skip ~a: :jit :direct needs arm64~%" ',name))))
 
 ;;; ---- signal_test.go ----
@@ -2844,15 +2852,25 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (check "no machine is left that seems to run" (and (null (kernel-busy-p)) (zerop (network-threads))))
   (with-test-machine (m) (check "the next one starts" (string= (output m "echo ok") (nl "ok")))))
 
+(deftest test-no-jit-with-a-kwemu-it-does-not-know "robust"
+  (jits)                                ; the kernel is loaded
+  (let ((threads (length (sb-thread:list-all-threads))))
+    (with-changed (kwemu-abi (lambda (f) (declare (ignore f)) 99))
+      (loop for jit in '(t #+arm64 :direct)
+            for e = (failure (boot-machine :jit jit))
+            do (check (format nil ":jit ~(~s~) is refused" jit) (and (typep e 'linux-error) (search "interface 99" (princ-to-string e)) t))
+               (check "and nothing is left" (and (null (kernel-busy-p)) (<= (length (sb-thread:list-all-threads)) threads))))
+      (with-test-machine (m :jit nil) (check "without one it runs" (string= (output m "echo ok") (nl "ok")))))))
+
 (deftest test-an-ended-machine-does-not-reach-the-next "robust"
   ;; It is left as it is, with what its user still has of it, and another one runs
-  (let* ((*network* (make-network)) (old (boot-machine :jit t)) (sink (make-obuf)) (cat (machine-command old "cat")) (in (cmd-stdin-pipe cat)) (net (machine-net old)))
+  (let* ((*network* (make-network)) (old (boot-machine :jit (jit-kernel-p))) (sink (make-obuf)) (cat (machine-command old "cat")) (in (cmd-stdin-pipe cat)) (net (machine-net old)))
     (setf (cmd-stdout cat) (obuf-sink sink))
     (cmd-start cat) (bpipe-write in (utf8 "for the old one"))
     (failure (machine-exec old '("sh" "-c" "poweroff -f") :timeout 60))
     (check "it stops by itself" (wait-for 30 (lambda () (machine-stopped-p old))))
     (let ((how (machine-result old)) (requests (getf (machine-jit-stats old) :requests)))
-      (with-test-machine (m :jit t)
+      (with-test-machine (m :jit (jit-kernel-p))
         (output m "true")
         (let ((sessions (ks-sessions (machine-state m))))
           (check "its programs have ended" (typep (failure (cmd-wait cat :timeout 20)) 'machine-stopped))
@@ -2875,7 +2893,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
           (machine-close old)
           (check "closing it leaves the next as it is" (and (equal sessions (ks-sessions (machine-state m))) (null (machine-result m)) (equal how (machine-result old)))))
         (check "which runs on" (string= (output m "test -e /tmp/reached || echo untouched; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i") (nl "untouched" "20000")))
-        (check "and has its JIT" (plusp (getf (machine-jit-stats m) :installed)))))))
+        (when (jit-kernel-p) (check "and has its JIT" (plusp (getf (machine-jit-stats m) :installed))))))))
 
 (deftest test-what-a-machine-held-is-given-back "robust"
   (with-test-machine (m) (output m "true"))
@@ -3845,8 +3863,9 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 (deftest test-health-checks "lifecycle"
   (with-test-machine (m :image (health-image "CMD" "/bin/sh" "-c" "test -e /tmp/ready"))
     (let ((e (failure (machine-wait-healthy m :timeout 0)))) (check "a check that fails, without time" (typep e 'deadline-exceeded)))
-    (let ((e (failure (machine-wait-healthy m :timeout 1))))
-      (check "the last failure is the cause" (and (typep e 'deadline-exceeded) (typep (linux-error-cause e) 'exit-error))))
+    ;; Long enough for a busy computer to run the check once
+    (let ((e (failure (machine-wait-healthy m :timeout 10))))
+      (check (format nil "the last failure is the cause (~a; ~a)" e (and (typep e 'linux-error) (linux-error-cause e))) (and (typep e 'deadline-exceeded) (typep (linux-error-cause e) 'exit-error))))
     (sh m "touch /tmp/ready")
     (check "one that succeeds" (eq t (machine-wait-healthy m)))
     (machine-close m)
@@ -4246,7 +4265,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 
 (deftest test-snapshot-and-the-jits "snapshot"
   (let ((sum "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo $((i*7919%65536)); done | sort -n | md5sum")
-        (jits (if (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:direct nil t) '(nil t))))
+        (jits (remove-if-not (lambda (jit) (member jit (jits))) (if (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:direct nil t) '(nil t)))))
     (dolist (from jits)
       (let (want)
         (with-saved (s m (:jit from) (setf want (output m sum))
@@ -4262,10 +4281,6 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 
 (defun writable (path) (format nil "~a:rw" path))
 (sb-ext:defglobal **compiles** '())
-
-(defun jits ()
-  "Those that work here."
-  (if (member :arm64 *features*) '(nil t :direct) '(nil t)))
 
 (defun at-once (&rest functions)
   "Call the functions, each on a thread of its own, and return what they return, in their order; an error is returned too."

@@ -481,8 +481,10 @@ echo listening; wait"))
                (expect "nothing is left" (list (there "*.*") (there "tmp/*/") (there "tmp/*.*")) (list (there "tmp/") nil nil))))))
 
 (defcase "a JIT in an executable"
-  (expect "bundle --jit on" (call (list "bundle" "-o" "with-jit" "--jit" "on" *shell* "echo ran")) '(0 "" ""))
-  (expect "it ends as its program does" (loop repeat 5 collect (first (bare (in-dir "with-jit")))) '(0 0 0 0 0)))
+  (cond ((jit-kernel-p)
+         (expect "bundle --jit on" (call (list "bundle" "-o" "with-jit" "--jit" "on" *shell* "echo ran")) '(0 "" ""))
+         (expect "it ends as its program does" (loop repeat 5 collect (first (bare (in-dir "with-jit")))) '(0 0 0 0 0)))
+        (t (format t "~&skip a JIT in an executable: there is none for this kernel~%"))))
 
 (defcase "a kernel's function where nothing can be cached"
   (let* ((small (loop for f across (module-funcs *m*) when (< 100 (- (func-body-end f) (func-body-start f)) 300) collect (func-index f)))
