@@ -142,7 +142,7 @@
            (loop for (argv code) in '((("true") 1) (("console") 1) (("run" "x/y") 125) (("bundle" "-o" "none" "x/y") 1) (("fetch") 1))
                  do (let ((no (apply #'answered (format nil "n~%") argv)) (none (apply #'answered "" argv)) (yes (apply #'answered (format nil "y~%") argv)))
                       (expect (format nil "~{~a~^ ~}: asked, no, no answer, and yes" argv) (list (subseq no 0 2) (subseq none 0 2) (subseq yes 0 2)) `((,code 0) (,code 0) (,code 1)))
-                      (expect (format nil "~{~a~^ ~}: what is shown first" argv) (shows (append (loop for p in *parts* collect (part-url p)) '("10.8 MB" "2.7 MB" "GPL-2.0-only" "MIT") (list home)) no) '(t t t t t t t)))
+                      (expect (format nil "~{~a~^ ~}: what is shown first" argv) (shows (append (loop for p in *parts* collect (part-url p)) '("13.4 MB" "2.7 MB" "GPL-2.0-only" "MIT") (list home)) no) '(t t t t t t t)))
                     (setf terminal nil)
                     (let ((r (apply #'answered (format nil "y~%") argv)))
                       (expect (format nil "~{~a~^ ~}: without a terminal a y is no answer" argv) (list (first r) (second r) (shows '("cl-linux fetch -y") r)) `(,code 0 (t))))

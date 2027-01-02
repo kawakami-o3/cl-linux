@@ -3,7 +3,7 @@
 `ros install kawakami-o3/cl-linux` installs it. It needs [two files](#the-kernel-and-the-guests-program) that it does not contain,
 and asks whether to fetch them when they are missing.
 
-The first run compiles the part of the kernel that most programs need, which takes ten seconds (M3 Max) to about a minute (three processors) on half of the processors (`CL_LINUX_JOBS`
+The first run compiles the part of the kernel that most programs need, which takes 10 to 15 seconds (M3 Max) to about a minute (three processors) on half of the processors (`CL_LINUX_JOBS`
 sets another number of them). Other parts are compiled when they are first used; `[compile ...]` lines on standard error show the large ones.
 
 ## The kernel and the guest's program
@@ -15,15 +15,20 @@ cl-linux fetch -y                                                 # does not ask
 
 | File | From | License | Size |
 |---|---|---|---|
-| The Linux kernel | [unkernel](https://github.com/pithings/unkernel)'s release v0.3.0-261207-8a09fc1, `unkernel-up.wasm` | GPL-2.0-only | 10.8 MB |
+| The Linux kernel | [unkernel](https://github.com/pithings/unkernel)'s release base-v270102-4e37c25, `unkernel-up.wasm` | GPL-2.0-only | 13.4 MB |
 | The program in the guest, for containers' images | [go-linux](https://github.com/goccy/go-linux) v0.2.0, `internal/hostprog/guest.linux-arm64` | MIT | 2.7 MB |
 
 - The other commands ask as well, on a terminal, when they need one that is missing. Without a terminal they fail, and fetch nothing.
 - `curl` fetches them, by https alone; it uses the proxy that `https_proxy` names, and sends nothing about this computer but `curl`'s usual headers.
   A file whose SHA-256 is not the expected one is not kept.
-- They are kept in `~/.cache/cl-linux/parts/` (`$XDG_CACHE_HOME`; `CL_LINUX_CACHE` does not move them). Nothing is fetched again while they are there, and a new version of cl-linux that
-  needs others asks again.
-- The environment variables `UNKERNEL_WASM` and `GO_LINUX_GUEST_END` name files of your own, which are used instead. One that is not there is an error.
+- They are kept in `~/.cache/cl-linux/parts/` (`$XDG_CACHE_HOME`; `CL_LINUX_CACHE` does not move them). Nothing is fetched again while they are there.
+- A new version of cl-linux may need others. It asks again then, and compiles the kernel again; where there is no terminal, run `cl-linux fetch -y`
+  after an update. What older versions used stays, and can be deleted: in `~/.cache/cl-linux`, the files of `parts/` with another version than the table
+  above has, and in `kernel/` (or `CL_LINUX_CACHE`) the directories whose names do not begin with `6e46b60e8f7012786c4c6af92385f59c-v8`, which are
+  of other kernels and versions.
+- The environment variables `UNKERNEL_WASM` and `GO_LINUX_GUEST_END` name files of your own, which are used instead. One that is not there is an error. With a kernel other than
+  the one above, the faults that cl-linux [corrects](development.md#how-it-fits-together) as it translates are left in, and it says so on standard error.
+  If `UNKERNEL_WASM` still names the kernel of an older version of cl-linux, unset it.
 
 ## Programs of the guest
 
@@ -99,7 +104,7 @@ cl-linux bundle -o cl-linux-bin                                   # this command
 ```
 
 `bundle -o FILE [options] IMAGE [ARG...]` makes an executable that does what `cl-linux run [options] IMAGE [ARG...]` would. It holds the kernel, the image and SBCL, and
-needs no files of these, no Roswell and no cache. Without an image it is the command, which starts faster than by Roswell. Making one takes some ten seconds, and ten more if the kernel has not run on this computer yet.
+needs no files of these, no Roswell and no cache. Without an image it is the command, which starts faster than by Roswell. Making one takes some ten seconds, and 10 to 15 more if the kernel has not run on this computer yet.
 
 - All arguments of the executable are the program's; if there are any, they replace ARG... It has no options of its own.
 - The options are read at each start: `-v ./site:...` is a directory where it is started, `-e NAME` has the value of that time.
@@ -109,4 +114,4 @@ needs no files of these, no Roswell and no cache. Without an image it is the com
 - Values of `-e NAME=VALUE` are in it, for all who have the file, and paths of the computer that it was made on.
 - Who gives it to others gives them the Linux kernel (GPL-2.0-only) and the image's programs, whose licenses apply.
 
-One of alpine:3.22 (an image of 8.6 MB) has 32 to 37 MB and prints a file in 0.2 seconds from start to end, on an M3 Max.
+One of alpine:3.22 (an image of 8.6 MB) has 33 to 38 MB and prints a file in 0.2 seconds from start to end, on an M3 Max.

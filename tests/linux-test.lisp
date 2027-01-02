@@ -2907,8 +2907,9 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
                  (and (typep e 'linux-error) (search text (princ-to-string e)) (search "take :jit t" (princ-to-string e)) t))))
         (let ((*direct-abis* '(3)))
           (check ":direct alone is refused, and the other named" (refused-p "not 3)")))
-        (with-changed (kernel-has-p (lambda (f name) (and (string/= name "kw_run") (funcall f name))))
-          (check "so it is with a kernel that has no kw_run" (refused-p "a build that cl-linux does not know)")))))))
+        (dolist (gone *direct-functions*)
+          (with-changed (kernel-has-p (lambda (f name) (and (string/= name gone) (funcall f name))))
+            (check (format nil "so it is with a kernel that has no ~a" gone) (refused-p "a build that cl-linux does not know)"))))))))
 
 (deftest test-an-ended-machine-does-not-reach-the-next "robust"
   ;; It is left as it is, with what its user still has of it, and another one runs

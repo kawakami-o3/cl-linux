@@ -28,7 +28,8 @@ faster. It is chosen per machine, and the guest's programs give the same results
 ## Speed
 
 Seconds, on an Apple silicon Mac, with a core that has the kernel's functions loaded. *Later* is the median of five runs
-after four others, for `:jit t` once it had nothing left to compile.
+after four others, for `:jit t` once it had nothing left to compile. They are of Linux 7.3.8, the kernel before this one; with Linux 7.4
+later runs of such commands took at most a tenth longer.
 
 | Command | none | `:jit t`, first | `:jit t`, later | `:direct`, first | `:direct`, later |
 |---|---|---|---|---|---|

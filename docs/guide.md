@@ -65,7 +65,7 @@ them, and several threads one.
 - **Disks.** Machines can share an image that they only read. One that is written to (`:rw`) is for one machine alone.
 - **What you give to several machines** is called from several threads at once: the file system of a mount, a host program, a predicate
   of a network, a `:connect` function.
-- **Memory.** A machine takes about 135 MB besides what its programs use. Lisp's heap is shared: with many machines, above all with
+- **Memory.** A machine takes about 140 MB besides what its programs use. Lisp's heap is shared: with many machines, above all with
   a JIT, start SBCL with a larger one (`--dynamic-space-size`). A garbage collection stops all machines for some milliseconds.
 - **Open files.** Their limit (`ulimit -n`) is the process's. Mounts, disks, connections and published ports of all machines count.
 - **No wall between them but the kernel's.** Machines do not see each other's files or programs, but they are one process: what ends
@@ -76,7 +76,7 @@ them, and several threads one.
 ## The first start
 
 The kernel is translated and compiled on each computer, its functions as they are first called: the first machine takes about a minute to
-start. `(cl-linux:compile-kernel)`, called before it, compiles those that most machines need in several processes at once, in about ten
+start. `(cl-linux:compile-kernel)`, called before it, compiles those that most machines need in several processes at once, in 10 to 15
 seconds, and does nothing if they are there. It forks this process, which SBCL can do only while there is one thread: in a script, or in
 SBCL's own REPL, but not under SLIME or Sly. It returns whether the functions are there now; machines start in any case. `:jobs` is the
 number of processes, by default half of the processors and at most 8, or what `CL_LINUX_JOBS` says.

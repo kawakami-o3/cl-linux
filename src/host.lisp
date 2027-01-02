@@ -1000,7 +1000,10 @@
         *m-path* wasm-path)
   (take-out-inlined)
   (clrhash *compiled*)
-  (install-stubs))
+  (install-stubs)
+  (unless (cl-linux.kernel::known-kernel-p (module-digest))
+    (say-line "~a is not the kernel that cl-linux fetches: the faults that are corrected in that one, some of which lose data in mounted directories, are left as they are in this"
+              wasm-path)))
 
 (defun preload (cache-dir &optional (before-each (constantly nil)))
   "Load every fasl in the cache (used when building a core), calling before-each in between. Returns the number of functions loaded."
@@ -1016,7 +1019,7 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "7"
+(defparameter *translator-version* "8"
   "Bump when the translator's output, or a fix (fix.lisp), changes. It is part of the cache's location, so stale caches are not used.")
 
 (defvar *kernel-digests* (make-hash-table :test 'equal :synchronized t)

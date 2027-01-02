@@ -53,6 +53,13 @@
   (fresh)
   (check "in a part of the directory that is asked for" (and (compile-here directory) (equal *cache* (cache-in directory *wasm*)) (file-there-p (pack-path)))))
 
+;;; A kernel whose faults are not known
+(flet ((said () (setf *m* nil *pack-tried* nil) (with-output-to-string (*error-output*) (compile-here (new-cache)) (use-kernel *wasm* *cache*))))
+  (check "nothing is said of the kernel that is fetched" (not (search "is not the kernel" (said))))
+  (let* ((cl-linux.kernel::*fixes* '()) (text (said)) (at (search "is not the kernel" text)))
+    (check "of another one it is, when compile-kernel loads it" at)
+    (check "and once" (and at (not (search "is not the kernel" text :start2 (1+ at)))))))
+
 ;;; More of them later: what the pack has is kept
 (let ((cache (new-cache)) (all *first-functions*))
   (fresh)

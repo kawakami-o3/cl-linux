@@ -568,9 +568,9 @@
 
 (defun/d load-base (rn size write)
   "The register the guest's register rn is in, for the base of an access; t3 if it has none, and then t2 is lost too. SP has to be
-   a multiple of 16 there, in kwemu since the interface 10. If it is not, this leaves as aligned-address does, and kwemu raises the event."
+   a multiple of 16 there. If it is not, this leaves as aligned-address does, and kwemu raises the event."
   (let ((r (load-reg rn +t3+)))
-    (when (and (= rn 31) (>= **abi** 10))
+    (when (= rn 31)
       (ubfx +t2+ r 0 4)
       (cbnz-x +t2+)
       (let ((k **k**) (pc (insn-pc)))

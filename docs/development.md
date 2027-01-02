@@ -51,9 +51,8 @@
   Of the others, those that have come together since are put into a second file when a machine starts.
 - **Faults of the kernel** that lose or falsify data, and are not corrected in any release yet, are corrected in `src/fix.lisp`: it replaces a few
   calls and loads in the translated functions, some of them as Linux's own later fixes do in C, or wraps one. They are for the builds of the kernel that are listed there, known by their MD5, each with the offsets of its structs; any other runs as it is.
-  One is of terminals: a program that ended right after its last output lost that now and then. The others are of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, programs that
-  appended to one file at the same time overwrote each other's lines, and what the host added to a file that the guest had read was
-  zeros to the guest. Group `terminal` of `tests/linux-test.lisp` fails with a kernel that has the first, and group `mount` with one that has the others, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
+  One is of terminals: a program that ended right after its last output lost that now and then. The others are of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, and programs that
+  appended to one file at the same time overwrote each other's lines. Group `terminal` of `tests/linux-test.lisp` fails with a kernel that has the first, and group `mount` with one that has the others, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
   kernel has corrected goes, and the rest gets its layout.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
@@ -74,23 +73,23 @@
 ## Tests
 
 ```sh
-export UNKERNEL_WASM=/path/to/unkernel-up.wasm            # ~/.cache/cl-linux/parts/unkernel-up-*.wasm, once fetched
+export UNKERNEL_WASM=/path/to/unkernel-up.wasm            # ~/.cache/cl-linux/parts/unkernel-up-base-v270102-4e37c25.wasm, once fetched
 export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64      # ~/.cache/cl-linux/parts/go-linux-guest-*
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
 sh tests/run.sh                                           # all tests; or parts: units, linux, direct, or names such as hostfs
 ```
 
-`tests/run.sh` says at its top what it reads. It wants `LINUX_TEST_IMAGE` too, the `alpine.erofs` of unkernel's release, and the libraries of
+`tests/run.sh` says at its top what it reads. It wants `LINUX_TEST_IMAGE` too, the `alpine.erofs` of unkernel's release v0.3.0-261207-8a09fc1, and the libraries of
 `cl-linux/oci-zstd` where ASDF finds them. GitHub Actions runs it for every pull request, on macOS and Linux (`.github/workflows/`), once
 `scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
-The tests run with another kernel in `UNKERNEL_WASM` too (the cache is by the kernel's MD5, so that both can be used in turn). unkernel's
-release base-v270102-4e37c25 (Linux 7.4) runs about as fast as the one that is fetched, without a JIT and with both; x86-64 programs are
-left to kwemu, wholly with `:jit :direct` and mostly with `:jit t`. All tests pass but one check of `fetch`, which says that the kernel
-is not the one that is fetched.
+Before another kernel becomes the one that is fetched, the tests can run with it in `UNKERNEL_WASM`: the cache is by the kernel's MD5, so
+that both can be used in turn. What is listed below has to be there first: without it `direct` stops at its beginning, and `translate` skips
+checks. Then one check of `fetch` fails, which says that the kernel is not the one that is fetched.
 
-What cl-linux knows of a kernel is by its MD5, and has to be found anew for the next one:
+What cl-linux knows of a kernel is by its MD5, and has to be found anew for the next one. Then `scripts/first-functions.lisp` is run with it, and its place, size and
+checksums go into `src/fetch.lisp`.
 
 - `*fixes*` and `*inlined*` in `src/fix.lisp`: the faults that are put right as it is translated, and kwemu's interpreter `kw_run`, which
   `:jit :direct` replaces. In Linux 7.4 the compiler had put it into the function that calls it, and it is taken out again.
@@ -103,7 +102,7 @@ What cl-linux knows of a kernel is by its MD5, and has to be found anew for the 
   would tell. Translate every function, and look at which name it and which use the same fields of struct kw_cpu.
 
 A JIT is refused with a kernel whose kwemu has an interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`), and
-`:jit :direct` with one that has no `kw_run`.
+`:jit :direct` with one that lacks a function it replaces (`*direct-functions*`).
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.
@@ -162,5 +161,5 @@ sbcl --core kernel.core --non-interactive --load tests/exec-test.lisp
 ## Benchmarks
 
 The files of `bench/` say at their top what they measure and how to run them. Several are the same measurement as a
-go-linux benchmark; those of the guest took 1.1 to 1.4 times as long as on go-linux, both without a JIT. The network was not
+go-linux benchmark; those of the guest took 1.1 to 1.4 times as long as on go-linux v0.2.0, both without a JIT and with Linux 7.3.8. The network was not
 compared: `bench/bench-network.lisp` measured 700 to 900 MB/s to the guest and 1,400 MB/s from it on an arm64 Mac.

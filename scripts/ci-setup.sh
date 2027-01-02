@@ -76,7 +76,7 @@ part() { # NAME
 }
 part :kernel; kernel=$file
 part :guest-end; guest_end=$file
-# The image that go-linux's tests use, of the same release as the kernel
+# The image that go-linux's tests use. The kernel's release has none
 fetch https://github.com/pithings/unkernel/releases/download/v0.3.0-261207-8a09fc1/alpine.erofs \
   8ed3ab20d0e2124f5e77d530c72688c4d2bdd0e092e1febac06e3379dff5cc23 "$D/alpine.erofs"
 
