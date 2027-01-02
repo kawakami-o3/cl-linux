@@ -85,7 +85,7 @@
 (defparameter *jit-slot-counts* '((4 . 1024) (10 . 4096))
   "The versions of kwemu's interface (KW_ABI_VERSION) that :jit t is written for, each with how many slots kwemu has: the last
    entries of the kernel's function table, all of them functions of the type +jit-type+")
-(defparameter *direct-abis* '(4) "Those that :jit :direct is written for")
+(defparameter *direct-abis* '(4 10) "Those that :jit :direct is written for")
 
 (defun kwemu-abi ()
   "The version the kernel in use says it has; nil if it says none."
@@ -94,17 +94,23 @@
 
 (defun jit-abis (jit) (if (eq jit :direct) *direct-abis* (mapcar #'car *jit-slot-counts*)))
 
+(defun kernel-has-p (name)
+  "Whether the kernel in use has a function of this name."
+  (loop for v being the hash-values of *names* thereis (string= v name)))
+
 (defun jit-kernel-p (jit)
   "Whether jit, t or :direct, works with the kernel in use."
-  (and (member (kwemu-abi) (jit-abis jit)) t))
+  (and (member (kwemu-abi) (jit-abis jit))
+       (or (not (eq jit :direct)) (kernel-has-p "kw_run"))
+       t))
 
 (defun check-jit ()
   "Before anything is made for the machine. With another kwemu a JIT would take other slots of the table, and read other fields of
    kwemu's structs, than are meant."
   (let ((jit (if *direct* :direct *jit*)))
     (when (and jit (not (jit-kernel-p jit)))
-      (error 'linux-error :message (format nil "linux: :jit ~(~s~) does not work with the kernel ~a yet (its kwemu has the interface ~a, not ~{~a~^ or ~}): leave it out~@[, take ~a~], or use the kernel cl-linux fetches"
-                                           jit *m-path* (or (kwemu-abi) "of no version") (jit-abis jit)
+      (error 'linux-error :message (format nil "linux: :jit ~(~s~) does not work with the kernel ~a yet (~:[its kwemu has the interface ~a, not ~{~a~^ or ~}~;it is a build that cl-linux does not know~2*~]): leave it out~@[, take ~a~], or use the kernel cl-linux fetches"
+                                           jit *m-path* (member (kwemu-abi) (jit-abis jit)) (or (kwemu-abi) "of no version") (jit-abis jit)
                                            (and (eq jit :direct) (jit-kernel-p t) ":jit t"))))))
 
 (defun start-jit ()

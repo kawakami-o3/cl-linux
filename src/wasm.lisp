@@ -70,7 +70,8 @@
       n)))
 (defstruct import module name kind desc)
 (defstruct global type mutable init)
-(defstruct func index type locals body-start body-end)
+(defstruct func index type locals body-start body-end
+  code)                                 ; the octets its body is in; nil: the module's (only outline makes others)
 (defstruct elem mode table offset funcs)
 (defstruct data mode offset start end)
 (defstruct limits min max shared mem64)
@@ -210,6 +211,42 @@
                  (t nil))
                (setf (rd-pos r) end)))
     m))
+
+(defun func-octets (m f) (or (func-code f) (module-bytes m)))
+
+(defun uleb (n)
+  "A non-negative integer as LEB128, a list of octets"
+  (multiple-value-bind (rest low) (floor n 128) (if (zerop rest) (list low) (cons (logior low 128) (uleb rest)))))
+
+(defun outline (m f start end inputs output)
+  "Turn part of the body of function f of the module, what is between two places in the module's octets, into a function of its own, and
+   answer its index. The compiler had put a function in the place of its only call; this takes it out again.
+   The part has to be whole instructions that leave nothing on the stack and branch to nowhere outside. inputs: the locals it needs from
+   before, the new function's parameters in this order; output: the one local that is needed after it, and holds 0 before. All three
+   are for the caller to know."
+  (let* ((bytes (module-bytes m)) (params (functype-params (aref (module-types m) (func-type f)))) (count (length inputs))
+         (types (coerce (append params (loop for (n . vt) in (func-locals f) append (make-list n :initial-element vt))) 'vector))
+         (type (make-functype :params (mapcar (lambda (i) (aref types i)) inputs) :results (list (aref types output))))
+         (index (+ (module-num-imported-funcs m) (length (module-funcs m)))))
+    (flet ((octets (&rest parts) (coerce (apply #'concatenate 'vector parts) 'octets))
+           (get-local (i) (cons #x20 (uleb i)))
+           (set-local (i) (cons #x21 (uleb i))))
+      ;; The body is as it was, so its locals keep their numbers. The first now hold the parameters, which go to their places all at
+      ;; once: one's place may be another's
+      (assert (and (equalp (functype-params type) (coerce (subseq types 0 count) 'list)) (>= output count)))
+      (let ((code (octets (loop for i below count append (get-local i))
+                          (loop for i in (reverse inputs) append (set-local i))
+                          (subseq bytes start end) (get-local output) '(#x0b)))
+            (rest (octets (subseq bytes (func-body-start f) start)
+                          (loop for i in inputs append (get-local i)) (cons #x10 (uleb index)) (set-local output)
+                          (subseq bytes end (func-body-end f)))))
+        (setf (module-funcs m) (concatenate 'vector (module-funcs m)
+                                            (list (make-func :index index :type (length (module-types m))
+                                                             :locals (loop for i from count below (length types) collect (cons 1 (aref types i)))
+                                                             :code code :body-start 0 :body-end (length code))))
+              (module-types m) (concatenate 'vector (module-types m) (list type))
+              (func-code f) rest (func-body-start f) 0 (func-body-end f) (length rest))))
+    index))
 
 (defun func-type-of (m index)
   "Type of a function index (numbered sequentially, including imports)."

@@ -85,10 +85,25 @@ sh tests/run.sh                                           # all tests; or parts:
 `scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
-The tests run with another kernel in `UNKERNEL_WASM` too (the cache is by the kernel's MD5, so that both can be used in turn). unkernel's release base-v270102-4e37c25
-(Linux 7.4) runs, as fast as the one that is fetched, without a JIT and with `:jit t` (which leaves most code of x86-64 programs to kwemu), but not with `:jit :direct`: a JIT is refused with a kernel whose kwemu has an
-interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`). What is left then is `SKIPS=any sh tests/run.sh units linux`. It skips 3 tests in
-`linux-c`, and fails at one check of `fetch`, which says that the kernel is not the one that is fetched.
+The tests run with another kernel in `UNKERNEL_WASM` too (the cache is by the kernel's MD5, so that both can be used in turn). unkernel's
+release base-v270102-4e37c25 (Linux 7.4) runs about as fast as the one that is fetched, without a JIT and with both; x86-64 programs are
+left to kwemu, wholly with `:jit :direct` and mostly with `:jit t`. All tests pass but one check of `fetch`, which says that the kernel
+is not the one that is fetched.
+
+What cl-linux knows of a kernel is by its MD5, and has to be found anew for the next one:
+
+- `*fixes*` and `*inlined*` in `src/fix.lisp`: the faults that are put right as it is translated, and kwemu's interpreter `kw_run`, which
+  `:jit :direct` replaces. In Linux 7.4 the compiler had put it into the function that calls it, and it is taken out again.
+  For a kernel without a `kw_run`, `translate-test.lisp` prints the places that could be it.
+- `*kwemu-places*` in `src/direct.lisp`: where kwemu keeps the exclusive monitor and which instructions it runs. `direct-test.lisp` finds
+  them, and prints them. For that it has to be told (`*own-cpu*`) where three of the kernel's variables are: `wasm_kw_cpu` and
+  `kw_cpu_size`, which `kw_cpu_setup` reads, and what `flush_tlb_mm` compares its argument with. Their translations show the addresses.
+- That everything which empties kwemu's TLB goes through a function that `direct-hooks` (`src/direct.lisp`) replaces. Were kwemu's
+  `flushAll` a part of some function instead of called by it, the guest would go on with pages that are no longer its own, and nothing
+  would tell. Translate every function, and look at which name it and which use the same fields of struct kw_cpu.
+
+A JIT is refused with a kernel whose kwemu has an interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`), and
+`:jit :direct` with one that has no `kw_run`.
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.

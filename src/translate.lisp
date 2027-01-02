@@ -383,7 +383,7 @@
          (params (functype-params ft))
          (results (functype-results ft))
          (fs (make-fstate :module m))
-         (r (make-rd (module-bytes m) (func-body-start f)))
+         (r (make-rd (func-octets m f) (func-body-start f)))
          (end (func-body-end f))
          (local-types (append params
                               (loop for (n . vt) in (func-locals f)
@@ -470,8 +470,8 @@
 
 (defparameter *loop-size* 80000
   "How large a loop is at most, in conses, to be a piece as a whole when it is larger than *piece-size*. Cut, it calls pieces at
-   every pass: that of kwemu's interpreter (66,000 conses in Linux 7.4) passed them up to 79 variables for each of the guest's
-   instructions, and took more than twice the time.")
+   every pass: that of kwemu's interpreter (66,000 conses in Linux 7.4), when it was still a part of user_mode_loop (*inlined*), passed
+   them up to 79 variables for each of the guest's instructions, and took more than twice the time.")
 
 (defun loop-p (x) (and (eq (first x) 'tagbody) (some #'atom (rest x))))
 

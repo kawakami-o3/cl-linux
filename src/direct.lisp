@@ -27,7 +27,6 @@
 (defconstant +cpu-icount+ 32)
 (defconstant +cpu-event+ 40)
 (defconstant +cpu-size+ 64)            ; what of it is public
-(defconstant +cpu-all+ (* 9 1024 1024) "KW_CPU_SIZE: with what is kwemu's own")
 (defconstant +regs-pc+ 256)
 (defconstant +regs-nzcv+ 264)
 (defconstant +regs-tpidr+ 280)
@@ -156,7 +155,7 @@
         do (setf (st64 o) +no-tag+ (st64 (+ o 8)) 0)))
 
 (defun/d flush-all ()
-  "After kw_set_pgd and kw_flush_tlb_all"
+  "After kwemu's own TLB was emptied"
   (count-direct :flushes)
   (if (> **nfilled** 128)
       (dotimes (i 1024) (clear-set i))
@@ -390,6 +389,7 @@
          (unless (and (logbitp 22 w) (or (not (logbitp 21 w)) (and (not (logbitp 23 w)) (logbitp 31 w)))) (range base 16)))
         ((is w #xbe000000 #x0c000000) (unless (logbitp 22 w) (range base 64))) ; structures
         ((is w #x3b000000 #x18000000) nil)
+        ((is w #x3fe00c00 #x19000000) (range (+ base (sext (bits w 20 12) 9)) (ash 1 (bits w 31 30)))) ; STLUR
         ((is w #x38000000 #x28000000)
          (unless (logbitp 22 w)
            (let* ((opc (bits w 31 30)) (scale (cond (simd (+ 2 opc)) ((= opc 2) 3) (t 2))))
@@ -451,6 +451,12 @@
         (r32 (+ cpu 44)) 0 (r64 (+ cpu 48)) 0 (r64 (+ cpu 56)) 0)
   kind)
 
+(defun/d branch-target (pc)
+  "Where a branch to pc, or the kernel's return to it, goes: the top byte is a tag when bit 55 is clear. A kwemu before the interface 10
+   faults there. Translated code comes back to Lisp with every pc of 2^48 or more (emit-dispatch), so nothing else has to look."
+  (declare (type u64 pc))
+  (if (or (logbitp 55 pc) (< **abi** 10)) pc (ldb (byte 56 0) pc)))
+
 (defun/d direct-run (cpu regs)
   "kw_run(cpu, regs): run guest code from regs until an event, and answer its kind."
   ;; An interrupt's function may leave translated code by a throw, past its way out: the guest's FPCR would stay
@@ -467,7 +473,8 @@
     (unless (and (<= cpu (- **ram** +cpu-size+)) (zerop (logand cpu 7))
                  (<= regs (- **ram** +regs-size+)) (zerop (logand regs 15)))
       (error "kw_run: struct kw_cpu at ~x and struct kw_regs at ~x are not in the guest's memory" cpu regs))
-    (setf left (r64 (+ cpu +cpu-budget+)))
+    (setf left (r64 (+ cpu +cpu-budget+))
+          (r64 (+ regs +regs-pc+)) (branch-target (r64 (+ regs +regs-pc+))))
     (when (= left 0) (return-from run-guest (direct-event cpu +ev-budget+ 0)))
     (let ((irq (r64 (+ cpu +cpu-irq+))))
       (if (and (/= irq 0) (<= irq (- **ram** 4)) (zerop (logand irq 3)))
@@ -521,7 +528,7 @@
                (declare (type (signed-byte 32) rest) (type (unsigned-byte 32) ran))
                (decf left ran)
                (setf (r64 (+ cpu +cpu-icount+)) (u64 (+ (r64 (+ cpu +cpu-icount+)) ran))
-                     pc (st64 +misc-pc+))
+                     pc (branch-target (st64 +misc-pc+)))
                (count-direct :native ran)
                (ecase (ldb (byte 3 0) word)
                  (#.+exit-lookup+ (count-direct :lookups))
@@ -572,128 +579,18 @@
 
 ;;; ---- The machine's start and end ----
 
-(defun words-equal (start end step value among)
-  "The offsets from start of the words of step (4 or 8) bytes that are value: of those among, or of all (:any)."
-  (declare (type index start end) (type (member 4 8) step) (type u64 value) (optimize speed))
-  (flet ((found (a) (declare (type index a)) (= value (if (= step 8) (r64 a) (r32 a)))))
-    (if (eq among :any)
-        (loop for a of-type index from start to (- end step) by step when (found a) collect (- a start))
-        (remove-if-not (lambda (off) (declare (type index off)) (found (the index (+ start off)))) (the list among)))))
-
-(defun call-with-kwemu (fn cpu-setup set-pgd run)
-  "Call fn with the means to try kwemu before the kernel runs: struct kw_cpu's address, the end of its part that is kwemu's
-   own, a struct kw_regs, a page of code, its address for the guest (one page of data is mapped after it), that page, and a
-   function that runs one instruction there from the registers as they are and answers the event. Memory and globals are as
-   before after it. nil when there is no room, or kwemu's place is not found."
-  (declare (type function fn cpu-setup set-pgd run))
-  (let* ((ram *ram-bytes*) (scratch-bytes (* 512 1024)) (scratch (- ram scratch-bytes)) (image (initial-memory-bytes))
-         (globals (cl-linux.kernel::kernel-globals))
-         (marker #x5a5a5a5a5000) (va #x2345678aa000) (tables scratch) (code (+ scratch #x4000)) (data (+ scratch #x5000))
-         (regs (+ scratch #x6000)))
-    (when (> image scratch) (return-from call-with-kwemu nil))
-    (let ((saved (make-array (ash image -3) :element-type 'u64))
-          (saved-scratch (make-array (ash scratch-bytes -3) :element-type 'u64)))
-      (flet ((save (into at) (sb-sys:with-pinned-objects (into)
-                               (sb-kernel:system-area-ub8-copy cl-linux.kernel::**mem** at (sb-sys:vector-sap into) 0 (* 8 (length into)))))
-             (restore (from at) (sb-sys:with-pinned-objects (from)
-                                  (sb-kernel:system-area-ub8-copy (sb-sys:vector-sap from) 0 cl-linux.kernel::**mem** at (* 8 (length from))))))
-        (save saved 0)
-        (save saved-scratch scratch)
-        (unwind-protect
-             (progn
-               (setf (cl-linux.kernel::global-at 0) (- ram 4096))
-               (funcall cpu-setup)
-               ;; kw_set_pgd says where the kernel's struct kw_cpu is
-               (funcall set-pgd marker)
-               (let ((at (words-equal 0 image 8 marker :any)))
-                 (when (and at (null (rest at)))
-                   (let ((cpu (- (first at) +cpu-pgd+)))
-                     (loop for shift in '(39 30 21 12) for table from tables by 4096
-                           do (setf (r64 (+ table (* 8 (logand 511 (ash va (- shift))))))
-                                    (if (= shift 12) (logior #b11011011 (ash (ash code -12) 10)) (logior 1 (ash (ash (+ table 4096) -12) 10)))))
-                     (setf (r64 (+ tables (* 3 4096) (* 8 (logand 511 (1+ (ash va -12)))))) (logior #b11010111 (ash (ash data -12) 10))
-                           (r64 cpu) 0 (r64 (+ cpu +cpu-irq+)) 0)
-                     (funcall set-pgd tables)
-                     (funcall fn cpu (min image (+ cpu +cpu-all+)) regs code va data
-                              (lambda (at)
-                                (setf (r64 (+ regs +regs-pc+)) (+ va (the (integer 0 4095) at))
-                                      (r64 (+ cpu +cpu-budget+)) 1)
-                                (logand (the integer (funcall run cpu regs)) #xffffffff)))))))
-          (restore saved 0)
-          (restore saved-scratch scratch)
-          (setf (cl-linux.kernel::kernel-globals) globals))))))
-
-(defun/d find-monitor (cpu end regs code va data run)
-  "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
-   different addresses and sizes there, and look for the words that follow them. True if each was found, in one place
-   only, and is all that an exclusive store goes by (with several CPUs it also goes by the value that was loaded).
-   For call-with-kwemu."
-  (declare (type function run))
-  (let ((addresses :any) (sizes :any))
-    ;; LDXRB, LDXR W, LDXP X, LDXRH, LDXR X of x1, then CLREX
-    (loop for (word size) in '((#x085f7c20 1) (#x885f7c20 4) (#xc87f0820 16) (#x485f7c20 2) (#xc85f7c20 8) (#xd5033f5f nil))
-          for i from 0
-          for address = (+ va 4096 (* 48 i))
-          do (setf (r32 (+ code (* 4 i))) word
-                   (r64 (+ regs 8)) address)
-             (unless (= (funcall run (* 4 i)) +ev-budget+) (return-from find-monitor nil))
-             (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
-             (when size (setf sizes (words-equal cpu end 4 size sizes))))
-    (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
-               ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
-               (progn
-                 (setf (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
-                       (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
-                 (loop for at in '(256 260) always (= (funcall run at) +ev-budget+) do (incf (r64 data))))
-               (= 0 (r64 (+ regs 16))))
-      (setf **resv-off** (first addresses) **resv-size-off** (first sizes))
-      t)))
+(defparameter *kwemu-places*
+  '(("a1d63fc7424d833577317ea2ac16e80c" 72 9427880 9427872)
+    ("6e46b60e8f7012786c4c6af92385f59c" 88 835568 835560))
+  "For each kernel, by its MD5, where kwemu keeps things in the part of struct kw_cpu that is its own: the exclusive monitor's address, how
+   many bytes it is for, and which optional instructions kwemu runs (KW_ISA_*, kw_set_isa). With a kernel that is not here, exclusives and
+   those instructions are kwemu's. direct-test.lisp finds them by trying kwemu, and compares.")
 
 (defparameter *isa-words*
   `((,+isa-aes+ #x4e284800 "AES") (,+isa-pmull+ #x0ee0e000 "PMULL") (,+isa-sha1+ #x5e280800 "SHA1") (,+isa-sha2+ #x5e282800 "SHA256")
     (,+isa-crc32+ #x1ac04000 "CRC32") (,+isa-lse+ #xb83f0020 "LSE") (,+isa-sha512+ #xcec08000 "SHA512") (,+isa-sha3+ #xce000000 "SHA3"))
   "Of each feature that is translated: its bit, an instruction that writes the register its last five bits name (LSE's adds
    0 to a word at X1), its name for macOS (host-isa has Linux's bits)")
-
-(defun find-isa (cpu end regs code va run)
-  "Where in struct kw_cpu kwemu keeps which optional instructions it runs (kw_set_isa), or nil: the one word whose bits
-   turn each of them off. For call-with-kwemu, before anything ran: kwemu's working words are still 0."
-  (declare (type function run) (type index cpu end regs code) (type u64 va))
-  (let ((at 1024) (candidates (loop with some = (logior (ash 1 +isa-aes+) (ash 1 +isa-sha1+) (ash 1 +isa-sha2+))
-                                    for a of-type index from (+ cpu +cpu-size+) to (- end 8) by 8
-                                    for v = (r64 a) when (and (< v 65536) (= (logand v some) some)) collect a)))
-    (flet ((runs-p (word)
-             ;; Another place and another register each time, should kwemu remember what it made of a word
-             (when (>= at 4096) (return-from find-isa nil))
-             (setf (r32 (+ code at)) (logior word (logand (ash at -2) 31))
-                   (r64 (+ regs 8)) (+ va 4096))
-             (let ((event (funcall run at)))
-               (incf at 4)
-               (cond ((= event +ev-budget+) t) ((= event +ev-illegal+) nil) (t (return-from find-isa nil))))))
-      (flet ((off-p (a bit word)
-               (let ((old (r64 a)))
-                 (setf (r64 a) (logandc2 old (ash 1 bit)))
-                 (unwind-protect (not (runs-p word)) (setf (r64 a) old)))))
-        (let ((aes (second (first *isa-words*))))
-          (when (and (<= (length candidates) 64) (runs-p aes))
-            (let ((found (remove-if-not (lambda (a) (off-p a +isa-aes+ aes)) candidates)))
-              (when (and found (null (rest found))
-                         (loop for (bit word) in *isa-words*
-                               always (and (off-p (first found) bit word) (eq (logbitp bit (r64 (first found))) (runs-p word)))))
-                (- (first found) cpu)))))))))
-
-(defun probe-kwemu (functions)
-  "Find the exclusive monitor and what optional instructions there are. A kernel where one cannot be found runs too: what
-   depends on it is kwemu's. functions answers the kernel's kw_cpu_setup, kw_set_pgd and kw_run."
-  (declare (type function functions))
-  (setf **monitor** nil **isa-off** nil)
-  (handler-case
-      (apply #'call-with-kwemu
-             (lambda (cpu end regs code va data run)
-               (setf **isa-off** (handler-case (find-isa cpu end regs code va run) (error () nil))
-                     **monitor** (handler-case (find-monitor cpu end regs code va data run) (error () nil))))
-             (funcall functions))
-    (error () (setf **monitor** nil **isa-off** nil))))
 
 (defun host-isa ()
   "The optional instructions that are translated and that this computer has"
@@ -764,8 +661,9 @@
       (clear-jump)
       (flush-all)
       (fill **stats** 0)
-      (setf **host-isa** (host-isa))
-      (probe-kwemu (lambda () (mapcar #'kernel-own-function '("kw_cpu_setup" "kw_set_pgd" "kw_run")))))))
+      (destructuring-bind (&optional monitor monitor-size isa) (cdr (assoc (module-digest) *kwemu-places* :test #'equal))
+        (setf **monitor** (and monitor t) **resv-off** (or monitor 0) **resv-size-off** (or monitor-size 0) **isa-off** isa))
+      (setf **host-isa** (host-isa) **abi** (or (kwemu-abi) 0)))))
 
 (defun forget-direct-areas-of-state ()
   (when (typep *direct* 'direct-state) (let ((*d* *direct*)) (setf **areas** nil))))
@@ -781,11 +679,6 @@
 
 ;;; ---- The kernel's functions that are replaced ----
 
-(defun kernel-own-function (name)
-  "The kernel's function, not what is in its place."
-  (let* ((i (kernel-function-index name)) (fn (ensure-compiled i)) (saved (assoc (func-name i) *direct-saved*)))
-    (if (and saved (eq fn (third saved))) (second saved) fn)))
-
 (defmacro with-direct-machine ((own &rest args) &body body)
   "In place of the kernel's function own: body if this kernel's machine runs its guest's code here, with its state; else own."
   `(let ((d *direct*))
@@ -793,16 +686,23 @@
          (let ((*d* d)) ,@body)
          (funcall (the function ,own) ,@args))))
 
+(defparameter *flush-all-name* ".Lemu.kwemu.Cpu.flushAll")
+
 (defun direct-hooks ()
-  (list (cons "kw_run" (lambda (fn)
-                         (setf **kwemu** fn)
-                         (lambda (cpu regs) (with-direct-machine (fn cpu regs) (direct-run cpu regs)))))
-        (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (with-direct-machine (fn pgd) (funcall fn pgd) (flush-all) 0))))
-        (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (with-direct-machine (fn) (funcall fn) (flush-all) 0))))
-        (cons "kw_flush_tlb_range"
-              (lambda (fn)
-                (lambda (cpu start end)
-                  (with-direct-machine (fn cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0))))))
+  "The kernel's functions that ours take the place of: of each its name, and what makes ours of it. kwemu's interpreter, and all that
+   empties the TLB: kwemu's function for that, where the kernel still has it (Linux 7.4) and the others call it; else those it is in."
+  (append
+   (list (cons "kw_run" (lambda (fn)
+                          (setf **kwemu** fn)
+                          (lambda (cpu regs) (with-direct-machine (fn cpu regs) (direct-run cpu regs)))))
+         (cons "kw_flush_tlb_range"
+               (lambda (fn)
+                 (lambda (cpu start end)
+                   (with-direct-machine (fn cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0)))))
+   (if (kernel-has-p *flush-all-name*)
+       (list (cons *flush-all-name* (lambda (fn) (lambda (cpu) (with-direct-machine (fn cpu) (funcall fn cpu) (flush-all) 0)))))
+       (list (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (with-direct-machine (fn pgd) (funcall fn pgd) (flush-all) 0))))
+             (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (with-direct-machine (fn) (funcall fn) (flush-all) 0))))))))
 
 (defun replace-kernel-functions ()
   "Put ours in the place of the kernel's, where they are not: they stay there, for all machines, but are lost when the functions
@@ -816,7 +716,7 @@
                        (fdefinition symbol) ours))))))
 
 (defun direct-stats (&optional (*d* *d*))
-  "Counts; :monitor, whether exclusives are translated (find-monitor); :isa, the optional instructions that are, as bits of
+  "Counts; :monitor, whether exclusives are translated (*kwemu-places*); :isa, the optional instructions that are, as bits of
    unkernel's KW_ISA_*, when the guest ran last."
   (append (loop for name in *direct-stat-names* for i from 0 append (list name (aref **stats** i)))
           (list :monitor **monitor** :isa **isa**)))

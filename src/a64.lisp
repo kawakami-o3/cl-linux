@@ -63,7 +63,7 @@
 ;;; ---- The code being made (its state is in direct-state.lisp) ----
 
 ;; Instructions that the kernel can turn off, or that a kwemu does not know: bits of unkernel's KW_ISA_*. Those kwemu runs
-;; now and the host has are translated; none, when it is not known what kwemu runs (find-isa)
+;; now and the host has are translated; none, when it is not known what kwemu runs (*kwemu-places*)
 (defconstant +isa-aes+ 0)
 (defconstant +isa-pmull+ 1)
 (defconstant +isa-sha1+ 2)
@@ -565,6 +565,20 @@
   (tlb-check t 6)
   (insert-page-offset +t1+ +t0+)
   (loop for off from 0 below 64 by 16 do (stp-x +zr+ +zr+ +t1+ off)))
+
+(defun/d load-base (rn size write)
+  "The register the guest's register rn is in, for the base of an access; t3 if it has none, and then t2 is lost too. SP has to be
+   a multiple of 16 there, in kwemu since the interface 10. If it is not, this leaves as aligned-address does, and kwemu raises the event."
+  (let ((r (load-reg rn +t3+)))
+    (when (and (= rn 31) (>= **abi** 10))
+      (ubfx +t2+ r 0 4)
+      (cbnz-x +t2+)
+      (let ((k **k**) (pc (insn-pc)))
+        (later (lambda ()
+                 (str-imm 3 r +st+ +misc-va+)
+                 (exit-at pc (exit-word +exit-miss+ :refund (- **n** k) :size size :write write))))))
+    r))
+
 (defun/d tlb-check (write size)
   "Check an access of 2^size bytes at t0, and leave the host address of its page in t1. An entry is found by the first
    byte's page and tagged with the last one's, so an access of two pages always misses. The second way is looked at out
@@ -597,10 +611,10 @@
            (loaded (g r) (when (and load (not simd) (/= g 31)) (finish-reg g r))))
       (case mode
         (:literal (mov-const +t0+ (u64 (+ (insn-pc) imm))))
-        (:reg (let ((base (load-reg rn +t3+)) (index (load-reg-zr (bits w 20 16) +t2+)))
+        (:reg (let ((base (load-base rn size (not load))) (index (load-reg-zr (bits w 20 16) +t2+)))
                 (put (logior #x8b200000 (ash index 16) (ash (bits w 15 13) 13) (ash (if (logbitp 12 w) size 0) 10)
                               (ash base 5) +t0+))))
-        (t (add-const +t0+ (load-reg rn +t3+) (if (eq mode :post) 0 imm))))
+        (t (add-const +t0+ (load-base rn size (not load)) (if (eq mode :post) 0 imm))))
       (tlb-check (not load) (if pair (1+ size) size))
       (if pair
           (let ((r1 (data-reg rt +t2+)) (r2 (data-reg rt2 +t3+)))
@@ -620,7 +634,7 @@
 (defun/d aligned-address (rn scale write)
   "The guest's register rn in t0. What is no multiple of 2^scale leaves as a miss does; filling the TLB does not help it,
    and then it is kwemu's."
-  (add-imm +t0+ (load-reg rn +t3+) 0)
+  (add-imm +t0+ (load-base rn scale write) 0)
   (when (plusp scale)
     (ubfx +t2+ +t0+ 0 scale)
     (cbnz-x +t2+)
@@ -721,7 +735,7 @@
    The check is of a power of 2: 3 registers near a page's end may go to kwemu though all of them are in the page."
   (let ((bytes (structure-bytes w)) (rn (bits w 9 5)) (rm (bits w 20 16)))
     (when bytes
-      (add-imm +t0+ (load-reg rn +t3+) 0)
+      (add-imm +t0+ (load-base rn (integer-length (1- bytes)) (not (logbitp 22 w))) 0)
       (tlb-check (not (logbitp 22 w)) (integer-length (1- bytes)))
       (insert-page-offset +t1+ +t0+)
       (put (dpb +t1+ (byte 5 5) (logandc2 w #x009f0000))) ; no writeback, no Rm

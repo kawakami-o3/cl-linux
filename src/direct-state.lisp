@@ -54,11 +54,12 @@
   (**fetch-flushes** (make-array 1024 :element-type 'fixnum :initial-element -1) (simple-array fixnum (1024)))
   (**filled** (make-array 128 :element-type 'fixnum) (simple-array fixnum (128))) ; TLB sets filled since the last flush of all
   (**nfilled** 129 fixnum)              ; 129: more than there is room for
-  ;; What was found out about kwemu and the host (probe-kwemu, host-isa)
-  (**monitor** nil t)                   ; whether +misc-resv+ is known (find-monitor): else exclusives are kwemu's
+  ;; What is known of kwemu and the host (*kwemu-places*, host-isa)
+  (**abi** 0 (unsigned-byte 32))        ; the version of kwemu's interface
+  (**monitor** nil t)                   ; whether +misc-resv+ is known: else exclusives are kwemu's
   (**resv-off** 0 index)                ; the exclusive monitor's address in struct kw_cpu, and its size
   (**resv-size-off** 0 index)
-  (**isa-off** nil (or null index))     ; where struct kw_cpu says which optional instructions kwemu runs, or nil (find-isa)
+  (**isa-off** nil (or null index))     ; where struct kw_cpu says which optional instructions kwemu runs, or nil
   (**host-isa** 0 (unsigned-byte 16))   ; those the host has, of the ones that are translated
   (**isa** 0 (unsigned-byte 16))        ; those that are translated now
   ;; Counts, and the last block that verify-block refused: (pc word reason)
