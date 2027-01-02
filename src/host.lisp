@@ -1010,7 +1010,7 @@
 
 ;;; ---- Default locations ----
 
-(defparameter *translator-version* "6"
+(defparameter *translator-version* "7"
   "Bump when the translator's output, or a fix (fix.lisp), changes. It is part of the cache's location, so stale caches are not used.")
 
 (defvar *kernel-digests* (make-hash-table :test 'equal :synchronized t)

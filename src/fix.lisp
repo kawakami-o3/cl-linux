@@ -2,7 +2,7 @@
 ;;;;
 ;;;; The kernel is a wasm file made elsewhere. What is wrong in it, and matters here, is put right in the Lisp its
 ;;;; functions are translated to: a fix replaces a few calls and loads of the function's form, as the kernel's own fix
-;;;; does in C. The forms name the wasm's locals (V0, V1, ...) and the offsets of the kernel's structs, which differ between
+;;;; does in C, or puts something around the whole. The forms name the wasm's locals (V0, V1, ...) and the offsets of the kernel's structs, which differ between
 ;;;; builds: a fix is for the kernels it was written for, known by their MD5, and others are left alone. What differs is in
 ;;;; the kernel's layout, which the fix gets. Most of it is only in what a fix puts in: a wrong number there is no error here,
 ;;;; and translate-test.lisp compares it with what the kernel's other functions use.
@@ -133,6 +133,20 @@
               `(progn (setf ,(field 'v1 536) ,size)
                       (when (< (u64 ,(field 'v1 544)) (u64 ,size)) (setf ,(field 'v1 544) ,size)))))) ; zero_point
 
+(defun fix-terminal-end (form call layout)
+  "n_tty_read, what reads a terminal, here the end that kwtty has of a program's. Without input it waits for what is on its way from
+   the other end, looks again, and then asks whether that is closed: it may have been written to and closed during the wait, and
+   EIO, the end, was the answer though the last output was still to come. We know of no fix in Linux. What was written before the
+   close is on its way by now, so a second look waits for it; if the other end was opened again meanwhile, its answer is right too."
+  (declare (ignore call layout))
+  (destructuring-bind (defun name parameters declaration &rest body) form
+    (let ((look `(look ,@parameters)))
+      `(,defun ,name ,parameters ,declaration
+         (flet ((look ,parameters ,declaration ,@body))
+           (declare (notinline look))
+           (let ((result ,look))
+             (if (= result -5) ,look result)))))))
+
 (defparameter *fixes*
   '(("a1d63fc7424d833577317ea2ac16e80c" ; unkernel v0.3.0-261207-8a09fc1: Linux 7.3.8
      (:inode v5 :position v7 :length v3
@@ -142,15 +156,17 @@
      ("netfs_unbuffered_write" . fix-writes)
      ("v9fs_file_splice_read" . fix-splices)
      ("v9fs_refresh_inode_dotl" . fix-refresh)
-     ("v9fs_stat2inode_dotl" . fix-growth))
-    ("6e46b60e8f7012786c4c6af92385f59c" ; unkernel base-v270102-4e37c25: Linux 7.4, and the last of these is mended
+     ("v9fs_stat2inode_dotl" . fix-growth)
+     ("n_tty_read" . fix-terminal-end))
+    ("6e46b60e8f7012786c4c6af92385f59c" ; unkernel base-v270102-4e37c25: Linux 7.4, where fix-growth's is mended
      (:inode v4 :position v2 :length v6
       :i-size 80 :i-rwsem 152 :netfs-flags 568 :nrpages 72
       :origin 596 :direct-write 10 :mapping 72 :start 512 :transferred 480)
      ("netfs_unbuffered_write_iter" . fix-appends)
      ("netfs_unbuffered_write" . fix-writes)
      ("v9fs_file_splice_read" . fix-splices)
-     ("v9fs_refresh_inode_dotl" . fix-refresh)))
+     ("v9fs_refresh_inode_dotl" . fix-refresh)
+     ("n_tty_read" . fix-terminal-end)))
   "For each kernel, by its MD5: its layout, then its functions to fix, and what does it. That gets the function's defun, a function
    that makes a call of the kernel's function of a name, and the layout; it returns the new defun.
    The layout: the locals of netfs_unbuffered_write_iter that hold the inode, the position and how much is to be written; the offsets

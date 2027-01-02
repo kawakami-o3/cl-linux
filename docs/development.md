@@ -50,10 +50,10 @@
   `scripts/first-functions.lisp`) are compiled at once in forks and kept as one file (`src/pack.lisp`).
   Of the others, those that have come together since are put into a second file when a machine starts.
 - **Faults of the kernel** that lose or falsify data, and are not corrected in any release yet, are corrected in `src/fix.lisp`: it replaces a few
-  calls and loads in the translated functions, some of them as Linux's own later fixes do in C. They are for the builds of the kernel that are listed there, known by their MD5, each with the offsets of its structs; any other runs as it is.
-  Now these are faults of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, programs that
+  calls and loads in the translated functions, some of them as Linux's own later fixes do in C, or wraps one. They are for the builds of the kernel that are listed there, known by their MD5, each with the offsets of its structs; any other runs as it is.
+  One is of terminals: a program that ended right after its last output lost that now and then. The others are of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, programs that
   appended to one file at the same time overwrote each other's lines, and what the host added to a file that the guest had read was
-  zeros to the guest. Group `mount` of `tests/linux-test.lisp` fails with a kernel that has them, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
+  zeros to the guest. Group `terminal` of `tests/linux-test.lisp` fails with a kernel that has the first, and group `mount` with one that has the others, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
   kernel has corrected goes, and the rest gets its layout.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
