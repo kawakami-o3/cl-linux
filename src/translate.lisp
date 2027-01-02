@@ -358,6 +358,44 @@
     (#x3a sb-sys:sap-ref-8 8) (#x3b sb-sys:sap-ref-16 16)
     (#x3c sb-sys:sap-ref-8 8) (#x3d sb-sys:sap-ref-16 16) (#x3e sb-sys:sap-ref-32 32)))
 
+(defparameter *atomic-types*
+  ;; In the order of the instructions: each operation has one of every kind
+  '((:i32 32) (:i64 64) (:i32 8) (:i32 16) (:i64 8) (:i64 16) (:i64 32))
+  "The result's type and the width in memory")
+
+(defun translate-atomic (fs r)
+  "An instruction with the prefix 0xfe (atomic.lisp)."
+  (let ((sub (rd-uleb r)))
+    (when (= sub #x03)                                                   ; atomic.fence
+      (rd-u8 r)
+      (emit fs '(cl-linux.kernel::atomic.fence))
+      (return-from translate-atomic))
+    (unless (or (<= sub #x02) (<= #x10 sub #x4e)) (error "unsupported opcode #xfe #x~2,'0x" sub))
+    (rd-uleb r)
+    (let ((off (rd-offset r)))
+      (flet ((address (a) `(cl-linux.kernel::ea ,a ,off))
+             (push-value (vt bits form)
+               (push-expr fs vt (cond ((and (eq vt :i32) (= bits 32)) `(cl-linux.kernel::w32 ,form))
+                                      ((= bits 64) `(cl-linux.kernel::w64 ,form))
+                                      (t form)))))
+        (case sub
+          (#x00 (let* ((count (spop fs)) (a (spop fs)))
+                  (push-expr fs :i32 `(cl-linux.kernel::atomic-notify ,(address a) (cl-linux.kernel::u32 ,count)))))
+          ((#x01 #x02) (let* ((timeout (spop fs)) (expected (spop fs)) (a (spop fs)))
+                         (push-expr fs :i32 `(cl-linux.kernel::atomic-wait ,(if (= sub #x01) 32 64) ,(address a) ,expected ,timeout))))
+          (t (multiple-value-bind (operation type) (floor (- sub #x10) 7)
+               (destructuring-bind (vt bits) (nth type *atomic-types*)
+                 (case operation
+                   (0 (push-value vt bits `(cl-linux.kernel::atomic.load ,bits cl-linux.kernel::mem ,(address (spop fs)))))
+                   (1 (let* ((v (spop fs)) (a (spop fs)))
+                        (emit fs `(cl-linux.kernel::atomic.store ,bits cl-linux.kernel::mem ,(address a) ,v))))
+                   (8 (let* ((new (spop fs)) (expected (spop fs)) (a (spop fs)))
+                        (push-value vt bits `(cl-linux.kernel::atomic.cmpxchg ,bits ,(if (eq vt :i32) 32 64) cl-linux.kernel::mem
+                                                                              ,(address a) ,expected ,new))))
+                   (t (let* ((v (spop fs)) (a (spop fs)))
+                        (push-value vt bits `(cl-linux.kernel::atomic.rmw ,(nth (- operation 2) '(+ - logand logior logxor :xchg))
+                                                                          ,bits cl-linux.kernel::mem ,(address a) ,v)))))))))))))
+
 (defun call-form (fs index args)
   (let ((nimp (module-num-imported-funcs (fs-module fs))))
     (if (< index nimp)
@@ -723,6 +761,7 @@
               (11 (rd-u8 r))
               ((12 14) (rd-uleb r) (rd-uleb r))
               ((13 15 16 17) (rd-uleb r)))))
+    (#xfe (if (= (rd-uleb r) #x03) (rd-u8 r) (progn (rd-uleb r) (rd-uleb r))))
     (t (when (<= #x28 op #x3e) (rd-uleb r) (rd-uleb r)))))
 
 (defun rd-offset (r)
@@ -828,6 +867,12 @@
          (case sub
            ((0 1 2 3) (push-expr fs :i32 `(cl-linux.kernel::trunc-sat ,(spop fs) 32 ,(evenp sub))))
            ((4 5 6 7) (push-expr fs :i64 `(cl-linux.kernel::trunc-sat ,(spop fs) 64 ,(evenp sub))))
+           (8 (let ((segment (rd-uleb r)))
+                (rd-u8 r)
+                (let* ((n (spop fs)) (s (spop fs)) (d (spop fs)))
+                  (emit fs `(cl-linux.kernel::memory-init ,segment ,d ,s ,n)))))
+           ;; data.drop: the segment stays readable, in the module's octets
+           (9 (rd-uleb r))
            (10 (rd-u8 r) (rd-u8 r)
             (let* ((n (spop fs)) (s (spop fs)) (d (spop fs)))
               (emit fs `(cl-linux.kernel::memory-copy ,d ,s ,n))))
@@ -836,5 +881,6 @@
               (emit fs `(cl-linux.kernel::memory-fill ,d ,v ,n))))
            (t (pushnew (list :fc sub) (fs-unsupported fs) :test #'equal)
             (emit fs `(cl-linux.kernel::trap ,(format nil "unsupported 0xfc ~d" sub)))))))
+      ((= op #xfe) (translate-atomic fs r))
       (t (pushnew op (fs-unsupported fs))
          (error "unsupported opcode #x~2,'0x at ~d" op (1- (rd-pos r)))))))

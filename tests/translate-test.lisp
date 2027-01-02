@@ -462,6 +462,173 @@
       (check "the function has it no more, and the module's octets are as they were" (and (null (framed-parts m f)) (equalp copy (module-bytes m))))
       (check "and the stack" (= 1000 (cl-linux.kernel::global-at 0))))))
 
+;;; ---- Atomic instructions (a kernel for several processors) ----
+;; Every read, write and change, of every width, against the same on Lisp's integers, with the octets around it. The address is b, which
+;; has higher bits set; the offset 16
+(let ((values (list 0 1 -1 #x80 #xff #x100 #x8000 #xffff #x7fffffff (ash 1 31) #xffffffff (ash 1 32) #x123456789abcdef0 (- (expt 2 63)) (1- (expt 2 63))))
+      (kinds '(("i32" 32 32) ("i64" 64 64) ("i32" 32 8) ("i32" 32 16) ("i64" 64 8) ("i64" 64 16) ("i64" 64 32)))
+      (mem cl-linux.kernel::**mem**) (around #x5aa55aa55aa55aa5))
+  (labels ((log2 (bits) (1- (integer-length (floor bits 8))))
+           (low (bits x) (ldb (byte bits 0) x))
+           (bits-at (a bits) (loop for i below (floor bits 8) sum (ash (sb-sys:sap-ref-8 mem (+ a i)) (* 8 i))))
+           (place (bits x) (loop for a in '(4096 4104 4112 4120 4128) do (setf (sb-sys:sap-ref-64 mem a) around))
+             (loop for i below (floor bits 8) do (setf (sb-sys:sap-ref-8 mem (+ 4112 i)) (ldb (byte 8 (* 8 i)) x))))
+           (rest-kept-p (bits) (and (= around (sb-sys:sap-ref-64 mem 4104) (sb-sys:sap-ref-64 mem 4120))
+                                    (or (= bits 64) (= (ash around (- bits)) (ash (sb-sys:sap-ref-64 mem 4112) (- bits))))))
+           ;; The local i as an operand, and a result as an i64
+           (operand (i type) `(#x20 ,i ,@(when (= type 32) '(#xa7))))
+           (code (sub type bits operands result)
+             (compiled `(#x20 1 #xa7 ,@(loop for i in operands append (operand i type)) #xfe ,@(uleb sub) ,(log2 bits) 16
+                         ,@(if result (when (= type 32) '(#xad)) '(#x42 0)))))
+           (ok (name fn bits old arguments result new)
+             (place bits old)
+             (let ((got (apply fn (first arguments) (+ 4096 (ash 7 32)) (if (rest arguments) (list (second arguments) 0) (list 0 0)))))
+               (or (and (= got (s64 result)) (= (bits-at 4112 bits) new) (rest-kept-p bits))
+                   (progn (format t "~&~a of ~x with ~x: ~x, and ~x in memory~%" name old arguments got (bits-at 4112 bits)) nil)))))
+    (loop for (type-name type bits) in kinds for k from 0
+          for suffix = (if (= type bits) type-name (format nil "~a, ~d bits" type-name bits))
+          do (let ((fn (code (+ #x10 k) type bits '() t)))
+               (check (format nil "atomic load (~a)" suffix)
+                      (loop for v in values always (ok "load" fn bits (low bits v) '(0) (low bits v) (low bits v)))))
+             (let ((fn (code (+ #x17 k) type bits '(0) nil)))
+               (check (format nil "atomic store (~a)" suffix)
+                      (loop for v in values always (ok "store" fn bits 77 (list v) 0 (low bits v)))))
+             (loop for (name first f) in `(("add" #x1e ,#'+) ("sub" #x25 ,#'-) ("and" #x2c ,#'logand) ("or" #x33 ,#'logior) ("xor" #x3a ,#'logxor)
+                                           ("xchg" #x41 ,(lambda (old v) (declare (ignore old)) v)))
+                   for fn = (code (+ first k) type bits '(0) t)
+                   do (check (format nil "atomic ~a (~a)" name suffix)
+                             (loop for old in values
+                                   always (loop for v in values
+                                                always (ok name fn bits (low bits old) (list v) (low bits old) (low bits (funcall f old v)))))))
+             ;; What is expected counts with all its bits, also where the value in memory has fewer
+             (let ((fn (code (+ #x48 k) type bits '(0 2) t)))
+               (check (format nil "atomic cmpxchg (~a)" suffix)
+                      (loop for old in values for o = (low bits old)
+                            always (loop for expected in (list* o (- o (ash 1 bits)) values)
+                                         always (ok "cmpxchg" fn bits o (list expected 12345) o
+                                                    (if (= o (low type expected)) (low bits 12345) o)))))))
+    (check "a fence, and what follows it" (= 5 (run '(#xfe 3 0 #x20 0) 5)))
+    (check "an atomic load is made though nobody wants its value" (search "ATOMIC.LOAD" (prin1-to-string (form-of '(#x20 0 #xa7 #xfe #x11 3 0 #x1a #x42 0)))))))
+
+(defun on-threads (n function)
+  "Call function with 0 .. n-1, each on a thread of its own with the state. Returns the values."
+  (let ((state (current-state)))
+    (mapcar #'sb-thread:join-thread
+            (loop for i below n collect (let ((i i)) (sb-thread:make-thread (lambda () (with-state (state) (funcall function i)))))))))
+
+;; Several threads change one word: nothing is lost
+(loop for (name first start expected) in `(("add" #x1e 0 80000) ("sub" #x25 0 ,(- 80000)))
+      do (loop for (kind bits) in '((1 64) (6 32) (5 16) (4 8))
+               do (let ((fn (compiled `(#x20 1 #xa7 #x20 0 #xfe ,(+ first kind) ,(1- (integer-length (floor bits 8))) 0))))
+                    (declare (function fn))
+                    (setf (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 4096) start)
+                    (on-threads 4 (lambda (i) (declare (ignore i)) (dotimes (j 20000) (funcall fn 1 4096 0 0))))
+                    (check (format nil "four threads' ~a, ~d bits" name bits)
+                           (= (ldb (byte bits 0) expected) (ldb (byte bits 0) (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 4096)))))))
+;; Each thread has a bit of its own, which it alone sets and clears: it finds it as it left it
+(let ((set (compiled '(#x20 1 #xa7 #x20 0 #xfe #x34 3 0))) (clear (compiled '(#x20 1 #xa7 #x20 0 #xfe #x2d 3 0))))
+  (declare (function set clear))
+  (setf (sb-sys:sap-ref-64 cl-linux.kernel::**mem** 4096) 0)
+  (check "four threads' bits in one word"
+         (equal '(t t t t)
+                (on-threads 4 (lambda (i) (loop repeat 20000 always (and (not (logbitp i (funcall set (ash 1 i) 4096 0 0)))
+                                                                         (logbitp i (funcall clear (lognot (ash 1 i)) 4096 0 0)))))))))
+
+;; One order for all: two threads each store to a word of their own and then read the other's. One of them has to see the other's store.
+;; With a plain store and load both find the old value now and then.
+;; The last is the kernel's barrier between a plain store and load: an atomic store and load of some word of the thread's own
+(loop for (name . body) in `(,@(loop for (name store load align) in '(("atomic, 64 bits" #x18 #x11 3) ("atomic, 32 bits" #x1d #x16 2)
+                                                                      ("atomic, 16 bits" #x1c #x15 1) ("atomic, 8 bits" #x1b #x14 0))
+                                     collect `(,name #x20 0 #xa7 #x42 1 #xfe ,store ,align 0 #x20 1 #xa7 #xfe ,load ,align 0))
+                             ("with a barrier between them" #x20 0 #xa7 #x42 1 #x37 3 0 #x20 2 #xa7 #x41 0 #xfe #x17 2 0
+                              #x20 2 #xa7 #xfe #x10 2 0 #x1a #x20 1 #xa7 #x29 3 0))
+      do (let ((fn (compiled body)) (n 100000) (mem cl-linux.kernel::**mem**)
+               (saw (list (make-array 100000 :element-type 'bit) (make-array 100000 :element-type 'bit))))
+           (declare (function fn) (fixnum n) (type sb-sys:system-area-pointer mem))
+           ;; A round's words are far apart; both start it together
+           (flet ((ready (i) (+ 8192 (* 256 i))) (word (i round) (+ 65536 (* 131072 i) (* 64 (mod round 1024)))))
+             (setf (sb-sys:sap-ref-64 mem (ready 0)) 0 (sb-sys:sap-ref-64 mem (ready 1)) 0)
+             (dotimes (i 2) (dotimes (round 1024) (setf (sb-sys:sap-ref-64 mem (word i round)) 0)))
+             (on-threads 2 (lambda (i)
+                             (let ((mine (nth i saw)))
+                               (loop for round of-type fixnum from 1 below n
+                                     do (setf (sb-sys:sap-ref-64 mem (word i (+ round 512))) 0) ; long before its turn
+                                        (sb-thread:barrier (:memory))
+                                        (setf (sb-sys:sap-ref-64 mem (ready i)) round)
+                                        (loop for n of-type fixnum from 1 until (>= (sb-sys:sap-ref-64 mem (ready (- 1 i))) round)
+                                              ;; They may have to share a processor
+                                              do (when (zerop (mod n 10000)) (sb-thread:thread-yield)))
+                                        (setf (sbit mine round) (logand 1 (funcall fn (word i round) (word (- 1 i) round) (+ 12288 (* 256 i)) 0))))))))
+           (check (format nil "a store and a load, ~a: one of two threads sees the other's" name)
+                  (loop for round from 1 below n never (= 0 (sbit (first saw) round) (sbit (second saw) round))))))
+
+;; Waiting for a word
+(let ((wait32 (compiled '(#x20 0 #xa7 #x20 1 #xa7 #x20 2 #xfe 1 2 0 #xac))) (wait64 (compiled '(#x20 0 #xa7 #x20 1 #x20 2 #xfe 2 3 0 #xac)))
+      (notify (compiled '(#x20 0 #xa7 #x20 1 #xa7 #xfe 0 2 0 #xac))) (mem cl-linux.kernel::**mem**) (state (current-state)))
+  (labels ((waiting () (length *atomic-waiters*))
+           (until-waiting (n) (loop repeat 5000 until (= (waiting) n) do (sleep 0.001) finally (return (= (waiting) n))))
+           (waiter (fn address expected &optional (timeout -1))
+             (sb-thread:make-thread (lambda () (with-state (state) (handler-case (funcall fn address expected timeout 0) (stack-dropped () :stopped))))))
+           (end (thread) (sb-thread:join-thread thread :timeout 20 :default :hangs)))
+    (setf (sb-sys:sap-ref-64 mem 4096) #xfffffffffffffffe (sb-sys:sap-ref-64 mem 4104) 0)
+    (check "a wait for a word that has another value" (and (= 1 (funcall wait32 4096 5 -1 0)) (= 1 (funcall wait64 4096 #xfffffffe -1 0))))
+    ;; 30 ms, by a clock that may be coarse
+    (check "the time runs out" (let ((start (get-internal-real-time)))
+                                 (and (= 2 (funcall wait32 4096 -2 30000000 0)) (= 2 (funcall wait64 4096 -2 0 0))
+                                      (<= 0.02 (/ (- (get-internal-real-time) start) internal-time-units-per-second)) (= 0 (waiting)))))
+    (check "nobody to notify" (= 0 (funcall notify 4096 -1 0 0)))
+    (let ((first (waiter wait32 4096 -2)))
+      (check "it waits" (until-waiting 1))
+      (let* ((second (waiter wait64 4096 -2)) (two (until-waiting 2)) (other (waiter wait32 4104 0)))
+        (check "and two more" (and two (until-waiting 3)))
+        (check "a count of 0 ends no wait" (and (= 0 (funcall notify 4096 0 0 0)) (= 3 (waiting))))
+        (check "the first to come is the first notified" (and (= 1 (funcall notify 4096 1 0 0)) (eql 0 (end first)) (sb-thread:thread-alive-p second)))
+        (check "all of one address" (and (= 1 (funcall notify 4096 -1 0 0)) (eql 0 (end second)) (= 1 (waiting))))
+        (check "and of the other" (and (= 1 (funcall notify 4104 5 0 0)) (eql 0 (end other))))))
+    ;; No notification is lost between the look at the word and the sleep: each waits for the other 20,000 times
+    (setf (sb-sys:sap-ref-64 mem 4096) 0)
+    (let ((store (compiled '(#x20 0 #xa7 #x20 1 #xfe #x1d 2 0 #x42 0))))
+      (check "two threads in turns, none is left asleep"
+             (let ((threads (loop for me below 2
+                                  collect (let ((me me))
+                                            (sb-thread:make-thread
+                                             (lambda ()
+                                               (with-state (state)
+                                                 (loop repeat 20000
+                                                       do (loop until (= (sb-sys:sap-ref-32 mem 4096) me) do (funcall wait32 4096 (- 1 me) -1 0))
+                                                          (funcall store 4096 (- 1 me) 0 0)
+                                                          (funcall notify 4096 1 0 0))
+                                                 :done)))))))
+               (equal '(:done :done) (mapcar #'end threads)))))
+    (check "nobody is left in the list" (= 0 (waiting)))
+    ;; Notified or out of time, as who notifies counts: with times as short as the way there
+    (let ((counted 0) (ended 0) (stop nil))
+      (let ((thread (sb-thread:make-thread (lambda () (with-state (state) (loop until stop do (incf counted (funcall notify 4104 1 0 0))) counted)))))
+        (loop for i below 5000 do (when (= 0 (funcall wait32 4104 0 (* 500 (mod i 40)) 0)) (incf ended)))
+        (setf stop t)
+        (check (format nil "~d of 5,000 short waits were notified, and as many counted" ended) (eql ended (end thread)))))
+    ;; The machine's end
+    (use-new-state)
+    (setf cl-linux.kernel::**mem** mem cl-linux.kernel::**mem-pages** 16 state (current-state))
+    (let ((threads (list (waiter wait32 4104 0) (waiter wait64 4104 0 100000000000))))
+      (check "two wait" (until-waiting 2))
+      (finish-kernel (list :stopped))
+      (check "the machine's end ends the waits" (equal '(:stopped :stopped) (mapcar #'end threads)))
+      (check "and there are none after it" (eq :stopped (end (waiter wait32 4104 0)))))
+    (use-new-state)
+    (setf cl-linux.kernel::**mem** mem cl-linux.kernel::**mem-pages** 16)))
+
+;; A module's data that it copies itself
+(let* ((octets (concatenate '(vector (unsigned-byte 8)) (wasm '(#x20 0 #xa7 #x20 1 #xa7 #x20 2 #xa7 #xfc 8 1 0 #xfc 9 1 #x42 0))
+                            '(11 12 2 1 2 9 9 1 5 10 11 12 13 14)))
+       (*m* (read-module-octets octets)) (mem cl-linux.kernel::**mem**)
+       (fn (handler-bind ((warning #'muffle-warning)) (compile nil (as-lambda (translate-function *m* (aref (module-funcs *m*) 0)))))))
+  (setf (sb-sys:sap-ref-64 mem 4096) 0)
+  (funcall fn 4097 1 3 0)
+  (check "memory.init copies a part of the segment named" (= (sb-sys:sap-ref-64 mem 4096) #x0d0c0b00))
+  (flet ((traps (&rest arguments) (handler-case (progn (apply fn arguments) nil) (cl-linux.kernel::wasm-trap () t))))
+    (check "nothing past the segment's end or the memory's" (and (traps 4096 3 3 0) (traps (- (* 16 65536) 2) 0 3 0) (not (traps (- (* 16 65536) 3) 0 3 0))))))
+
 ;;; ---- The kernel ----
 (check "the check finds an unbound variable" (unbound `(defun f () (let ((,(intern "T1" :cl-linux.kernel) 0)) nil) ,(intern "T1" :cl-linux.kernel))))
 (if (plusp (length (sb-ext:posix-getenv "UNKERNEL_WASM")))
@@ -478,16 +645,19 @@
                (and (plusp (length large))
                     (every (lambda (f) (let ((pieces (nth-value 2 (translate-function m f)))) (and pieces (notany #'unbound pieces)))) large))))
       ;; Should kwemu's interpreter outgrow *split-bytes* and its loop *loop-size*, the guest runs at half the speed
-      (if (kernel-has-p "kw_run")
-          (multiple-value-bind (form unsupported pieces) (translate-function m (func-of (kernel-function-index "kw_run")))
-            (declare (ignore unsupported))
-            (labels ((large-loop-p (x)
-                       (and (consp x) (or (and (loop-p x) (> (cons-count x) *piece-size*))
-                                          (loop for y = x then (cdr y) while (consp y) thereis (large-loop-p (car y)))))))
-              (check "the interpreter's loop is whole" (some #'large-loop-p (if pieces pieces (list form))))))
-          (check (format nil "the kernel has kw_run as a function; *inlined* wants it, and in user_mode_loop these could be it:~{~%     ~s~}"
-                         (framed-parts m (func-of (kernel-function-index "user_mode_loop"))))
-                 nil))
+      (labels ((large-loop-p (x)
+                 (and (consp x) (or (and (loop-p x) (> (cons-count x) *piece-size*))
+                                    (loop for y = x then (cdr y) while (consp y) thereis (large-loop-p (car y))))))
+               (whole-loop-p (name)
+                 (multiple-value-bind (form unsupported pieces) (translate-function m (func-of (kernel-function-index name)))
+                   (declare (ignore unsupported))
+                   (some #'large-loop-p (or pieces (list form))))))
+        (cond ((kernel-has-p "kw_run") (check "the interpreter's loop is whole" (whole-loop-p "kw_run")))
+              ;; The kernel for several processors, which is translated without our JITs
+              ((limits-shared (memory-limits)) (check "the interpreter's loop is whole, in user_mode_loop" (whole-loop-p "user_mode_loop")))
+              (t (check (format nil "the kernel has kw_run as a function; *inlined* wants it, and in user_mode_loop these could be it:~{~%     ~s~}"
+                                (framed-parts m (func-of (kernel-function-index "user_mode_loop"))))
+                        nil))))
       ;; What is taken out of other functions, where the kernel needs that
       (let ((original (read-module (default-wasm))))
         (loop for (name in start end inputs output) in (cl-linux.kernel::inlined-functions (module-digest))

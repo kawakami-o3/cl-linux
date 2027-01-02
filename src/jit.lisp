@@ -104,6 +104,8 @@
 (defun jit-kernel-p (jit)
   "Whether jit, t or :direct, works with the kernel in use."
   (and (member (kwemu-abi) (jit-abis jit))
+       ;; A shared memory is that of the kernel for several processors, which neither JIT is written for
+       (not (limits-shared (memory-limits)))
        (or (not (eq jit :direct)) (every #'kernel-has-p *direct-functions*))
        t))
 
@@ -112,8 +114,11 @@
    kwemu's structs, than are meant."
   (let ((jit (if *direct* :direct *jit*)))
     (when (and jit (not (jit-kernel-p jit)))
-      (error 'linux-error :message (format nil "linux: :jit ~(~s~) does not work with the kernel ~a yet (~:[its kwemu has the interface ~a, not ~{~a~^ or ~}~;it is a build that cl-linux does not know~2*~]): leave it out~@[, take ~a~], or use the kernel cl-linux fetches"
-                                           jit *m-path* (member (kwemu-abi) (jit-abis jit)) (or (kwemu-abi) "of no version") (jit-abis jit)
+      (error 'linux-error :message (format nil "linux: :jit ~(~s~) does not work with the kernel ~a yet (~a): leave it out~@[, take ~a~], or use the kernel cl-linux fetches"
+                                           jit *m-path*
+                                           (cond ((limits-shared (memory-limits)) "it is one for several processors")
+                                                 ((member (kwemu-abi) (jit-abis jit)) "it is a build that cl-linux does not know")
+                                                 (t (format nil "its kwemu has the interface ~a, not ~{~a~^ or ~}" (or (kwemu-abi) "of no version") (jit-abis jit))))
                                            (and (eq jit :direct) (jit-kernel-p t) ":jit t"))))))
 
 (defun start-jit ()

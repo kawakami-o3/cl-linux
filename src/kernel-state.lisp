@@ -62,6 +62,9 @@
   (*pending-irqs* 0)
   (*irq-lock* (sb-thread:make-mutex :name "irqs"))
   (*irq-word* 0 "Address of the wasm_host_irqs word")
+  ;; Threads that wait for a word of the guest's memory (atomic-wait), the oldest first
+  (*atomic-waiters* '())
+  (*atomic-lock* (sb-thread:make-mutex :name "atomic waits") "For *atomic-waiters*")
   ;; Devices
   (*disks* (vector) "In the order of the guest's /dev/wda, /dev/wdb, ...")
   (*net* nil "The machine's network (net.lisp), nil if it has none. Set before instantiate")

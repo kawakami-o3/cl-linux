@@ -187,6 +187,19 @@
         (when (eq (data-mode d) :active)
           (copy-in (eval-const (data-offset d)) bytes :start (data-start d) :end (data-end d)))))))
 
+(defun cl-linux.kernel::memory-init (segment d s n)
+  "memory.init: copy n octets from s on of the module's data segment to d."
+  (let ((data (nth segment (module-datas *m*))) (d (u32 d)) (s (u32 s)) (n (u32 n)))
+    (when (or (> (+ s n) (- (data-end data) (data-start data))) (> (+ d n) (* 65536 cl-linux.kernel::**mem-pages**)))
+      (cl-linux.kernel::trap "memory.init out of bounds"))
+    (copy-in d (module-bytes *m*) :start (+ (data-start data) s) :end (+ (data-start data) s n))
+    (values)))
+
+(defun run-start-function ()
+  "What a kernel for several processors puts its data in place with. That of one processor's kernel only clears memory, which is clear."
+  (when (find :passive (module-datas *m*) :key #'data-mode)
+    (funcall (fdefinition (func-name (module-start *m*))))))
+
 (defun init-globals ()
   (loop for g in (module-globals *m*) for i from 0
         do (setf (cl-linux.kernel::global-at i) (eval-const (global-init g)))))
@@ -291,9 +304,60 @@
            (when *vsock* (try-to-stop "the connections" (lambda () (vsock-host-close *vsock*))))
            (when *net* (try-to-stop "the network" (lambda () (net-stop *net*))))
            (dolist (f *stop-hooks*) (try-to-stop f f)))
-      (unwind-protect (retire-tasks)
+      (unwind-protect (progn (try-to-stop "the waits" #'wake-atomic-waiters) (retire-tasks))
         (sb-thread:signal-semaphore *wake*)
         (sb-thread:signal-semaphore *done*)))))
+
+;;; ---- Waiting for a word of memory (wasm's memory.atomic.wait and notify) ----
+;;; Who notifies has written the word before, and takes the lock then. Who waits reads the word and gets into the list under the lock. So
+;;; either the new word is seen, or the one who waits is found.
+
+(defstruct (atomic-waiter (:constructor make-atomic-waiter (address)))
+  (address 0 :type (unsigned-byte 62))
+  (sem (sb-thread:make-semaphore :name "atomic wait")))
+
+(defun cl-linux.kernel::atomic-wait (bits address expected timeout)
+  "Wait until another thread notifies the word at address, if it is expected, for timeout ns at most (negative: as long as it takes).
+   Returns 0 once it was notified, 1 if the word is not expected, and 2 when the time is over."
+  (let ((waiter (make-atomic-waiter address)) (state (current-state)) (notified nil))
+    (flet ((expected-p ()
+             (if (= bits 32)
+                 (= (cl-linux.kernel::atomic.load 32 cl-linux.kernel::**mem** address) (ldb (byte 32 0) expected))
+                 (= (cl-linux.kernel::atomic.load 64 cl-linux.kernel::**mem** address) (ldb (byte 64 0) expected)))))
+      ;; Before the lock too: outside the memory it is a fault, whose handler ends the machine, and takes the lock for that
+      (unless (expected-p) (return-from cl-linux.kernel::atomic-wait 1))
+      (unwind-protect
+           (progn
+             (sb-thread:with-mutex (*atomic-lock*)
+               ;; The stop is set before the lock is taken for it (wake-atomic-waiters)
+               (when cl-linux.kernel::**stop** (check-alive))
+               (unless (expected-p) (return-from cl-linux.kernel::atomic-wait 1))
+               (setf *atomic-waiters* (append *atomic-waiters* (list waiter))))
+             (wait-semaphore (atomic-waiter-sem waiter) (and (>= timeout 0) (/ timeout 1d9))))
+        (sb-thread:with-mutex ((ks-atomic-lock state))
+          ;; Who was notified as the time ran out was notified: it is counted there
+          (if (member waiter (ks-atomic-waiters state))
+              (setf (ks-atomic-waiters state) (remove waiter (ks-atomic-waiters state)))
+              (setf notified t)))))
+    (when cl-linux.kernel::**stop** (check-alive))
+    (if notified 0 2)))
+
+(defun cl-linux.kernel::atomic-notify (address count)
+  "End the waits of count threads at most for the word at address, of those that came first. Returns how many there were."
+  (let ((n 0))
+    (sb-thread:with-mutex (*atomic-lock*)
+      (setf *atomic-waiters* (remove-if (lambda (waiter)
+                                          (when (and (< n count) (= (atomic-waiter-address waiter) address))
+                                            (incf n)
+                                            (sb-thread:signal-semaphore (atomic-waiter-sem waiter))
+                                            t))
+                                        *atomic-waiters*)))
+    (cl-linux.kernel::w32 n)))
+
+(defun wake-atomic-waiters ()
+  "Once **stop** is set: they look at it."
+  (sb-thread:with-mutex (*atomic-lock*)
+    (dolist (waiter *atomic-waiters*) (sb-thread:signal-semaphore (atomic-waiter-sem waiter)))))
 
 ;;; ---- Interrupts (same as go-linux's internal/kernel/irq.go) ----
 ;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs. Only the thread running the
@@ -919,6 +983,11 @@
                             (incf (car cell))
                             ,@(remove-if (lambda (f) (and (consp f) (eq (car f) 'declare))) body))))))
       (def "wasm_switch_to" (prev next is-new prev-dead) (host-switch-to prev next is-new prev-dead))
+      ;; Of a kernel for several processors: it has one here
+      (def "wasm_cpu_count" () 1)
+      (def "wasm_cpu_start" (cpu idle) -38) ; ENOSYS
+      (def "wasm_stack_drop" (task) (values))
+      (def "wasm_init_flag" () (cl-linux.kernel::global-at (export-index "__wasm_init_memory_flag" :global)))
       (def "wasm_snapshot_point" (result blocker free-map free-bits) (snapshot-point result blocker free-map free-bits))
       ;; Around the sync that IRQ 4 asks for, which is not sent here
       (def "wasm_sync_begin" () (values))
@@ -1070,7 +1139,7 @@
 ;;; The order in which locks are taken, never the other way round:
 ;;; - a snapshot's -> *machine-lock* -> *compile-lock* -> the lock of SBCL's compiler;
 ;;; - a kernel's *release-lock* -> *jit-lock*, or *kernels-lock*. It may be taken under *machine-lock*.
-;;; Under *jit-lock*, *kernels-lock* and *idle-lock* no other is taken, and nothing is compiled or waited for.
+;;; Under *jit-lock*, *kernels-lock*, *idle-lock* and *atomic-lock* no other is taken, and nothing is compiled or waited for.
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines")
   "Held while a machine starts, and while the kernel's module may be replaced. Not while one ends")
 
@@ -1180,6 +1249,7 @@
   (init-table)
   (start-jit)
   (init-imports)
+  (run-start-function)
   (init-devices)
   (start-direct)
   (let ((cmdline (concatenate 'string (map 'string #'code-char (custom-bytes "unkernel.cmdline")) *cmdline-extra*)))
@@ -1193,11 +1263,14 @@
   (use-kernel wasm-path cache-dir)
   (ready-state))
 
+(defun memory-limits ()
+  "Of the module's memory, its own or imported."
+  (or (first (module-memories *m*))
+      (let ((i (find :memory (module-imports *m*) :key #'import-kind))) (and i (import-desc i)))))
+
 (defun initial-memory-bytes ()
   "The module's initial memory size (the minimum that holds the kernel image)."
-  (let ((l (or (first (module-memories *m*))
-               (let ((i (find :memory (module-imports *m*) :key #'import-kind))) (and i (import-desc i))))))
-    (* 65536 (limits-min l))))
+  (* 65536 (limits-min (memory-limits))))
 
 (defun start-first-task (function)
   (let ((state (current-state)))
@@ -1214,6 +1287,7 @@
   (finish-kernel (list :stopped))
   ;; Again: who ended it may have been interrupted before the tasks were told, and they have to end
   (setf cl-linux.kernel::**stop** t)
+  (wake-atomic-waiters)
   (retire-tasks)
   (sb-thread:signal-semaphore *wake*))
 

@@ -11,7 +11,7 @@
   :components ((:file "package")
                (:file "wasm")
                (:file "state")
-               (:file "rt")
+               (:file "rt") (:file "atomic")
                (:file "translate") (:file "fix")
                (:file "vsock")
                (:file "kernel-state")
