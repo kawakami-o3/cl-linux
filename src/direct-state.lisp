@@ -55,7 +55,6 @@
   (**filled** (make-array 128 :element-type 'fixnum) (simple-array fixnum (128))) ; TLB sets filled since the last flush of all
   (**nfilled** 129 fixnum)              ; 129: more than there is room for
   ;; What is known of kwemu and the host (*kwemu-places*, host-isa)
-  (**abi** 0 (unsigned-byte 32))        ; the version of kwemu's interface
   (**monitor** nil t)                   ; whether +misc-resv+ is known: else exclusives are kwemu's
   (**resv-off** 0 index)                ; the exclusive monitor's address in struct kw_cpu, and its size
   (**resv-size-off** 0 index)

@@ -452,10 +452,10 @@
   kind)
 
 (defun/d branch-target (pc)
-  "Where a branch to pc, or the kernel's return to it, goes: the top byte is a tag when bit 55 is clear. A kwemu before the interface 10
-   faults there. Translated code comes back to Lisp with every pc of 2^48 or more (emit-dispatch), so nothing else has to look."
+  "Where a branch to pc, or the kernel's return to it, goes: the top byte is a tag when bit 55 is clear. Translated code comes back to
+   Lisp with every pc of 2^48 or more (emit-dispatch), so nothing else has to look."
   (declare (type u64 pc))
-  (if (or (logbitp 55 pc) (< **abi** 10)) pc (ldb (byte 56 0) pc)))
+  (if (logbitp 55 pc) pc (ldb (byte 56 0) pc)))
 
 (defun/d direct-run (cpu regs)
   "kw_run(cpu, regs): run guest code from regs until an event, and answer its kind."
@@ -580,8 +580,7 @@
 ;;; ---- The machine's start and end ----
 
 (defparameter *kwemu-places*
-  '(("a1d63fc7424d833577317ea2ac16e80c" 72 9427880 9427872)
-    ("6e46b60e8f7012786c4c6af92385f59c" 88 835568 835560))
+  '(("6e46b60e8f7012786c4c6af92385f59c" 88 835568 835560))
   "For each kernel, by its MD5, where kwemu keeps things in the part of struct kw_cpu that is its own: the exclusive monitor's address, how
    many bytes it is for, and which optional instructions kwemu runs (KW_ISA_*, kw_set_isa). With a kernel that is not here, exclusives and
    those instructions are kwemu's. direct-test.lisp finds them by trying kwemu, and compares.")
@@ -663,7 +662,7 @@
       (fill **stats** 0)
       (destructuring-bind (&optional monitor monitor-size isa) (cdr (assoc (module-digest) *kwemu-places* :test #'equal))
         (setf **monitor** (and monitor t) **resv-off** (or monitor 0) **resv-size-off** (or monitor-size 0) **isa-off** isa))
-      (setf **host-isa** (host-isa) **abi** (or (kwemu-abi) 0)))))
+      (setf **host-isa** (host-isa)))))
 
 (defun forget-direct-areas-of-state ()
   (when (typep *direct* 'direct-state) (let ((*d* *direct*)) (setf **areas** nil))))
@@ -686,23 +685,18 @@
          (let ((*d* d)) ,@body)
          (funcall (the function ,own) ,@args))))
 
-(defparameter *flush-all-name* ".Lemu.kwemu.Cpu.flushAll")
-
 (defun direct-hooks ()
-  "The kernel's functions that ours take the place of: of each its name, and what makes ours of it. kwemu's interpreter, and all that
-   empties the TLB: kwemu's function for that, where the kernel still has it (Linux 7.4) and the others call it; else those it is in."
-  (append
-   (list (cons "kw_run" (lambda (fn)
-                          (setf **kwemu** fn)
-                          (lambda (cpu regs) (with-direct-machine (fn cpu regs) (direct-run cpu regs)))))
-         (cons "kw_flush_tlb_range"
-               (lambda (fn)
-                 (lambda (cpu start end)
-                   (with-direct-machine (fn cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0)))))
-   (if (kernel-has-p *flush-all-name*)
-       (list (cons *flush-all-name* (lambda (fn) (lambda (cpu) (with-direct-machine (fn cpu) (funcall fn cpu) (flush-all) 0)))))
-       (list (cons "kw_set_pgd" (lambda (fn) (lambda (pgd) (with-direct-machine (fn pgd) (funcall fn pgd) (flush-all) 0))))
-             (cons "kw_flush_tlb_all" (lambda (fn) (lambda () (with-direct-machine (fn) (funcall fn) (flush-all) 0))))))))
+  "The kernel's functions that ours take the place of (*direct-functions*): of each its name, and what makes ours of it. kwemu's
+   interpreter, and what empties its TLB: the others of the kernel that do so call one of these."
+  (list (cons "kw_run" (lambda (fn)
+                         (setf **kwemu** fn)
+                         (lambda (cpu regs) (with-direct-machine (fn cpu regs) (direct-run cpu regs)))))
+        (cons "kw_flush_tlb_range"
+              (lambda (fn)
+                (lambda (cpu start end)
+                  (with-direct-machine (fn cpu start end) (funcall fn cpu start end) (flush-range (u64 start) (u64 end)) 0))))
+        (cons ".Lemu.kwemu.Cpu.flushAll"
+              (lambda (fn) (lambda (cpu) (with-direct-machine (fn cpu) (funcall fn cpu) (flush-all) 0))))))
 
 (defun replace-kernel-functions ()
   "Put ours in the place of the kernel's, where they are not: they stay there, for all machines, but are lost when the functions

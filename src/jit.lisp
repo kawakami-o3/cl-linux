@@ -82,10 +82,13 @@
     (setf (fill-pointer *jit-queue*) (length kept))
     (replace *jit-queue* kept)))
 
-(defparameter *jit-slot-counts* '((4 . 1024) (10 . 4096))
+(defparameter *jit-slot-counts* '((10 . 4096))
   "The versions of kwemu's interface (KW_ABI_VERSION) that :jit t is written for, each with how many slots kwemu has: the last
    entries of the kernel's function table, all of them functions of the type +jit-type+")
-(defparameter *direct-abis* '(4 10) "Those that :jit :direct is written for")
+(defparameter *direct-abis* '(10) "Those that :jit :direct is written for")
+(defparameter *direct-functions* '("kw_run" "kw_flush_tlb_range" ".Lemu.kwemu.Cpu.flushAll")
+  "The kernel's functions that :jit :direct puts its own in the place of (direct-hooks). A kernel without one of them has it as a part
+   of others, where ours would not be called.")
 
 (defun kwemu-abi ()
   "The version the kernel in use says it has; nil if it says none."
@@ -101,7 +104,7 @@
 (defun jit-kernel-p (jit)
   "Whether jit, t or :direct, works with the kernel in use."
   (and (member (kwemu-abi) (jit-abis jit))
-       (or (not (eq jit :direct)) (kernel-has-p "kw_run"))
+       (or (not (eq jit :direct)) (every #'kernel-has-p *direct-functions*))
        t))
 
 (defun check-jit ()

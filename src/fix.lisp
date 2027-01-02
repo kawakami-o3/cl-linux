@@ -124,15 +124,6 @@
                    (setf ,(field 'answer 56) now))                        ; st_size
                  answer))))
 
-(defun fix-growth (form call layout)
-  "v9fs_stat2inode_dotl, which takes over a file's attributes from the server. v1 is the inode. A file that had grown on the
-   server's side got its new size, but netfs still took all from the old one on for a hole: zeros, without asking the server."
-  (declare (ignore call layout)) ; for one kernel only
-  (replaced form 2 `(setf ,(field 'v1 536) ?size)       ; remote_i_size
-            (lambda (size)
-              `(progn (setf ,(field 'v1 536) ,size)
-                      (when (< (u64 ,(field 'v1 544)) (u64 ,size)) (setf ,(field 'v1 544) ,size)))))) ; zero_point
-
 (defun fix-terminal-end (form call layout)
   "n_tty_read, what reads a terminal, here the end that kwtty has of a program's. Without input it waits for what is on its way from
    the other end, looks again, and then asks whether that is closed: it may have been written to and closed during the wait, and
@@ -148,17 +139,7 @@
              (if (= result -5) ,look result)))))))
 
 (defparameter *fixes*
-  '(("a1d63fc7424d833577317ea2ac16e80c" ; unkernel v0.3.0-261207-8a09fc1: Linux 7.3.8
-     (:inode v5 :position v7 :length v3
-      :i-size 72 :i-rwsem 144 :netfs-flags 560 :nrpages 72
-      :origin 572 :direct-write 11 :mapping 72 :start 496 :transferred 464)
-     ("netfs_unbuffered_write_iter" . fix-appends)
-     ("netfs_unbuffered_write" . fix-writes)
-     ("v9fs_file_splice_read" . fix-splices)
-     ("v9fs_refresh_inode_dotl" . fix-refresh)
-     ("v9fs_stat2inode_dotl" . fix-growth)
-     ("n_tty_read" . fix-terminal-end))
-    ("6e46b60e8f7012786c4c6af92385f59c" ; unkernel base-v270102-4e37c25: Linux 7.4, where fix-growth's is mended
+  '(("6e46b60e8f7012786c4c6af92385f59c" ; unkernel base-v270102-4e37c25: Linux 7.4
      (:inode v4 :position v2 :length v6
       :i-size 80 :i-rwsem 152 :netfs-flags 568 :nrpages 72
       :origin 596 :direct-write 10 :mapping 72 :start 512 :transferred 480)
@@ -172,6 +153,8 @@
    The layout: the locals of netfs_unbuffered_write_iter that hold the inode, the position and how much is to be written; the offsets
    of an inode's size, lock (i_rwsem) and netfs flags, of a mapping's number of pages, and of a netfs request's origin (and
    NETFS_DIO_WRITE, one of its values), mapping, start and transferred.")
+
+(defun known-kernel-p (digest) "Whether its faults are corrected" (and (assoc digest *fixes* :test #'equal) t))
 
 (defun fix-of (digest name)
   "The fix of the function name of the kernel with this MD5, as a function of its defun and of what makes a call; nil if there is none."

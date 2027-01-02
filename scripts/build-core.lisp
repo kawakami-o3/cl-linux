@@ -1,6 +1,6 @@
 ;;;; Build a core with the translator, the host and all functions in the cache (fasl) loaded, and the modules
 ;;;; kwemu's JIT compiled. This removes the
-;;;; fasl loading (about 2,400 times) on every boot.
+;;;; fasl loading (thousands of files) on every boot.
 ;;;;   UNKERNEL_WASM=... CL_LINUX_CACHE=... CORE_OUT=kernel.core \
 ;;;;     sbcl --non-interactive --load scripts/load.lisp --load scripts/build-core.lisp
 ;;;; Boot: sbcl --core kernel.core --non-interactive --load scripts/boot.lisp

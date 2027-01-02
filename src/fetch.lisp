@@ -10,11 +10,11 @@
 
 (defparameter *parts*
   (list (make-part :name :kernel :what "the kernel" :variable "UNKERNEL_WASM"
-                   ;; fix.lisp and the JITs are for this version
-                   :from "unkernel v0.3.0-261207-8a09fc1's unkernel-up.wasm" :file "unkernel-up-v0.3.0-261207-8a09fc1.wasm"
+                   ;; What is known of it by its MD5 has to be there for another one too (docs/development.md)
+                   :from "unkernel base-v270102-4e37c25's unkernel-up.wasm" :file "unkernel-up-base-v270102-4e37c25.wasm"
                    :license "GPL-2.0-only (Linux, and BusyBox)" :source "https://github.com/pithings/unkernel"
-                   :url "https://github.com/pithings/unkernel/releases/download/v0.3.0-261207-8a09fc1/unkernel-up.wasm"
-                   :size 10780160 :sha256 "74d63419e054458a1a7934b220f74afa78958db161644be58e8f6fed4da418e9" :md5 "a1d63fc7424d833577317ea2ac16e80c")
+                   :url "https://github.com/pithings/unkernel/releases/download/base-v270102-4e37c25/unkernel-up.wasm"
+                   :size 13425404 :sha256 "9f4ed02212592378fdf57ef98b8ffe426207a11af9f88e72bb8f0b9e10cba6c3" :md5 "6e46b60e8f7012786c4c6af92385f59c")
         (make-part :name :guest-end :what "the guest's end" :variable "GO_LINUX_GUEST_END"
                    :from "go-linux v0.2.0's guest.linux-arm64" :file "go-linux-guest-v0.2.0.linux-arm64"
                    :license "MIT (Go's own library in it: BSD-3-Clause)" :source "https://github.com/goccy/go-linux"

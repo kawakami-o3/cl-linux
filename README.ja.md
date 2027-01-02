@@ -54,17 +54,17 @@
 - arm64 の macOS か Linux。Linux は Debian 13 と Ubuntu 24.04 (glibc) で確認済み。
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
 - `curl`。下のファイルと、コンテナのイメージの取得に使う。
-- カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
+- カーネル: unkernel (base-v270102-4e37c25、Linux 7.4) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
   [直してある](docs/development.md#how-it-fits-together)。
 - (コンテナのイメージ、コピー、Lisp の関数で作るゲストのプログラム、`machine-fs` を使うなら) go-linux のゲスト側のプログラム
   `internal/hostprog/guest.linux-arm64`。
 
-後の 2 つは、このリポジトリには入っていない。コマンドは、初めて要るときに、取得するか (GitHub から 13.5 MB) を尋ねる。
+後の 2 つは、このリポジトリには入っていない。コマンドは、初めて要るときに、取得するか (GitHub から 16.1 MB) を尋ねる。
 先に取得しておくには `cl-linux fetch` か `(cl-linux:fetch-parts)` を使う ([詳しくは](docs/command.md#the-kernel-and-the-guests-program))。
 自分で用意したファイルを使うなら、環境変数 `UNKERNEL_WASM` と `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに変換・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
-カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは M3 Max で約 10 秒、CPU が 3〜4 個の環境では 1 分ほどかかる。Lisp からは、
+カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは M3 Max で10〜15 秒、CPU が 3〜4 個の環境では 1 分ほどかかる。Lisp からは、
 先に `(cl-linux:compile-kernel)` を呼ばなければ約 1 分かかる。2 回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる (その下も同じように分かれる)。
 
 ## インストール

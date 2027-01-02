@@ -58,7 +58,7 @@
              (loop until (string= (string-right-trim '(#\Return) (read-line s)) ""))
              (format s "HTTP/1.0 200 OK~c~%~c~%~a" #\Return #\Return (make-string 100000 :initial-element #\a))))
       (with-machine (m :image image :network (make-network :allow t :private t :connect (constantly #'serve)))
-        (format t "~a" (sh m "wget -T 5 -qO- http://www.example.com/ | wc -c; true"))
+        (format t "~a" (sh m "wget -T 60 -qO- http://www.example.com/ | wc -c; true"))
         (seen "network"))))
   (host-dir-close directory)
   (let ((path (sb-posix:mkdtemp (format nil "~a/first-functions.XXXXXX" (string-right-trim "/" (or (sb-ext:posix-getenv "TMPDIR") "/tmp"))))))

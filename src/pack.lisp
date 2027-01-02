@@ -334,7 +334,7 @@
 
 (defun compile-kernel (&key (wasm (default-wasm)) cache jobs (check (constantly nil)))
   "Compile the functions of the kernel that most machines call, unless the cache has them, in jobs forks of this process (at most 32; by
-   default half of the processors and at most 8, or CL_LINUX_JOBS): about ten seconds instead of a minute for the first start of a machine. wasm and cache are new-machine's. Returns whether they are there now. Not if this
+   default half of the processors and at most 8, or CL_LINUX_JOBS): 10 to 15 seconds instead of a minute for the first start of a machine. wasm and cache are new-machine's. Returns whether they are there now. Not if this
    process has more than one thread, as it cannot be forked then, or if nothing can be written to the cache: machines start all the same,
    and compile functions as they are called. Call it before a machine is started; it does nothing while one runs. check is called
    several times a second meanwhile and may leave."
