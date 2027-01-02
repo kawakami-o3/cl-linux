@@ -1,0 +1,71 @@
+# All tests on one system (ci.yml)
+name: Test
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The runner's label
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # What the tests need: fetched and checked, and the kernel's functions compiled
+  prepare:
+    name: Prepare
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Compiled functions of another translator would hide what a change breaks: only what is of these very files is taken
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: ci-files
+          key: ci-${{ inputs.runner }}-${{ hashFiles('cl-linux.asd', 'src/**', 'scripts/**') }}
+      - name: Fetch and compile
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sh scripts/ci-setup.sh ci-files
+
+  test:
+    name: Test ${{ matrix.part }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [units, linux, direct]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ci-files
+          key: ci-${{ inputs.runner }}-${{ hashFiles('cl-linux.asd', 'src/**', 'scripts/**') }}
+          fail-on-cache-miss: true
+      # For tar-test.lisp
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.part == 'units'
+        with:
+          go-version: '1.27'
+          cache: false
+      - name: Tests
+        # Before the job's own limit, which would leave no logs
+        timeout-minutes: 50
+        run: |
+          . ci-files/env
+          LOGS="$RUNNER_TEMP/logs" sh tests/run.sh ${{ matrix.part }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-${{ matrix.part }}-${{ inputs.runner }}
+          path: |
+            ${{ runner.temp }}/logs/*.log
+            ${{ runner.temp }}/logs/tmp-*/*.log
