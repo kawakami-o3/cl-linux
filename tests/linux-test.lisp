@@ -2344,6 +2344,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         when (and code (eql 0 (search #(#x20 1 #xa7 #x41) code)) (eql (- (length code) 6) (search #(#x20 3 #x42 8 #x86 #x0b) code)))
           collect (cons slot (loop for i from 4 for b = (aref code i) for shift from 0 by 7 sum (ash (logand b 127) shift) while (logtest b 128)))))
 
+(deftest test-no-jit-with-shared-memory "jit"
+  (let* ((jits (remove nil (jits))) (limits (memory-limits)) (before (limits-shared limits)))
+    (unwind-protect
+         (progn (setf (limits-shared limits) t)
+                (check "a kernel for several processors has no JIT" (and jits (notany #'jit-kernel-p jits)))
+                (check "and a machine with one is refused, not made"
+                       (handler-case (progn (machine-close (new-machine :jit (first jits))) nil)
+                         (linux-error (e) (search "one for several processors" (princ-to-string e))))))
+      (setf (limits-shared limits) before))))
+
 (deftest test-jit-takes-only-modules-of-its-form "jit"
   (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
     (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22)))

@@ -6,6 +6,7 @@
 |---|---|
 | `cl-linux.asd` | The system definition |
 | `src/wasm.lisp` `translate.lisp` `state.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, the state its functions read, and the runtime helpers |
+| `src/atomic.lisp` | wasm's atomic instructions, for a kernel that runs on several processors |
 | `src/fix.lisp` | Faults of the kernel that are corrected as its functions are translated |
 | `src/kernel-state.lisp` | What the host keeps of each running kernel, and which threads see it |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
@@ -102,7 +103,8 @@ checksums go into `src/fetch.lisp`.
   would tell. Translate every function, and look at which name it and which use the same fields of struct kw_cpu.
 
 A JIT is refused with a kernel whose kwemu has an interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`), and
-`:jit :direct` with one that lacks a function it replaces (`*direct-functions*`).
+`:jit :direct` with one that lacks a function it replaces (`*direct-functions*`). Both are refused with unkernel's kernel for several
+processors, known by its shared memory. cl-linux can translate that kernel and run it without a JIT, on one processor only.
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.
