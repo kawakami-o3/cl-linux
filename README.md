@@ -61,8 +61,8 @@ The last two are not in this repository. The command asks whether to fetch them 
 environment variables `UNKERNEL_WASM` and `GO_LINUX_GUEST_END` at them.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
-(`~/.cache/cl-linux/kernel/`, one directory per kernel and version of cl-linux's translator and SBCL). The command does this once, in about ten
-seconds. From Lisp the first boot takes about a minute, unless `(cl-linux:compile-kernel)` is called before; later ones are fast. `CL_LINUX_CACHE` sets another place, with the same directories in it.
+(`~/.cache/cl-linux/kernel/`, one directory per kernel and version of cl-linux's translator and SBCL). The command does this once, in ten
+seconds (M3 Max) to forty (4 processors of a server). From Lisp the first boot takes about a minute, unless `(cl-linux:compile-kernel)` is called before; later ones are fast. `CL_LINUX_CACHE` sets another place, with the same directories in it.
 
 ## Installation
 
