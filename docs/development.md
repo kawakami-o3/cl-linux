@@ -96,6 +96,7 @@ checksums go into `src/fetch.lisp`.
 - `*fixes*` and `*inlined*` in `src/fix.lisp`: the faults that are put right as it is translated, and kwemu's interpreter `kw_run`, which
   `:jit :direct` replaces. In Linux 7.4 the compiler had put it into the function that calls it, and it is taken out again.
   For a kernel without a `kw_run`, `translate-test.lisp` prints the places that could be it.
+  The release's kernel for several processors has faults of its own there, and its URL and checksum are in `scripts/ci-setup.sh`.
 - `*kwemu-places*` in `src/direct.lisp`: where kwemu keeps the exclusive monitor and which instructions it runs. `direct-test.lisp` finds
   them, and prints them. For that it has to be told (`*own-cpu*`) where three of the kernel's variables are: `wasm_kw_cpu` and
   `kw_cpu_size`, which `kw_cpu_setup` reads, and what `flush_tlb_mm` compares its argument with. Their translations show the addresses.
@@ -148,8 +149,8 @@ Running programs in the guest:
 
 - `LINUX_TEST=exec,copy,...`: only these groups. They are the last string in each `deftest`'s first line.
 - `TEST_CPUS=4`: all machines with so many processors. That needs unkernel's kernel for several (`unkernel-smp.wasm`), which `UNKERNEL_WASM` has to
-  name; cl-linux does not fetch it. Snapshots and the JITs do not work with it yet, and the faults of Linux that cl-linux corrects
-  are not corrected in it: the tests of these fail.
+  name; cl-linux does not fetch it. Snapshots and the JITs do not work with it yet: leave out the groups `snapshot`, `snapfile`, `net` and `jit`; in the others, tests of these are skipped. One test builds a program
+  for the guest (`tools/smpguest`) and needs `go`. `UNKERNEL_SMP_WASM=... sh tests/run.sh cpus` runs the groups that CI does.
 - `LINUX_TEST_JIT=direct`: all machines with `:jit :direct` (leave out the group `jit`, which is about `:jit t`).
 - `LINUX_TEST_IMAGE=alpine.erofs`: the distribution image test too.
 

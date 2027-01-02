@@ -59,8 +59,15 @@
                                (when (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") '(:jit :direct)))))
 
 (defmacro with-test-machine ((m &rest args) &body body)
-  `(let ((,m (boot-machine ,@args)))
-     (unwind-protect (progn ,@body) (machine-close ,m))))
+  `(let ((,m (boot-machine ,@args)) (start (now-seconds)))
+     (unwind-protect (progn ,@body)
+       (note-processors ,m (- (now-seconds) start))
+       (machine-close ,m))))
+
+(defvar *fewer* '() "How many processors the machines had that had time enough, if not all: Linux goes on without one that does not start")
+(defun note-processors (m seconds)
+  (let ((there (length (ks-cpus (machine-state m)))))
+    (when (and (> seconds 5) (< there *processors*) (null (ks-result (machine-state m)))) (push there *fewer*))))
 
 (defun result-is (r stdout stderr code)
   "r is the result stdout, stderr and exit code code, with no signal (strings compared case-sensitively)."
@@ -88,7 +95,19 @@
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
        (handler-case (,name)
-         (error (e) (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))
+         (error (e)
+           (if (not-yet-p ',name e)
+               (progn (incf *skipped*) (format t "~&skip ~a: ~a~%" ',name e))
+               (progn (incf *fails*) (format t "~&FAIL ~a stopped: ~a~%" ',name e))))))))
+
+(defun not-yet-p (name e)
+  "Whether the error e of the test of this name says what a machine with several processors cannot do yet. Of the groups that
+   tests/run.sh runs with several, these need it."
+  (and (> *processors* 1) (typep e 'linux-error)
+       (search "a machine with several processors cannot be saved yet" (princ-to-string e))
+       (member name '(test-image-in-a-file test-snapshot-of-a-machine-on-an-image test-restored-image-machine-has-its-own-mounts-and-programs
+                      test-restore-finds-all-mounts test-machines-of-one-snapshot test-a-restored-machine-joins-a-network))
+       t))
 
 (defun jits ()
   "Those that work here, and with this kernel."
@@ -486,17 +505,19 @@
   ;; A reader that found nothing and then the other end closed took that for the end, though there was output on its way by then. Here
   ;; what brings it is late, and who waits for it does not: but for a second time in one read, which has to be there
   (jits)                                ; the kernel is loaded
-  (let* ((wait (kernel-function-index "tty_buffer_flush_work")) (name (func-name wait)) (short '()) (seconds 0))
-    (flet ((change (function wrapper)   ; in this kernel's table, by which it is called
+  (let* ((wait (kernel-function-index "tty_buffer_flush_work")) (name (func-name wait)) (short '()) (seconds (list 0)))
+    (flet ((change (function wrapper)   ; in this kernel's tables, by which it is called: each processor has its own
              (let* ((i (kernel-function-index function)) (f (ensure-compiled i)))
-               (dolist (slot (gethash i *table-slots*))
-                 (setf (svref cl-linux.kernel::**table** slot) (lambda (&rest args) (funcall wrapper f args)))))))
+               (dolist (cpu (ks-cpus (current-state)))
+                 (dolist (slot (gethash i *table-slots*))
+                   (setf (svref (cl-linux.kernel::k-table cpu) slot) (lambda (&rest args) (funcall wrapper f args))))))))
       (ensure-compiled wait)
       (ensure-compiled (kernel-function-index "msleep"))
       (sb-int:encapsulate name 'test (lambda (f &rest args)
-                                       (when (and *looks* (= (incf *looks*) 2)) (incf seconds) (apply f args))))
+                                       (when (and *looks* (= (incf *looks*) 2)) (sb-ext:atomic-incf (car seconds)) (apply f args))))
       (unwind-protect
            (with-test-machine (m)
+             (loop repeat 1500 until (= *processors* (length (ks-cpus (machine-state m)))) do (sleep 0.02))
              (with-state ((machine-state m))
                (change "n_tty_read" (lambda (f args) (let ((*looks* 0)) (apply f args))))
                (change "flush_to_ldisc" (lambda (f args) (funcall (func-name (kernel-function-index "msleep")) 20) (apply f args))))
@@ -507,7 +528,7 @@
         (sb-int:unencapsulate name 'test)))
     (check (format nil "the last output of 20 programs is there~@[, not ~d~]~@[ (the first: ~s)~]" (and short (length short)) (first short))
            (null short))
-    (check "and it was late" (plusp seconds))))
+    (check "and it was late" (plusp (car seconds)))))
 
 (deftest test-program-on-a-terminal "terminal"
   (with-test-machine (m)
@@ -2907,7 +2928,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (jits)                                ; the kernel is loaded
   (let ((threads (length (sb-thread:list-all-threads))))
     (with-changed (kwemu-abi (lambda (f) (declare (ignore f)) 99))
-      (loop for jit in '(t #+arm64 :direct)
+      (loop for jit in (if (limits-shared (memory-limits)) '() '(t #+arm64 :direct)) ; else there is none to refuse
             for e = (failure (boot-machine :jit jit))
             do (check (format nil ":jit ~(~s~) is refused" jit) (and (typep e 'linux-error) (search "interface 99" (princ-to-string e)) t))
                (check "and nothing is left" (and (null (kernel-busy-p)) (<= (length (sb-thread:list-all-threads)) threads))))
@@ -4093,6 +4114,9 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
       (write-sequence junk out :end start) (write-sequence whole out) (write-sequence junk out))
     (let ((part (open-image-file path :start start :size (length whole))))
       (check "its configuration" (equalp (image-file-config part) (image-file-config other)))
+      (check "one octet too many" (search "not as cl-linux writes it" (princ-to-string (failure (with-test-machine (m :image (open-image-file path :start start :size (1+ (length whole)))))))))
+      (check "more than there is" (search "octets, not" (princ-to-string (failure (open-image-file path :start start :size (+ (length whole) 5001))))))
+      (check "only one of the two" (search "needs both" (princ-to-string (failure (open-image-file path :start start)))))
       (let ((snapshot (with-test-machine (m :image part)
                         (check "a machine on it" (string= (sh m "cat /bin/* > /dev/null; echo ran") (nl "ran")))
                         (machine-snapshot m :timeout 30))))
@@ -4100,10 +4124,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
              (let ((m (restore-test-machine snapshot :image other)))
                (unwind-protect (check "it is the same image as a file of its own" (string= (sh m "echo on") (nl "on")))
                  (machine-close m)))
-          (snapshot-close snapshot)))
-      (check "one octet too many" (search "not as cl-linux writes it" (princ-to-string (failure (with-test-machine (m :image (open-image-file path :start start :size (1+ (length whole)))))))))
-      (check "more than there is" (search "octets, not" (princ-to-string (failure (open-image-file path :start start :size (+ (length whole) 5001))))))
-      (check "only one of the two" (search "needs both" (princ-to-string (failure (open-image-file path :start start))))))))
+          (snapshot-close snapshot))))))
 
 (deftest test-a-kernel-of-this-program "container"
   (let ((variables '("UNKERNEL_WASM" "GO_LINUX_GUEST_END")) (was '()) (path *m-path*) (wasm (default-wasm)) (image (small-image)))
@@ -5008,12 +5029,69 @@ echo $before; stat" *processors*
              (check (format nil "close ~d: in time, and nothing is left" i)
                     (and (< (- (now-seconds) start) 9) (zerop (ks-busy-workers state)) (null (ks-mem-mapped state)))))))
 
+;; go-linux's TestCrossCPUInstructionsHold: what an instruction does for the other processors (tools/smpguest)
+(defun guest-program (directory)
+  "The Go program in directory for the guest, as octets, or nil if there is no go command."
+  (let* ((out (format nil "~a/program" (temp-dir "go")))
+         (p (handler-case
+                (sb-ext:run-program "/usr/bin/env" (list "GO111MODULE=off" "GOTOOLCHAIN=local" "GOOS=linux" "GOARCH=arm64" "CGO_ENABLED=0" "GOFLAGS="
+                                                         "go" "build" "-trimpath" "-ldflags=-s -w" "-o" out ".")
+                                    :directory directory :output *standard-output* :error :output)
+              (error () nil))))
+    (case (if p (sb-ext:process-exit-code p) 127)
+      (0 (with-open-file (in out :element-type '(unsigned-byte 8))
+           (let ((octets (make-array (file-length in) :element-type '(unsigned-byte 8)))) (read-sequence octets in) octets)))
+      (127 nil)                         ; env finds no go
+      (t (error "go could not build ~a" directory)))))
+
+(deftest test-instructions-hold-across-processors "cpus"
+  (let ((program (and (> *processors* 1)
+                      (guest-program (format nil "~a../tools/smpguest/" (directory-namestring (or *load-truename* *default-pathname-defaults*)))))))
+    (cond ((= *processors* 1))          ; nothing goes on at the same time
+          ((null program) (incf *skipped*) (format t "~&skip: no go command to build the guest's program~%"))
+          (t (with-test-machine (m)
+               (multiple-value-bind (out err code)
+                   ;; A lock that is none may also leave it running for ever
+                   (handler-case (machine-run m '("sh" "-c" "cat > /tmp/smpguest && chmod +x /tmp/smpguest && /tmp/smpguest") :timeout 120
+                                                :input program :output :string :error-output :string :ignore-error-status t)
+                     (deadline-exceeded () (values "" "it did not end" nil)))
+                 (check (format nil "every update arrives, and no order is broken: ~s ~s" out err)
+                        (and (eql code 0) (equal out (nl (format nil "ok ~d" *processors*)))))))))))
+
+(deftest test-appends-while-another-processor-asks-for-the-size "cpus"
+  ;; fix-sizes in src/fix.lisp: what the server said of a file's size was set after a write on another processor had changed it. The
+  ;; moment before it is set is made longer here; otherwise it took no round of many
+  (jits)                                ; the kernel is loaded
+  (when (> *processors* 1)
+    (let ((root (temp-dir "sizes")) (set-sizes (func-name (kernel-function-index "v9fs_stat2inode_dotl"))) (called (list 0)))
+      (with-test-host-dir (d root)
+        (with-test-machine (m :mounts (list (make-mount :path "/h" :fs d)))
+          (sb-int:encapsulate set-sizes 'test (lambda (f &rest arguments) (unless (zerop (logand 2 (third arguments))) (sb-ext:atomic-incf (car called))) (sleep 0.002) (apply f arguments)))
+          (unwind-protect
+               (loop for i below 6
+                     do (check (format nil "round ~d: no line is lost" i)
+                               (string= (sh m "cd /h; rm -f f stop; : > f
+for s in 1 2 3; do (while [ ! -e stop ]; do stat -c %s f f f f f f f f; done) > /dev/null & done
+for w in 1 2; do (i=0; while [ $i -lt 200 ]; do echo $w$i >> f; i=$((i+1)); done) & eval w$w=$!; done
+wait $w1 $w2; : > stop; wait; tr -d '\\0' < f | grep -c .")
+                                        (nl "400"))))
+            (sb-int:unencapsulate set-sizes 'test))
+          (check (format nil "the size was asked for meanwhile, ~d times" (car called)) (<= 12 (car called))))))))
+
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))
 
 ;; This thread and those of the pool never had one: whoever asks for it there took it for a machine's (state-test.lisp)
 (check "nothing was written to the state that is nobody's"
        (and (nobodys-state-untouched-p) (nobodys-direct-state-untouched-p)))
+
+(when (> *processors* 1)
+  (check (format nil "all machines had ~d processors~@[, not ~{~d~^, ~}~]" *processors* *fewer*) (null *fewer*))
+  ;; Linux started it, and did not wait any longer
+  (finish-output *console-log*)
+  (let ((late (with-open-file (in (pathname *console-log*) :external-format :latin-1)
+                (loop for line = (read-line in nil) while line when (search "did not come up" line) collect (string-trim '(#\Return) line)))))
+    (check (format nil "and each came up in time~@[, not ~{~a~^; ~}~]" late) (null late))))
 
 ;; One that is not would pass, with nothing run
 (let ((unknown (set-difference *selected* *groups* :test #'string=)))

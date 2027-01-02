@@ -1,7 +1,7 @@
 # Third-party notices
 
 cl-linux's host (the kernel's imports, vsock, sessions and the public API) is a rewrite that follows go-linux's design
-and protocols. go-linux's license follows.
+and protocols. `tools/smpguest`, a program for the tests, is a copy of one of go-linux's. go-linux's license follows.
 
 ## go-linux (https://github.com/goccy/go-linux)
 

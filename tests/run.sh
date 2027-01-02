@@ -2,6 +2,7 @@
 # Run the tests, each file in a process and with a temporary directory of its own.
 #
 #   sh tests/run.sh [NAME...]      # units, linux or direct (all three without a name), or single tests: hostfs, linux-net, direct-net, ...
+#                                  # or cpus: some of them on four processors, with the kernel that UNKERNEL_SMP_WASM names
 #
 # JOBS       how many run at once (2)
 # LOGS       where their output goes ($TMPDIR/cl-linux-tests)
@@ -27,11 +28,16 @@ groups() {
 }
 linux="linux-a linux-b linux-c linux-d linux-j"
 direct="direct direct-a direct-b direct-c direct-d"
+cpus="cpus-translate cpus-a cpus-b cpus-c"
 
 # How many tests NAME skips where all that can run does
 skips() {
   case $1-$(uname -s) in
   hostfs-Darwin) echo 1 ;;      # a name that is not UTF-8: APFS has none
+  # Snapshots of several processors, and :jit :direct on them, are still to come
+  cpus-a-*) echo 1 ;;
+  cpus-b-*) echo 4 ;;
+  cpus-c-*) echo 4 ;;
   *) echo 0 ;;
   esac
 }
@@ -49,6 +55,13 @@ one() {
   case $name in
   exec-image) file=exec; export EXEC_TEST=image BOOT_DISKS="$LINUX_TEST_IMAGE" ;;
   linux-*) file=linux; LINUX_TEST=$(groups "${name#linux-}"); export LINUX_TEST ;;
+  cpus-*)
+    [ -f "$UNKERNEL_SMP_WASM" ] || { echo "FAILED $name: UNKERNEL_SMP_WASM has to name unkernel-smp.wasm"; return 1; }
+    export UNKERNEL_WASM="$UNKERNEL_SMP_WASM"; core= limit=1500 # much is still to be compiled
+    case $name in
+    cpus-translate) file=translate ;;
+    *) file=linux; LINUX_TEST=$(groups "${name#cpus-}"); export LINUX_TEST TEST_CPUS="${TEST_CPUS:-4}" ;;
+    esac ;;
   direct-*) file=linux; LINUX_TEST=$(groups "${name#direct-}"); export LINUX_TEST LINUX_TEST_JIT=direct ;;
   oci | command) libraries='(asdf:load-system "cl-linux/oci-zstd")' ;;
   # Of the loading and compiling itself
@@ -116,6 +129,7 @@ for p in "${@:-all}"; do
   units) names="$names $units" ;;
   linux) names="$names $linux" ;;
   direct) names="$names $direct" ;;
+  cpus) names="$names $cpus" ;;
   *) names="$names $p" ;;
   esac
 done

@@ -691,12 +691,33 @@
                    (let ((form (translate-function m (func-of (kernel-function-index name)))))
                      (check (format nil "the layout agrees with ~a" name) (every (lambda (part) (has part form)) parts)))))
           (when fixes
-            (destructuring-bind (&key inode position length i-size i-rwsem netfs-flags nrpages mapping start transferred &allow-other-keys) layout
+            (destructuring-bind (&key shared inode position length i-size i-rwsem netfs-flags nrpages mapping start transferred &allow-other-keys)
+                layout
               (flet ((at (base offset) `(cl-linux.kernel::i64.add ,base ,offset)))
                 (uses "netfs_start_io_direct" (at 'cl-linux.kernel::v0 i-rwsem) (at 'cl-linux.kernel::v0 netfs-flags) (at 'cl-linux.kernel::v4 nrpages))
                 (uses "netfs_end_io_read" (at 'cl-linux.kernel::v0 i-rwsem))
                 (uses "v9fs_refresh_inode_dotl" (at 'cl-linux.kernel::v1 i-size))
                 (uses "v9fs_stat2inode_dotl" (at 'cl-linux.kernel::v0 56)) ; the size in the server's answer
+                (check "the layout says whether it is for several processors" (eq (and shared t) (and (limits-shared (memory-limits)) t)))
+                (when shared
+                  (uses "netfs_start_io_direct" ; the same flag is cleared
+                        `(cl-linux.kernel::atomic.rmw logand 64 cl-linux.kernel::mem
+                                                      (cl-linux.kernel::ea (cl-linux.kernel::w32 ,(at 'cl-linux.kernel::v0 netfs-flags)) 0) -2))
+                  ;; What fix-sizes takes for itself is free, and it is the inode's lock that it looks after
+                  (let* ((i (kernel-function-index "v9fs_stat2inode_dotl")) (form (translate-function m (func-of i)))
+                         (asker (translate-function m (func-of (kernel-function-index "v9fs_refresh_inode_dotl"))))
+                         (end (at 'cl-linux.kernel::v0 cl-linux.kernel::+told-size+)))
+                    (check "nobody reads the end of the server's answer" (not (or (has end form) (has end asker))))
+                    (check "the size is set in two places, and in each only if it is the one that was found"
+                           (labels ((exchanges (form)
+                                      (cond ((atom form) 0)
+                                            ((and (eq (car form) 'cl-linux.kernel::atomic.cmpxchg) (has end form)) 1)
+                                            (t (+ (exchanges (car form)) (exchanges (cdr form)))))))
+                             (= 2 (exchanges (translate-kernel-function i)))))
+                    (check "nobody reads the flag that says so" (not (has `(logand cl-linux.kernel::v2 ,cl-linux.kernel::+size-told+) form)))
+                    (check "the lock it takes is the one the size is set under"
+                           (has (at 'cl-linux.kernel::v1 128) form))
+                    (uses "netfs_unbuffered_write" (at 'cl-linux.kernel::v1 128))))
                 ;; It does the same for O_DIRECT writes. The whole of that, as the numbers alone are also those of other fields
                 (check "the layout agrees with netfs_unbuffered_write"
                        (handler-case

@@ -3,7 +3,8 @@
 #
 #   sh scripts/ci-setup.sh DIRECTORY      # fetches into DIRECTORY, and writes DIRECTORY/env for `.`
 #
-# SBCL, the libraries of cl-linux/oci, the kernel, go-linux's program in the guest and a distribution's image. Each is of one version,
+# SBCL, the libraries of cl-linux/oci, the kernel, that for several processors, go-linux's program in the guest and a distribution's
+# image. Each is of one version,
 # and checked: by its SHA-256, or by the commit's name. Then the kernel's functions are compiled, and a core
 # with them is made: that takes all processors for some minutes, or as many as PRECOMPILE_WORKERS says. What is there already is kept.
 set -eu
@@ -76,6 +77,9 @@ part() { # NAME
 }
 part :kernel; kernel=$file
 part :guest-end; guest_end=$file
+# For the tests with several processors; cl-linux does not fetch it yet. It is of the same release as the kernel
+fetch https://github.com/pithings/unkernel/releases/download/base-v270102-4e37c25/unkernel-smp.wasm \
+  c68d44a3b1f55af6ed9335e865ac06a058baed4e6b0c2faf0ff70bcd71704244 "$D/unkernel-smp.wasm"
 # The image that go-linux's tests use. The kernel's release has none
 fetch https://github.com/pithings/unkernel/releases/download/v0.3.0-261207-8a09fc1/alpine.erofs \
   8ed3ab20d0e2124f5e77d530c72688c4d2bdd0e092e1febac06e3379dff5cc23 "$D/alpine.erofs"
@@ -85,6 +89,7 @@ export PATH="$D/sbcl/bin:\$PATH"
 export CL_LINUX_CACHE="$CL_LINUX_CACHE"
 export CL_SOURCE_REGISTRY="$PWD/:$D/libraries//:"
 export UNKERNEL_WASM="$kernel"
+export UNKERNEL_SMP_WASM="$D/unkernel-smp.wasm"
 export GO_LINUX_GUEST_END="$guest_end"
 export LINUX_TEST_IMAGE="$D/alpine.erofs"
 export TEST_CORE="$D/kernel.core"
@@ -100,6 +105,12 @@ if [ ! -f "$D/kernel.core" ] || [ "$(cat "$D/kernel.of" 2>/dev/null)" != "$of" ]
     PRECOMPILE_WORKER=$k lisp --load scripts/precompile.lisp > "$D/compile-$k.log" 2>&1 & workers="$workers $!"
   done
   for w in $workers; do wait "$w" || { tail -n 20 "$D"/compile-*.log; exit 1; }; done
+  # Of the other kernel only what most machines call: the tests with it are few, and compile the rest. What it calls with several
+  # processors is not in that list, and Linux does not wait long for one to start. So a few machines run, and the last has to have all.
+  # In a subshell: what is set before a call of a function stays set in some shells
+  (UNKERNEL_WASM="$D/unkernel-smp.wasm"; export UNKERNEL_WASM
+   lisp --eval "(unless (cl-linux:compile-kernel :jobs $PRECOMPILE_WORKERS) (sb-ext:exit :code 1))" --load scripts/warm-up.lisp) > "$D/compile-smp.log" 2>&1 ||
+    { tail -n 40 "$D/compile-smp.log"; exit 1; }
   CORE_OUT="$D/kernel.core.part" lisp --load scripts/build-core.lisp > "$D/core.log" 2>&1 || { tail -n 20 "$D/core.log"; exit 1; }
   mv "$D/kernel.core.part" "$D/kernel.core"
   echo "$of" > "$D/kernel.of"
