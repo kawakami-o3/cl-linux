@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [units, linux, direct]
+        part: [units, linux, direct, cpus]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     steps:
@@ -50,9 +50,9 @@ jobs:
           path: ci-files
           key: ci-${{ inputs.runner }}-${{ hashFiles('cl-linux.asd', 'src/**', 'scripts/**') }}
           fail-on-cache-miss: true
-      # For tar-test.lisp
+      # For tar-test.lisp, and the guest's program of tools/smpguest
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: matrix.part == 'units'
+        if: matrix.part == 'units' || matrix.part == 'cpus'
         with:
           go-version: '1.27'
           cache: false
@@ -61,6 +61,8 @@ jobs:
         timeout-minutes: 50
         run: |
           . ci-files/env
+          # Each of these machines keeps four processors busy
+          if [ ${{ matrix.part }} = cpus ]; then export JOBS=1; fi
           LOGS="$RUNNER_TEMP/logs" sh tests/run.sh ${{ matrix.part }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()

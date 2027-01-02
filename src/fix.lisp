@@ -94,7 +94,11 @@
    around the same call. It is taken as read(2) does, in netfs_start_io_read, but without its wait for asynchronous O_DIRECT writes: shared, with the flag cleared by which writers that hold it
    shared too know that they have to wait."
   (flet ((call (name &rest arguments) (apply call name arguments))
-         (flags () (field 'inode (getf layout :netfs-flags))))
+         (flags () (field 'inode (getf layout :netfs-flags)))
+         (clear-flag ()
+           (if (getf layout :shared)    ; another processor may set another flag
+               `(atomic.rmw logand 64 mem (ea (w32 (i64.add inode ,(getf layout :netfs-flags))) 0) -2)
+               `(setf ,(field 'inode (getf layout :netfs-flags)) (logand ,(field 'inode (getf layout :netfs-flags)) -2)))))
     (replaced form 1 (call "filemap_splice_read" 'v0 'v1 'v2 'v3 'v4)
               (lambda ()
                 `(let* ((inode ,(field 'v0 32)) (lock (i64.add inode ,(getf layout :i-rwsem))) (result -512)) ; ERESTARTSYS
@@ -104,7 +108,7 @@
                                   (progn
                                     ,(call "up_read" 'lock)
                                     (when (>= ,(call "down_write_killable" 'lock) 0)
-                                      (setf ,(flags) (logand ,(flags) -2))
+                                      ,(clear-flag)
                                       ,(call "downgrade_write" 'lock)
                                       t))))
                      (setq result ,(call "filemap_splice_read" 'v0 'v1 'v2 'v3 'v4))
@@ -123,6 +127,53 @@
                  (when (and (/= before now) (< (u64 answer) (u64 -4095))) ; no error
                    (setf ,(field 'answer 56) now))                        ; st_size
                  answer))))
+
+;;; With several processors a write can be done between that comparison and where the size is set, v9fs_stat2inode_dotl. That holds the
+;;; inode's spinlock there, as writers do when they set it. So it is told which size it has to find, and looks again (fix-sizes).
+;;; stat(2) has a way of its own to ask the server, v9fs_vfs_getattr_dotl, with the same fault. Mounts with cache=readahead and a
+;;; metatimeout, as kwbox makes all, don't use it: they refresh the inode, or take what is there.
+
+(defconstant +size-told+ 2 "In v9fs_stat2inode_dotl's flags, of which the kernel has 1: the answer's +told-size+ is the size to find")
+(defconstant +told-size+ 152 "The answer's last field, st_data_version, which nobody reads")
+
+(defun fix-refresh-shared (form call layout)
+  "v9fs_refresh_inode_dotl, as fix-refresh."
+  (let ((form (replaced form 1 (funcall call "p9_client_getattr_dotl" 'v0 16383)
+                        (lambda ()
+                          `(let* ((before ,(field 'v1 (getf layout :i-size))) (answer ,(funcall call "p9_client_getattr_dotl" 'v0 16383))
+                                  (now ,(field 'v1 (getf layout :i-size))))
+                             (declare (type i64 before answer now))
+                             (when (< (u64 answer) (u64 -4095)) ; no error
+                               (when (/= before now) (setf ,(field 'answer 56) now)) ; st_size
+                               (setf ,(field 'answer +told-size+) now))
+                             answer)))))
+    (replaced form 3 (funcall call "v9fs_stat2inode_dotl" 'v0 'v1 '?flags)
+              (lambda (flags) (funcall call "v9fs_stat2inode_dotl" 'v0 'v1 `(logior ,flags ,+size-told+))))))
+
+(defun fix-sizes (form call layout)
+  "v9fs_stat2inode_dotl. v0 is the answer, v1 the inode, v2 the flags. It sets the size in one of two places, each with the lock just taken.
+   What shortens a file (truncate_setsize) sets it without that lock: so it is set only if it is still the size that was found."
+  (let ((size `(ea (w32 (i64.add v1 ,(getf layout :i-size))) 0)))
+    (flet ((set-size (address new)
+             `(if (= 0 (logand v2 ,+size-told+))
+                  (atomic.store 64 mem ,address ,new)
+                  (atomic.cmpxchg 64 64 mem ,address ,(field 'v0 +told-size+) ,new))))
+      (let* ((form (replaced form 2 (funcall call "_raw_spin_lock" '?lock)
+                             (lambda (lock)
+                               `(progn
+                                  ,(funcall call "_raw_spin_lock" lock)
+                                  (when (/= 0 (logand v2 ,+size-told+))
+                                    (let ((now ,(field 'v1 (getf layout :i-size))))
+                                      (declare (type i64 now))
+                                      (when (/= now ,(field 'v0 +told-size+))
+                                        (setf ,(field 'v0 56) now ,(field 'v0 +told-size+) now))))))))
+             (form (replaced form 1 `(atomic.store 64 mem ,size ?new) (lambda (new) (set-size size new)))))
+        ;; The other place has the address in a variable
+        (replaced form 1 `(let ((?address ,(second size))) . ?body)
+                  (lambda (address body)
+                    `(let ((,address ,(second size)))
+                       ,@(replaced body 1 `(atomic.store 64 mem (ea ,address 0) ?new)
+                                   (lambda (new) (set-size `(ea ,address 0) new))))))))))
 
 (defun fix-terminal-end (form call layout)
   "n_tty_read, what reads a terminal, here the end that kwtty has of a program's. Without input it waits for what is on its way from
@@ -147,12 +198,22 @@
      ("netfs_unbuffered_write" . fix-writes)
      ("v9fs_file_splice_read" . fix-splices)
      ("v9fs_refresh_inode_dotl" . fix-refresh)
+     ("n_tty_read" . fix-terminal-end))
+    ("34f1835612ec757344a889d684e96e01" ; the same release's kernel for several processors
+     (:shared t :inode v4 :position v2 :length v5
+      :i-size 80 :i-rwsem 152 :netfs-flags 608 :nrpages 80
+      :origin 608 :direct-write 10 :mapping 72 :start 520 :transferred 488)
+     ("netfs_unbuffered_write_iter" . fix-appends)
+     ("netfs_unbuffered_write" . fix-writes)
+     ("v9fs_file_splice_read" . fix-splices)
+     ("v9fs_refresh_inode_dotl" . fix-refresh-shared)
+     ("v9fs_stat2inode_dotl" . fix-sizes)
      ("n_tty_read" . fix-terminal-end)))
   "For each kernel, by its MD5: its layout, then its functions to fix, and what does it. That gets the function's defun, a function
    that makes a call of the kernel's function of a name, and the layout; it returns the new defun.
-   The layout: the locals of netfs_unbuffered_write_iter that hold the inode, the position and how much is to be written; the offsets
-   of an inode's size, lock (i_rwsem) and netfs flags, of a mapping's number of pages, and of a netfs request's origin (and
-   NETFS_DIO_WRITE, one of its values), mapping, start and transferred.")
+   The layout: whether the kernel is for several processors; the locals of netfs_unbuffered_write_iter that hold the inode, the
+   position and how much is to be written; the offsets of an inode's size, lock (i_rwsem) and netfs flags, of a mapping's number of
+   pages, and of a netfs request's origin (and NETFS_DIO_WRITE, one of its values), mapping, start and transferred.")
 
 (defun known-kernel-p (digest) "Whether its faults are corrected" (and (assoc digest *fixes* :test #'equal) t))
 
