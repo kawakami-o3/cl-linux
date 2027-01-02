@@ -59,7 +59,8 @@
   (*handoff-total* 0 "Total time from waking the other task until it starts running (internal-real-time units)"))
 
 (define-state kernel-state (ks- (current-state) *state-names*)
-  (*cpus* '() "Its processors, a list with the one of number 0 at its head. They only get more")
+  (*cpu-count* 1 "How many processors the kernel may start")
+  (*cpus* '() "Its processors that have been started, a list with the one of number 0 at its head. They only get more")
   (*made-in* *areas-process* "The process whose addresses and open files are in it (release-state)")
   ;; Its start
   (*ram-bytes* (* 256 1024 1024) "The size of the guest's memory")
@@ -71,6 +72,8 @@
   ;; Its end
   (*result* nil "How the kernel ended, nil before that (finish-kernel)")
   (*done* (sb-thread:make-semaphore) "Signaled when it has ended")
+  (*console-lock* (sb-thread:make-mutex :name "console") "For *console*, which every processor writes to. Held as long as that takes")
+  (*panic-lock* (sb-thread:make-mutex :name "panic text") "For *panic-text*. Held briefly")
   (*panic-text* (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (*stop-marker* nil "Stop the kernel when this string appears in the console output (for measurements)")
   ;; The console

@@ -42,6 +42,6 @@
        (r (boot :timeout *timeout*)))
   (format t "~&~%=== result: ~s~%=== ~,1fs, ~d functions loaded, ~d task switches, ~d threads created~%"
           r (/ (- (get-internal-real-time) t0) (float internal-time-units-per-second))
-          (hash-table-count *compiled*) *switches* *threads-created*)
+          (hash-table-count *compiled*) (switches) *threads-created*)
   (finish-output)
   (sb-ext:exit :code 0 :abort t))
