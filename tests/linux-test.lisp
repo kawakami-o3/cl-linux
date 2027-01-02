@@ -3863,8 +3863,9 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 (deftest test-health-checks "lifecycle"
   (with-test-machine (m :image (health-image "CMD" "/bin/sh" "-c" "test -e /tmp/ready"))
     (let ((e (failure (machine-wait-healthy m :timeout 0)))) (check "a check that fails, without time" (typep e 'deadline-exceeded)))
-    (let ((e (failure (machine-wait-healthy m :timeout 1))))
-      (check "the last failure is the cause" (and (typep e 'deadline-exceeded) (typep (linux-error-cause e) 'exit-error))))
+    ;; Long enough for a busy computer to run the check once
+    (let ((e (failure (machine-wait-healthy m :timeout 10))))
+      (check (format nil "the last failure is the cause (~a; ~a)" e (and (typep e 'linux-error) (linux-error-cause e))) (and (typep e 'deadline-exceeded) (typep (linux-error-cause e) 'exit-error))))
     (sh m "touch /tmp/ready")
     (check "one that succeeds" (eq t (machine-wait-healthy m)))
     (machine-close m)
