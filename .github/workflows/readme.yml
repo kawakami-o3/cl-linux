@@ -1,6 +1,6 @@
 name: README
 
-# The README's steps on fresh computers, with what a user gets today: the newest SBCL, Quicklisp, Docker Hub. Apart from
+# The README's steps on fresh computers, with what a user gets today: Roswell's SBCL, Quicklisp, Docker Hub. Apart from
 # ci.yml, as it may also fail for a reason that is not in this repository
 
 on:

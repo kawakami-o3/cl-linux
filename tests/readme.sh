@@ -8,6 +8,8 @@
 # SBCL, Quicklisp, the kernel, alpine's image from Docker Hub and the page of example.com.
 set -eu
 cd "$(dirname "$0")/.."
+# Roswell looks there, whatever HOME says
+[ "$HOME" = "$(eval echo "~$(id -un)")" ] || { echo "HOME is not this user's home directory" >&2; exit 2; }
 for d in .roswell quicklisp .cache/cl-linux .cache/common-lisp; do
   [ ! -e "$HOME/$d" ] || { echo "$HOME/$d is there: this is for a fresh computer" >&2; exit 2; }
 done
@@ -32,17 +34,23 @@ block '# cl-linux' lisp > "$T/example.lisp"
 commands() { sed 's/ *#.*//' "$1"; }
 block '[Roswell]' sh README.ja.md > "$T/roswell.ja"
 commands "$T/roswell" > "$T/en"; commands "$T/roswell.ja" > "$T/ja"
+commands "$T/quicklisp.sh" >> "$T/en"; block 'Quicklisp' sh README.ja.md | commands - >> "$T/ja"
+sed 's/ *;.*//' "$T/quicklisp.lisp" >> "$T/en"; block 'Quicklisp' lisp README.ja.md | sed 's/ *;.*//' >> "$T/ja"
 diff "$T/en" "$T/ja" || { echo "README.md and README.ja.md have other commands" >&2; exit 1; }
 
 # A copy, as git trusts only what the user owns; its URL is asked for with .git and without
-cp -R . "$T/cl-linux"
+mkdir "$T/cl-linux"; cp -R .git "$T/cl-linux/.git"
+GIT_CONFIG_GLOBAL=$T/gitconfig; export GIT_CONFIG_GLOBAL
 for url in https://github.com/kawakami-o3/cl-linux.git https://github.com/kawakami-o3/cl-linux; do
   git config --global --add "url.file://$T/cl-linux.insteadOf" "$url"
 done
 
+head=$(git -C "$T/cl-linux" rev-parse HEAD)
+cloned() { [ "$(git -C "$1" rev-parse HEAD)" = "$head" ] || { echo "$1 is not the commit to test" >&2; exit 1; }; }
+
 echo "=== With Roswell"
 expect tests/readme.exp "$T/roswell"
-test "$(git -C "$HOME/.roswell/local-projects/kawakami-o3/cl-linux" rev-parse HEAD)" = "$(git -C "$T/cl-linux" rev-parse HEAD)"
+cloned "$HOME/.roswell/local-projects/kawakami-o3/cl-linux"
 
 echo "=== With Quicklisp, in the SBCL that Roswell has installed"
 sbcl=$(ls "$HOME"/.roswell/impls/*/*/sbcl-bin/*/bin/sbcl)
@@ -52,6 +60,7 @@ sum=$( (sha256sum "$T/install.lisp" 2>/dev/null || shasum -a 256 "$T/install.lis
 [ "$sum" = 4a7a5c2aebe0716417047854267397e24a44d0cce096127411e9ce9ccfeb2c17 ] || { echo "quicklisp.lisp: its SHA-256 is $sum" >&2; exit 1; }
 "$sbcl" --non-interactive --no-userinit --load "$T/install.lisp" --eval '(quicklisp-quickstart:install)'
 sh -ex "$T/quicklisp.sh"
+cloned "$HOME/quicklisp/local-projects/cl-linux"
 # What the README says the example returns follows it in comments
 cat > "$T/run.lisp" <<'END'
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
