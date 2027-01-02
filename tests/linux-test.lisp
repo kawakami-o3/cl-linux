@@ -16,13 +16,27 @@
 (defvar *checks* 0)
 (defvar *skipped* 0 "Tests that cannot be run here")
 
+(defun told (value)
+  "value as text of one line, cut if it is long."
+  (let ((text (let ((*print-length* 50) (*print-level* 5) (*print-pretty* nil)) (prin1-to-string value))))
+    (with-output-to-string (out)
+      (loop for c across text repeat 2000
+            do (case c (#\Newline (write-string "\\n" out)) (#\Return (write-string "\\r" out)) (t (write-char c out))))
+      (when (> (length text) 2000) (format out "... (~d characters)" (length text))))))
+
 (defmacro check (name form)
-  `(progn (incf *checks*)
-          (handler-case (if ,form
-                            (format t "~&ok   ~a~%" ,name)
-                            (progn (incf *fails*) (format t "~&FAIL ~a~%" ,name)))
-            (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
-          (finish-output)))
+  "Count whether form is true. Where it compares two values, a failure tells both: it may not come again soon."
+  (let ((got (gensym "GOT")) (want (gensym "WANT"))
+        (compared (and (consp form) (member (first form) '(string= equal equalp eql =)) (= (length form) 3))))
+    `(let (,@(when compared (list got want)))
+       (incf *checks*)
+       (handler-case (if ,(if compared `(,(first form) (setf ,got ,(second form)) (setf ,want ,(third form))) form)
+                         (format t "~&ok   ~a~%" ,name)
+                         (progn (incf *fails*)
+                                (format t "~&FAIL ~a~%" ,name)
+                                ,@(when compared `((format t "~&FAIL   ~a~%FAIL   is not ~a~%" (told ,got) (told ,want))))))
+         (error (e) (incf *fails*) (format t "~&FAIL ~a: ~a~%" ,name e)))
+       (finish-output))))
 
 (defmacro failure (form)
   "The condition form signals, or nil."
@@ -3398,7 +3412,7 @@ echo summary: $(stat -c '%h' . many links/first links/elsewhere/second empty) $(
 (defun small-image (&rest entries) (image-of (make-image-config :env '("PATH=/bin")) (append (tools) entries)))
 
 (defun check-says (what m script want)
-  (let ((got (sh m script))) (check what (or (string= got want) (progn (format t "~&got ~s~%want ~s~%" got want) nil)))))
+  (check what (string= (sh m script) want)))
 
 (deftest test-machine-runs-an-images-programs "container"
   (let ((config (image-file-config (test-image))))

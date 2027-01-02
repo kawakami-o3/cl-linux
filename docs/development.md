@@ -81,7 +81,7 @@ sh tests/run.sh                                           # all tests; or parts:
 ```
 
 `tests/run.sh` says at its top what it reads. It wants `LINUX_TEST_IMAGE` too, the `alpine.erofs` of unkernel's release, and the libraries of
-`cl-linux/oci-zstd` where ASDF finds them. GitHub Actions runs it for every pull request, on macOS and Linux (`.github/workflows/ci.yml`), once
+`cl-linux/oci-zstd` where ASDF finds them. GitHub Actions runs it for every pull request, on macOS and Linux (`.github/workflows/`), once
 `scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
