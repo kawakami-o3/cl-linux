@@ -505,8 +505,11 @@
         (sleep 0.05) (guest-connection-set-timeout c :read 0.05)
         (expect "a limit counts for a read under way" (type-of (sb-thread:join-thread th :timeout 5 :default nil)) 'deadline-exceeded)
         (guest-connection-set-timeout c :read nil)
-        (setf th (sb-thread:make-thread (lambda () (condition-of (lambda () (read-byte c))))))
-        (sleep 0.05) (close c :abort t)
+        (setf (slot-value c 'in) nil
+              th (sb-thread:make-thread (lambda () (condition-of (lambda () (read-byte c))))))
+        ;; Once it has found c open, and made its buffer: a read that begins after the close is another error
+        (loop repeat 1000 until (slot-value c 'in) do (sleep 0.005))
+        (close c :abort t)
         (expect "closing wakes this end's reader" (type-of (sb-thread:join-thread th :timeout 5 :default nil)) 'connection-closed))
       (sb-thread:signal-semaphore done))
     (serving-here (c (lambda (s) (write-string "x" s)))

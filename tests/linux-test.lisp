@@ -478,6 +478,34 @@
         do (when (search text (obuf-string buf)) (return t))
            (sleep 0.01)))
 
+(defvar *looks* nil "In the kernel's n_tty_read: how often it has waited for what is on its way")
+(deftest test-last-output-on-a-terminal "terminal"
+  ;; A reader that found nothing and then the other end closed took that for the end, though there was output on its way by then. Here
+  ;; what brings it is late, and who waits for it does not: but for a second time in one read, which has to be there
+  (jits)                                ; the kernel is loaded
+  (let* ((wait (kernel-function-index "tty_buffer_flush_work")) (name (func-name wait)) (short '()) (seconds 0))
+    (flet ((change (function wrapper)   ; in this kernel's table, by which it is called
+             (let* ((i (kernel-function-index function)) (f (ensure-compiled i)))
+               (dolist (slot (gethash i *table-slots*))
+                 (setf (svref cl-linux.kernel::**table** slot) (lambda (&rest args) (funcall wrapper f args)))))))
+      (ensure-compiled wait)
+      (ensure-compiled (kernel-function-index "msleep"))
+      (sb-int:encapsulate name 'test (lambda (f &rest args)
+                                       (when (and *looks* (= (incf *looks*) 2)) (incf seconds) (apply f args))))
+      (unwind-protect
+           (with-test-machine (m)
+             (with-state ((machine-state m))
+               (change "n_tty_read" (lambda (f args) (let ((*looks* 0)) (apply f args))))
+               (change "flush_to_ldisc" (lambda (f args) (funcall (func-name (kernel-function-index "msleep")) 20) (apply f args))))
+             (loop repeat 20
+                   do (let ((c (machine-command m "echo" "last")))
+                        (setf (cmd-terminal c) (make-terminal))
+                        (let ((got (run-to-string c))) (unless (search "last" got) (push got short))))))
+        (sb-int:unencapsulate name 'test)))
+    (check (format nil "the last output of 20 programs is there~@[, not ~d~]~@[ (the first: ~s)~]" (and short (length short)) (first short))
+           (null short))
+    (check "and it was late" (plusp seconds))))
+
 (deftest test-program-on-a-terminal "terminal"
   (with-test-machine (m)
     ;; What a program sees of its terminal.
