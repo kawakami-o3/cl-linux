@@ -4926,13 +4926,15 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
     (unwind-protect
          (with-machines (machines '(:jit t) '(:jit t) '(:jit t))
            (apply #'at-once (mapcar (lambda (m) (lambda () (output m "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"))) machines))
-           (wait-for 60 (lambda () (every (lambda (m) (zerop (getf (machine-jit-stats m) :pending))) machines)))
-           (wait-for 60 (lambda () (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))
-           (sleep 0.2)
-           (let ((stats (mapcar #'machine-jit-stats machines)))
-             (flet ((sum (name) (reduce #'+ stats :key (lambda (s) (getf s name)))))
+           ;; More than a minute on a computer with few processors. Until then there is a file more than what is counted: it is written first
+           (check "all is compiled in the end"
+                  (wait-for 400 (lambda () (and (every (lambda (m) (zerop (getf (machine-jit-stats m) :pending))) machines)
+                                                (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))))
+           (flet ((sum (name) (reduce #'+ machines :key (lambda (m) (getf (machine-jit-stats m) name)))))
+             (wait-for 5 (lambda () (= (sum :compiled) (length (jit-fasls dir))))) ; the last one is counted a little later
+             (let ((stats (mapcar #'machine-jit-stats machines)))
                (check "each has modules" (every (lambda (s) (plusp (getf s :installed))) stats))
-               (check "no module is compiled twice" (= (sum :compiled) (length (directory (format nil "~a*.fasl" dir)))))
+               (check "no module is compiled twice" (= (sum :compiled) (length (jit-fasls dir))))
                (check "what one had compiled the others take" (plusp (sum :memo-hits))))))
       (setf *jit-cache-dir* nil)))
   ;; The queue
