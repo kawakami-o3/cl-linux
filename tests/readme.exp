@@ -43,7 +43,7 @@ proc run {command does} {
   expect -exact $prompt
   say {echo "status $?."}
   see {status ([0-9]+)\.}
-  set status $expect_out(1,string)
+  set status $::expect_out(1,string)
   expect -exact $prompt
   if {$status != 0} { fail "$command: exit code $status" }
   puts "\n--- [expr {[clock seconds] - $start}] s"
