@@ -36,8 +36,8 @@
   (let* ((arr (+ base 16384))
          (vals '(5 3 9 1 7 2 8)))
     (loop for v in vals for i from 0 do (setf (m32 (+ arr (* 4 i))) v))
-    ;; gid_cmp (table index 605) compares u32 values. sort(base, num, size, cmp)
-    (funcall (fn "sort") arr (length vals) 4 605)
+    ;; gid_cmp compares u32 values, and is called by its place in the table. sort(base, num, size, cmp)
+    (funcall (fn "sort") arr (length vals) 4 (first (gethash (kernel-function-index "gid_cmp") *table-slots*)))
     (expect "sort" (loop for i below (length vals) collect (m32 (+ arr (* 4 i)))) '(1 2 3 5 7 8 9))))
 
 (format t "~&~d failure(s)~%" *fails*)

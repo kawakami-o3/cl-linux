@@ -35,7 +35,7 @@
   "Function i of the kernel as a defun form, with the fix there is for it (fix.lisp), and the defuns of its pieces."
   (multiple-value-bind (form unsupported pieces) (translate-function *m* (func-of i))
     (declare (ignore unsupported))
-    (let ((fix (cdr (assoc (gethash i *names*) (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal)) :test #'equal))))
+    (let ((fix (cl-linux.kernel::fix-of (module-digest) (gethash i *names*))))
       (values (if fix (funcall fix form (lambda (name &rest arguments) `(,(func-name (kernel-function-index name)) ,@arguments))) form)
               pieces))))
 
@@ -683,7 +683,7 @@
             (sb-thread:signal-semaphore (task-sem old)))
           (let ((nt (make-task :id next)))
             (spawn-task nt (lambda ()
-                             (funcall (fdefinition (func-name 147)) prev next)
+                             (funcall (fdefinition (func-name (export-index "ret_from_fork" :func))) prev next)
                              (error "task returned from ret_from_fork")))))
         (let ((nt (gethash next *parked*)))
           (unless nt
@@ -920,6 +920,9 @@
                             ,@(remove-if (lambda (f) (and (consp f) (eq (car f) 'declare))) body))))))
       (def "wasm_switch_to" (prev next is-new prev-dead) (host-switch-to prev next is-new prev-dead))
       (def "wasm_snapshot_point" (result blocker free-map free-bits) (snapshot-point result blocker free-map free-bits))
+      ;; Around the sync that IRQ 4 asks for, which is not sent here
+      (def "wasm_sync_begin" () (values))
+      (def "wasm_sync_end" () (values))
       (def "wasm_dump_stacktrace" (buf max) (when (> max 0) (setf (m8 buf) 0)) (values))
       (def "random_get" (buf n) (wasi-random-get buf n))
       (def "clock_time_get" (id p out) (wasi-clock-time-get id p out))
@@ -1156,6 +1159,7 @@
 (defun ready-state ()
   "Make the kernel in use ready to start, in the present state: a new one, whose disks, network and sizes are set. Returns its command line."
   (when *result* (error "this state is of a kernel that has ended"))
+  (check-jit)
   (setf *start-time* (get-internal-real-time))
   (ensure-task-stack-size)
   (init-memory)
@@ -1190,7 +1194,7 @@
 (defun start-machine (&optional resume)
   "Start running _start as the kernel's first task and return immediately. Completion is visible via *done* / *result*.
    resume: the memory is a saved kernel's (place-snapshot), which goes on at kw_resume."
-  (start-first-task (if resume (export-index "kw_resume" :func) 148)))
+  (start-first-task (export-index (if resume "kw_resume" "_start") :func)))
 
 (defun stop-machine ()
   "Stop the kernel. vsock connections are closed, and waiting host-side threads return :closed."
@@ -1202,7 +1206,7 @@
 
 (defun boot (&key (timeout nil))
   "Run _start as the kernel's first task and wait until it finishes."
-  (start-first-task 148)
+  (start-first-task (export-index "_start" :func))
   (if timeout
       (wait-semaphore *done* timeout)
       (sb-thread:wait-on-semaphore *done*))

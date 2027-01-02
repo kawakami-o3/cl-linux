@@ -83,6 +83,22 @@
     (setf (fill-pointer *jit-queue*) (length kept))
     (replace *jit-queue* kept)))
 
+(defparameter *jit-abis* '(4) "The versions of kwemu's interface (KW_ABI_VERSION) that :jit t and :jit :direct are written for")
+
+(defun kwemu-abi ()
+  "The version the kernel in use says it has; nil if it says none."
+  (when (find "kw_abi_version" (module-exports *m*) :key #'first :test #'string=)
+    (funcall (fdefinition (func-name (export-index "kw_abi_version" :func))))))
+
+(defun jit-kernel-p () (and (member (kwemu-abi) *jit-abis*) t))
+
+(defun check-jit ()
+  "Before anything is made for the machine. With another kwemu a JIT would take other slots of the table, and read other fields of
+   kwemu's structs, than are meant."
+  (when (and (or *jit* *direct*) (not (jit-kernel-p)))
+    (error 'linux-error :message (format nil "linux: :jit does not work with the kernel ~a yet (its kwemu has the interface ~a, not ~{~a~^ or ~}): leave it out, or use the kernel cl-linux fetches"
+                                         *m-path* (or (kwemu-abi) "of no version") *jit-abis*))))
+
 (defun start-jit ()
   "Once the boot's table is built."
   (when *jit*
