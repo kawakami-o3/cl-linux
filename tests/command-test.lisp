@@ -481,7 +481,7 @@ echo listening; wait"))
                (expect "nothing is left" (list (there "*.*") (there "tmp/*/") (there "tmp/*.*")) (list (there "tmp/") nil nil))))))
 
 (defcase "a JIT in an executable"
-  (cond ((jit-kernel-p)
+  (cond ((jit-kernel-p t)
          (expect "bundle --jit on" (call (list "bundle" "-o" "with-jit" "--jit" "on" *shell* "echo ran")) '(0 "" ""))
          (expect "it ends as its program does" (loop repeat 5 collect (first (bare (in-dir "with-jit")))) '(0 0 0 0 0)))
         (t (format t "~&skip a JIT in an executable: there is none for this kernel~%"))))

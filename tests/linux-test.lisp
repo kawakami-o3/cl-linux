@@ -90,9 +90,7 @@
 (defun jits ()
   "Those that work here, and with this kernel."
   (unless *m* (load-module (default-wasm)))
-  (cond ((not (jit-kernel-p)) '(nil))
-        ((member :arm64 *features*) '(nil t :direct))
-        (t '(nil t))))
+  (remove-if-not (lambda (jit) (or (null jit) (jit-kernel-p jit))) (if (member :arm64 *features*) '(nil t :direct) '(nil t))))
 
 (defmacro deftest-direct (name &body body)
   "A test of :jit :direct."
@@ -2336,6 +2334,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
           (with-state (b) (stop-jit))
           (sb-thread:with-mutex (*jit-lock*) (remhash "test-a" *jit-memo*) (remhash "test-b" *jit-memo*)))))))
 
+(defun jit-stubs-of-the-kernel ()
+  "The slots of the table that hold kwemu's stubs, found by their code: each writes its number below cpu and returns jl << 8. A list of
+   (slot . number), in the slots' order."
+  (loop for slot below (length cl-linux.kernel::**types**)
+        for fi = (gethash slot *slot-funcs*)
+        for f = (and fi (find fi (module-funcs *m*) :key #'func-index))
+        for code = (and f (< (- (func-body-end f) (func-body-start f)) 24) (subseq (module-bytes *m*) (func-body-start f) (func-body-end f)))
+        when (and code (eql 0 (search #(#x20 1 #xa7 #x41) code)) (eql (- (length code) 6) (search #(#x20 3 #x42 8 #x86 #x0b) code)))
+          collect (cons slot (loop for i from 4 for b = (aref code i) for shift from 0 by 7 sum (ash (logand b 127) shift) while (logtest b 128)))))
+
 (deftest test-jit-takes-only-modules-of-its-form "jit"
   (let ((form (jit-module-form (wasm-module '(#x20 1)))))            ; local.get 1
     (check "a module of kwemu's form compiles, and runs" (and form (= (funcall (jit-compile-form form) 1 22 3 4) 22)))
@@ -2359,13 +2367,14 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (with-test-machine (m :jit t)
     (machine-run m '("true"))
    (with-state ((machine-state m))
-    (let* ((n (length cl-linux.kernel::**table**)) (slot (1- n)))
-      (check "only kwemu's slots, the table's last 1024, are taken"
-             (and (jit-slot-usable-p (- n 1024)) (jit-slot-usable-p (1- n))
-                  (not (jit-slot-usable-p (- n 1025))) (not (jit-slot-usable-p n))
-                  (= (jit-host-compile 0 100 (- n 2000) 0) -1)))
+    (let* ((n (length cl-linux.kernel::**table**)) (slot (1- n))
+           (stubs (jit-stubs-of-the-kernel)) (first (car (first stubs))))
+      (check (format nil "kwemu's stubs, ~d by the kernel's code, are the table's last functions" (length stubs))
+             (and (equal (mapcar #'car stubs) (loop for s from first below n collect s))
+                  (equal (sort (mapcar #'cdr stubs) #'<) (loop for i below (length stubs) collect i))))
+      (check "their slots are taken, and no others"
+             (and (every #'jit-slot-usable-p (mapcar #'car stubs)) (not (jit-slot-usable-p (1- first))) (not (jit-slot-usable-p n))))
       (let ((types cl-linux.kernel::**types**))
-        (check "all of kwemu's slots have its type" (loop for s from (- n 1024) below n always (jit-slot-usable-p s)))
         (check "the table's types are its functions'"
                (and (= n (length types))
                     (loop for s below n for fi = (gethash s *slot-funcs*)
@@ -2373,7 +2382,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
         ;; The types are all machines'. Not the slot used below: a compile of this may end late
         (let ((slot (- n 2)) (other (copy-seq types)) (module (wasm-module '(#x20 1))) (at 4096))
           (setf (aref other slot) (1+ +jit-type+))
-          (flet ((answer (types)
+          (flet ((answer (types &optional (slot slot))
                    ;; The guest's memory as it was after
                    (let ((was (copy-out at (length module))) (held (svref cl-linux.kernel::**table** slot)))
                      (unwind-protect
@@ -2385,6 +2394,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
             (unwind-protect
                  (progn
                    (check "a slot of another type gets no module, and keeps what it has" (equal '(-1 t) (answer other)))
+                   (check "nor does one that is not kwemu's" (equal '(-1 t) (answer types (1- first))))
                    (check "the same module is taken for one of kwemu's" (= +jit-slow+ (first (answer types)))))
               (setf cl-linux.kernel::**types** types)))))
       (let ((stub (jit-slot-stub-of slot)))
@@ -2888,17 +2898,22 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
             for e = (failure (boot-machine :jit jit))
             do (check (format nil ":jit ~(~s~) is refused" jit) (and (typep e 'linux-error) (search "interface 99" (princ-to-string e)) t))
                (check "and nothing is left" (and (null (kernel-busy-p)) (<= (length (sb-thread:list-all-threads)) threads))))
-      (with-test-machine (m :jit nil) (check "without one it runs" (string= (output m "echo ok") (nl "ok")))))))
+      (with-test-machine (m :jit nil) (check "without one it runs" (string= (output m "echo ok") (nl "ok")))))
+    ;; One that :jit t is written for and :direct is not
+    #+arm64
+    (with-changed (kwemu-abi (lambda (f) (declare (ignore f)) 10))
+      (let ((e (failure (boot-machine :jit :direct))))
+        (check ":direct alone is refused, and the other named" (and (jit-kernel-p t) (typep e 'linux-error) (search "take :jit t" (princ-to-string e)) t))))))
 
 (deftest test-an-ended-machine-does-not-reach-the-next "robust"
   ;; It is left as it is, with what its user still has of it, and another one runs
-  (let* ((*network* (make-network)) (old (boot-machine :jit (jit-kernel-p))) (sink (make-obuf)) (cat (machine-command old "cat")) (in (cmd-stdin-pipe cat)) (net (machine-net old)))
+  (let* ((*network* (make-network)) (old (boot-machine :jit (jit-kernel-p t))) (sink (make-obuf)) (cat (machine-command old "cat")) (in (cmd-stdin-pipe cat)) (net (machine-net old)))
     (setf (cmd-stdout cat) (obuf-sink sink))
     (cmd-start cat) (bpipe-write in (utf8 "for the old one"))
     (failure (machine-exec old '("sh" "-c" "poweroff -f") :timeout 60))
     (check "it stops by itself" (wait-for 30 (lambda () (machine-stopped-p old))))
     (let ((how (machine-result old)) (requests (getf (machine-jit-stats old) :requests)))
-      (with-test-machine (m :jit (jit-kernel-p))
+      (with-test-machine (m :jit (jit-kernel-p t))
         (output m "true")
         (let ((sessions (ks-sessions (machine-state m))))
           (check "its programs have ended" (typep (failure (cmd-wait cat :timeout 20)) 'machine-stopped))
@@ -2921,7 +2936,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
           (machine-close old)
           (check "closing it leaves the next as it is" (and (equal sessions (ks-sessions (machine-state m))) (null (machine-result m)) (equal how (machine-result old)))))
         (check "which runs on" (string= (output m "test -e /tmp/reached || echo untouched; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i") (nl "untouched" "20000")))
-        (when (jit-kernel-p) (check "and has its JIT" (plusp (getf (machine-jit-stats m) :installed))))))))
+        (when (jit-kernel-p t) (check "and has its JIT" (plusp (getf (machine-jit-stats m) :installed))))))))
 
 (deftest test-what-a-machine-held-is-given-back "robust"
   (with-test-machine (m) (output m "true"))
@@ -4911,13 +4926,15 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
     (unwind-protect
          (with-machines (machines '(:jit t) '(:jit t) '(:jit t))
            (apply #'at-once (mapcar (lambda (m) (lambda () (output m "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"))) machines))
-           (wait-for 60 (lambda () (every (lambda (m) (zerop (getf (machine-jit-stats m) :pending))) machines)))
-           (wait-for 60 (lambda () (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))
-           (sleep 0.2)
-           (let ((stats (mapcar #'machine-jit-stats machines)))
-             (flet ((sum (name) (reduce #'+ stats :key (lambda (s) (getf s name)))))
+           ;; More than a minute on a computer with few processors. Until then there is a file more than what is counted: it is written first
+           (check "all is compiled in the end"
+                  (wait-for 400 (lambda () (and (every (lambda (m) (zerop (getf (machine-jit-stats m) :pending))) machines)
+                                                (sb-thread:with-mutex (*jit-lock*) (null *jit-in-hand*))))))
+           (flet ((sum (name) (reduce #'+ machines :key (lambda (m) (getf (machine-jit-stats m) name)))))
+             (wait-for 5 (lambda () (= (sum :compiled) (length (jit-fasls dir))))) ; the last one is counted a little later
+             (let ((stats (mapcar #'machine-jit-stats machines)))
                (check "each has modules" (every (lambda (s) (plusp (getf s :installed))) stats))
-               (check "no module is compiled twice" (= (sum :compiled) (length (directory (format nil "~a*.fasl" dir)))))
+               (check "no module is compiled twice" (= (sum :compiled) (length (jit-fasls dir))))
                (check "what one had compiled the others take" (plusp (sum :memo-hits))))))
       (setf *jit-cache-dir* nil)))
   ;; The queue

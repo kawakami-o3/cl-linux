@@ -86,9 +86,9 @@ sh tests/run.sh                                           # all tests; or parts:
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
 The tests run with another kernel in `UNKERNEL_WASM` too (the cache is by the kernel's MD5, so that both can be used in turn). unkernel's release base-v270102-4e37c25
-(Linux 7.4) runs, as fast as the one that is fetched, but without a JIT: `:jit` is refused with a kernel whose kwemu has an interface that the JITs are not written
-for (`*jit-abis*`). What is left then is `SKIPS=any sh tests/run.sh units linux-a linux-b linux-c linux-d`. It skips 3 tests in `linux-c` and 1 in `command`, and
-fails at one check of `fetch`, which says that the kernel is not the one that is fetched.
+(Linux 7.4) runs, as fast as the one that is fetched, without a JIT and with `:jit t` (which leaves most code of x86-64 programs to kwemu), but not with `:jit :direct`: a JIT is refused with a kernel whose kwemu has an
+interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`). What is left then is `SKIPS=any sh tests/run.sh units linux`. It skips 3 tests in
+`linux-c`, and fails at one check of `fetch`, which says that the kernel is not the one that is fetched.
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.
