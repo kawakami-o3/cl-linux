@@ -987,12 +987,18 @@
 (defvar *built-in-kernel* nil "Whether the kernel loaded counts as this program's own (load-kernel): no file of it is asked for")
 (defun built-in-kernel-p () *built-in-kernel*)
 
+(defun take-out-inlined ()
+  "Make functions of their own of what the kernel's compiler had put into others, where that is needed (fix.lisp)."
+  (loop for (name in . place) in (cl-linux.kernel::inlined-functions (module-digest))
+        do (setf (gethash (apply #'outline *m* (func-of (kernel-function-index in)) place) *names*) name)))
+
 (defun load-module (wasm-path)
   "Read the wasm and install lazy-loading stubs for all functions: the part of instantiation that can be saved in a core (save-lisp-and-die)."
   (setf *m* (read-module wasm-path)
         *built-in-kernel* nil
         *names* (function-names *m*)
         *m-path* wasm-path)
+  (take-out-inlined)
   (clrhash *compiled*)
   (install-stubs))
 
@@ -1041,7 +1047,11 @@
   "The part of directory where translated and compiled functions are stored: one for each kernel (by its MD5), translator version,
    layout of the kernel's state and SBCL version. Functions of another would load without an error, and then read and write
    memory at the wrong places. directory itself, if it is such a part already (default-cache's value, say)."
-  (let ((own (format nil "~a-v~a-~a-sbcl-~a" (kernel-digest wasm) *translator-version* cl-linux.kernel::*k-layout* (lisp-implementation-version)))
+  (let ((own (let ((digest (kernel-digest wasm)))
+               ;; -o: compiled before functions were taken out of others (take-out-inlined), one would still have kw_run in it, and
+               ;; :jit :direct no effect
+               (format nil "~a-v~a~:[~;-o~]-~a-sbcl-~a" digest *translator-version* (cl-linux.kernel::inlined-functions digest)
+                       cl-linux.kernel::*k-layout* (lisp-implementation-version))))
         (directory (if (pathnamep directory) (sb-ext:native-namestring directory) directory)))
     (setf directory (if (string= directory "") "." (string-right-trim "/" directory)))
     (if (uiop:string-suffix-p directory (format nil "/~a" own))
@@ -1168,7 +1178,7 @@
   (start-jit)
   (init-imports)
   (init-devices)
-  (start-direct)                        ; runs a little of the kernel, which calls imports
+  (start-direct)
   (let ((cmdline (concatenate 'string (map 'string #'code-char (custom-bytes "unkernel.cmdline")) *cmdline-extra*)))
     (setf *args* (list (sb-ext:string-to-octets (format nil "vmlinux~c" (code-char 0)))
                        (sb-ext:string-to-octets (format nil "~a~c" cmdline (code-char 0)))))

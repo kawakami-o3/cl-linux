@@ -36,7 +36,7 @@
            (list memory (cl-linux.kernel::kernel-globals)))))
   (let ((without (booted nil)) (with (booted t)))
     (setf *d* *direct*)
-    (check "what is looked for before the kernel runs is found, and leaves memory and globals as they were" (and **monitor** **isa-off** (equalp without with)))))
+    (check "starting it changes nothing of the guest's" (equalp without with))))
 
 ;;; ---- The guest: page tables, code, data, in memory the kernel's image leaves free ----
 
@@ -54,15 +54,23 @@
 
 (defun kernel-function (name)
   (fdefinition (func-name (loop for i being the hash-keys of *names* using (hash-value v) when (string= v name) return i))))
-(defun set-pgd () (funcall (kernel-function "kw_set_pgd") +tables+))
-(defvar *cpu*)
+(defconstant +cpu-all+ (* 9 1024 1024) "KW_CPU_SIZE: struct kw_cpu with what is kwemu's own")
+(defparameter *own-cpu* (cdr (assoc (module-digest) '(("6e46b60e8f7012786c4c6af92385f59c" 1856920 1856912 1856944)) :test #'equal))
+  "Of a kernel whose boot finds room for struct kw_cpu (since Linux 7.4): its variables for where that is (wasm_kw_cpu) and for how
+   large (kw_cpu_size), and the one that flush_tlb_mm compares the mm with, whose page table kwemu has")
+(defvar *cpu* (* 32 1024 1024))
+(defun kw-set-pgd (pgd)
+  (if *own-cpu* (funcall (kernel-function "kw_set_pgd") *cpu* pgd) (funcall (kernel-function "kw_set_pgd") pgd)))
+(defun set-pgd () (kw-set-pgd +tables+))
 (defun flush-page (va) (funcall (kernel-function "kw_flush_tlb_range") *cpu* va (+ va 4096)))
 ;; The kernel's stack, and what its boot does for kwemu
 (setf (cl-linux.kernel::global-at 0) (- +tables+ 4096))
+(when *own-cpu*
+  (destructuring-bind (at size mm) *own-cpu* (declare (ignore mm)) (setf (m64 at) *cpu* (m64 size) +cpu-all+)))
 (funcall (kernel-function "kw_cpu_setup"))
-(setf *cpu*                             ; kw_set_pgd says where the kernel's struct kw_cpu is
-  (progn (funcall (kernel-function "kw_set_pgd") #x123456789abcd000)
-         (- (loop for a from 0 below +tables+ by 8 when (= (m64 a) #x123456789abcd000) return a) 8)))
+(unless *own-cpu*                       ; kw_set_pgd says where it is
+  (kw-set-pgd #x123456789abcd000)
+  (setf *cpu* (- (loop for a from 0 below +tables+ by 8 when (= (m64 a) #x123456789abcd000) return a) 8)))
 
 (defvar *next-table* (+ +tables+ 4096))
 (defun map-page (va lin flags)
@@ -78,20 +86,79 @@
   ;; Data: five pages read and written, one only read, one unmapped, one more
   (dotimes (i 8) (map-page (+ +data-va+ (* i 4096)) (+ +data-lin+ (* i 4096)) (case i (5 +ro+) (6 0) (t +rw+)))))
 
-;; What of kwemu's cannot be found does not keep the other from being found
-(let ((monitor (list **resv-off** **resv-size-off**)) (isa **isa-off**)
-      (before (list (m64 (+ *cpu* **isa-off**)) (cl-linux.kernel::kernel-globals))))
-  (flet ((probe (&optional broken)
-           (when broken (sb-int:encapsulate broken 'broken (lambda (f &rest args) (declare (ignore f args)) (error "not to be found"))))
-           (probe-kwemu (lambda () (list (kernel-function "kw_cpu_setup") (kernel-function "kw_set_pgd") **kwemu**)))
-           (when broken (sb-int:unencapsulate broken 'broken))
-           (list **monitor** **isa-off**)))
-    (check "without the word for optional instructions, the monitor is found" (and isa (equal (probe 'find-isa) '(t nil))))
-    (check "and the other way round" (equal (probe 'find-monitor) (list nil isa)))
-    (check "neither, if there is no trying kwemu" (equal (probe 'call-with-kwemu) '(nil nil)))
-    (check "both, where they were" (and (equal (probe) (list t isa)) (equal monitor (list **resv-off** **resv-size-off**))))
-    (check "nothing of the guest's changed by it" (equalp before (list (m64 (+ *cpu* isa)) (cl-linux.kernel::kernel-globals))))))
+;;; Where kwemu keeps the exclusive monitor and what instructions it runs (*kwemu-places*)
+(defun words-equal (start end step value among)
+  "The offsets from start of the words of step (4 or 8) bytes that are value: of those among, or of all (:any)."
+  (declare (type index start end) (type (member 4 8) step) (type u64 value) (optimize speed))
+  (flet ((found (a) (declare (type index a)) (= value (if (= step 8) (r64 a) (r32 a)))))
+    (if (eq among :any)
+        (loop for a of-type index from start to (- end step) by step when (found a) collect (- a start))
+        (remove-if-not (lambda (off) (declare (type index off)) (found (the index (+ start off)))) (the list among)))))
+
+(defun find-monitor (cpu end regs code va data run)
+  "Find where kwemu keeps the exclusive monitor, in the part of struct kw_cpu that is its own: run a few exclusives of
+   different addresses and sizes there, and look for the words that follow them. The two places, if each was found, in one place
+   only, and is all that an exclusive store goes by (with several CPUs it also goes by the value that was loaded)."
+  (declare (type function run))
+  (let ((addresses :any) (sizes :any))
+    ;; LDXRB, LDXR W, LDXP X, LDXRH, LDXR X of x1, then CLREX
+    (loop for (word size) in '((#x085f7c20 1) (#x885f7c20 4) (#xc87f0820 16) (#x485f7c20 2) (#xc85f7c20 8) (#xd5033f5f nil))
+          for i from 0
+          for address = (+ va 4096 (* 48 i))
+          do (setf (r32 (+ code (* 4 i))) word
+                   (r64 (+ regs 8)) address)
+             (unless (= (funcall run (* 4 i)) +ev-budget+) (return-from find-monitor nil))
+             (setf addresses (words-equal cpu end 8 (if size address +no-tag+) addresses))
+             (when size (setf sizes (words-equal cpu end 4 size sizes))))
+    (when (and (= (length addresses) (length sizes) 1) (>= (first addresses) +cpu-size+) (>= (first sizes) +cpu-size+)
+               ;; LDXR X0, [X1]; the kernel changes it; STXR W2, X3, [X1]
+               (progn
+                 (setf (r64 (+ regs 8)) (+ va 4096) (r64 (+ regs 16)) 1
+                       (r32 (+ code 256)) #xc85f7c20 (r32 (+ code 260)) #xc8027c23)
+                 (loop for at in '(256 260) always (= (funcall run at) +ev-budget+) do (incf (r64 data))))
+               (= 0 (r64 (+ regs 16))))
+      (list (first addresses) (first sizes)))))
+
+(defun find-isa (cpu end regs code va run)
+  "Where in struct kw_cpu kwemu keeps which optional instructions it runs (kw_set_isa), or nil: the one word whose bits
+   turn each of them off. Before anything else ran: kwemu's working words are still 0."
+  (declare (type function run) (type index cpu end regs code) (type u64 va))
+  (let ((at 1024) (candidates (loop with some = (logior (ash 1 +isa-aes+) (ash 1 +isa-sha1+) (ash 1 +isa-sha2+))
+                                    for a of-type index from (+ cpu +cpu-size+) to (- end 8) by 8
+                                    for v = (r64 a) when (and (< v 65536) (= (logand v some) some)) collect a)))
+    (flet ((runs-p (word)
+             ;; Another place and another register each time, should kwemu remember what it made of a word
+             (when (>= at 4096) (return-from find-isa nil))
+             (setf (r32 (+ code at)) (logior word (logand (ash at -2) 31))
+                   (r64 (+ regs 8)) (+ va 4096))
+             (let ((event (funcall run at)))
+               (incf at 4)
+               (cond ((= event +ev-budget+) t) ((= event +ev-illegal+) nil) (t (return-from find-isa nil))))))
+      (flet ((off-p (a bit word)
+               (let ((old (r64 a)))
+                 (setf (r64 a) (logandc2 old (ash 1 bit)))
+                 (unwind-protect (not (runs-p word)) (setf (r64 a) old)))))
+        (let ((aes (second (first *isa-words*))))
+          (when (and (<= (length candidates) 64) (runs-p aes))
+            (let ((found (remove-if-not (lambda (a) (off-p a +isa-aes+ aes)) candidates)))
+              (when (and found (null (rest found))
+                         (loop for (bit word) in *isa-words*
+                               always (and (off-p (first found) bit word) (eq (logbitp bit (r64 (first found))) (runs-p word)))))
+                (- (first found) cpu)))))))))
+
 (setf (m64 *cpu*) 0 (m64 (+ *cpu* 16)) 0)
+(let* ((va #x2345678aa000) (code (+ +tables+ #x40000)) (data (+ code 4096)))
+  (map-page va code +rx+)
+  (map-page (+ va 4096) data +rw+)
+  (set-pgd)
+  (flet ((run-at (at)
+           (setf (m64 (+ +regs+ +regs-pc+)) (+ va at) (m64 (+ *cpu* +cpu-budget+)) 1)
+           (ldb (byte 32 0) (funcall **kwemu** *cpu* +regs+))))
+    (let* ((end (min *ram-bytes* (+ *cpu* +cpu-all+))) (isa (find-isa *cpu* end +regs+ code va #'run-at))
+           (found (append (find-monitor *cpu* end +regs+ code va data #'run-at) (list isa))))
+      (check (format nil "kwemu's places are where the table says:~{ ~a~}" found)
+             (and (= 3 (length found)) (equal found (cdr (assoc (module-digest) *kwemu-places* :test #'equal)))
+                  **monitor** (equal found (list **resv-off** **resv-size-off** **isa-off**)))))))
 (reset-maps)
 (set-pgd)
 
@@ -269,6 +336,9 @@
           nil))))
 
 (defconstant +svc+ #xd4000001)
+(defun base-fits-p (rn address)
+  "Whether register rn can hold the address of an access: SP that is no multiple of 16 cannot, in kwemu since the interface 10."
+  (or (/= rn 31) (< **abi** 10) (zerop (logand address 15))))
 (defun clean-data () (dotimes (i 4096) (setf (m64 (+ +data-lin+ (* 8 i))) 0)))
 (let* ((cases (env-number "DIRECT_TEST_CASES" 20000)) (bad 0) (t0 (get-internal-real-time)) (native (getf (direct-stats) :native)))
   ;; One at a time, every form as often
@@ -508,7 +578,7 @@
                                (when (and (< rm 31) (zerop (rnd 2))) (setf (reg rm) (rnd 128)))
                                (setf (reg rn) va)))
               (pushnew w wrong))
-            (when (and (member place '(:in :end)) (/= (- (stat :native) before) 2)) (pushnew w left))))))
+            (when (and (member place '(:in :end)) (base-fits-p rn va) (/= (- (stat :native) before) 2)) (pushnew w left))))))
     (check (format nil "all ~d as kwemu, in ~d runs~@[; not ~{~8,'0x~^ ~}~]" (length accepted) runs (subseq wrong 0 (min 8 (length wrong)))) (and accepted (null wrong)))
     (reset-maps)
     (check (format nil "and none by kwemu in one page~@[; but ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left)))
@@ -550,7 +620,7 @@
                                (setf (reg rn) (+ +data-va+ at))))
               (pushnew w wrong))
             (when (and cas (eq place :in)) (if (= old (m64 (+ +data-lin+ (logandc2 at 7)))) (incf kept) (incf stored)))
-            (when (and (eq place :in) (/= (- (stat :native) before) 2)) (pushnew w left))))))
+            (when (and (eq place :in) (base-fits-p rn at) (/= (- (stat :native) before) 2)) (pushnew w left))))))
     (check (format nil "all ~d as kwemu, in ~d runs~@[; not ~{~8,'0x~^ ~}~]" (length accepted) runs (subseq wrong 0 (min 8 (length wrong)))) (and accepted (null wrong)))
     (check (format nil "and none by kwemu at an aligned place~@[; but ~{~8,'0x~^ ~}~]" (subseq left 0 (min 8 (length left)))) (null left))
     (check (format nil "a CAS stores, and does not (~d and ~d times)" stored kept) (and (> stored 20) (> kept 20))))
@@ -781,6 +851,100 @@
              always (let ((a (progn (setf (pc) pc) (list (run **kwemu** 5) (pc) (m64 (+ *cpu* 48))))))
                       (setf (pc) pc)
                       (equal a (list (direct 5) (pc) (m64 (+ *cpu* 48)))))))
+
+;;; ---- What a kwemu of the interface 10 does and older ones do not (each test compares with the kernel's) ----
+
+(clean)
+(let ((new (>= **abi** 10)) (tagged (logior (ash #x5a 56) +code-va+)) (wrong '()))
+  ;; X2 and SP are 8 past a multiple of 16, or 0
+  (loop for (name . word) in '(("LDR" . #xf94003e1) ("STR" . #xf90003e1) ("LDR, register" . #xf87f6be1) ("STR, post-index" . #xf80107e1) ("LDR, pre-index" . #xf8410fe1)
+                               ("LDUR" . #xf85f83e1) ("LDP" . #xa9400fe1) ("STP, pre-index" . #xa9bf0fe1) ("LDR Q" . #x3dc003e1) ("STP Q" . #xad000fe1)
+                               ("LDXR" . #xc85f7fe1) ("LDAR" . #xc8dfffe1) ("STLR" . #xc89fffe1) ("LD1" . #x4c407fe1) ("ST1, one element" . #x0d0087e1)
+                               ("LDADD" . #xf82103e3) ("CAS" . #xc8a17fe3))
+        do (dolist (off '(0 8))
+             (let (event (before (stat :native)))
+               (unless (compare (list word +svc+) 100 (lambda (cpu regs) (setf event (direct-run cpu regs))) (lambda () (setf (reg 31) (+ +data-va+ 1024 off))))
+                 (push (list name off) wrong))
+               ;; Off by 8, the access raises the event MISALIGNED (5) and the block did not run on
+               (unless (if (and new (= off 8))
+                           (and (= event 5) (= (m32 (+ *cpu* 44)) 1) (= (m64 (+ *cpu* 48)) (reg 31)) (= (pc) +code-va+))
+                           (and (= event +ev-syscall+) (= 2 (- (stat :native) before))))
+                 (push (list name off event) wrong)))))
+  (check (format nil "a base SP that is no multiple of 16~@[; not ~s~]" wrong) (null wrong))
+  (check "nor does looking at SP lose the index"
+         (loop for off in '(0 8) always (compare (list #xf8306be1 +svc+) 100 #'direct-run ; STR x1, [sp, x16]
+                                                 (lambda () (setf (reg 16) 16 (reg 31) (+ +data-va+ 1024 off))))))
+  (check "where nothing is accessed it may be anything"
+         (every (lambda (word) (compare (list word +svc+) 100 #'direct-run (lambda () (setf (reg 31) (+ +data-va+ 1032)))))
+                '(#xf98003e0 #x910043e1 #x910043ff))) ; PRFM, ADD from and to SP
+  (check "in the middle of a block, after a branch over the access before it, and counted"
+         (loop for taken in '(0 1)
+               always (compare (list #xb4000041 #xf94003e2 #x910023ff #xf94003e3 +svc+) 100 #'direct-run ; CBZ x1, .+8; LDR; ADD sp, sp, #8; LDR
+                               (lambda () (setf (reg 1) taken (reg 31) (+ +data-va+ 1024))))))
+
+  ;; The pc's top byte
+  (check "a branch to a tagged address"
+         (loop for word in '(#xd61f0040 #xd63f0040 #xd65f0040) ; BR, BLR, RET x2
+               always (loop for to in (list tagged (logior (ash #xaa 56) +code-va+) (logior (ash 1 55) +code-va+) (logior (ash #xff 56) +code-va+))
+                            always (loop for budget in '(1 2 3 4 100) ; 3: it ends with the branch
+                                         always (compare (list #xb4000061 #xd2800001 word +svc+) budget #'direct-run ; CBZ x1, .+12; MOV x1, #0
+                                                         (lambda () (setf (reg 1) 1 (reg 2) to)))))))
+  (when new
+    (clean)
+    (code 0 #xd61f0040)                 ; BR x2, to itself
+    (setf (reg 2) tagged (m64 (+ *cpu* 16)) +irq+ (m32 +irq+) 0)
+    (let ((th (sb-thread:make-thread (lambda () (sleep 0.05) (setf (m32 +irq+) 1)))))
+      (check "an interrupt that waits at one" (and (= (go-at +code-va+ (ash 1 40)) +ev-interrupt+) (= (pc) +code-va+)))
+      (sb-thread:join-thread th))
+    (clean)                             ; the data page is another mapping of the code page
+    (map-page +data-va+ +code-lin+ +rw+)
+    (code 0 #xd61f0040)
+    (code 64 (mov 3 1) +svc+)
+    (code 128 #xb90000a1 +svc+)         ; STR w1, [x5]
+    (setf (reg 1) (mov 3 2) (reg 2) (+ tagged 128) (reg 5) (+ +data-va+ 64))
+    (go-at (+ +code-va+ 64))
+    (go-at (+ +code-va+ 132))
+    (go-at +code-va+)
+    (go-at (+ +code-va+ 64))
+    (check "a store right after one drops the translations of what it writes" (= (reg 3) 2))
+    (clean))
+  (flet ((enter (fn budget) (setf (pc) tagged) (let ((event (outcome fn budget))) (list event (pc)))))
+    (code 0 (mov 1 1) +svc+)
+    (set-pgd)
+    (setf (m64 (+ *cpu* 16)) +irq+ (m32 +irq+) 0)
+    (check "a run that begins at one" (loop for budget in '(0 1 9) always (equal (enter **kwemu** budget) (progn (hot) (enter #'direct-run budget)))))
+    (setf (m32 +irq+) 1)
+    (check "and with an interrupt there" (equal (enter **kwemu** 9) (enter #'direct-run 9)))
+    (check "leaves the address itself" (eq new (= (pc) +code-va+)))))
+
+(when (>= **abi** 10)
+  (clean)                               ; the data page is another mapping of the code page
+  (map-page +data-va+ +code-lin+ +rw+)
+  (code 64 (mov 3 1) +svc+)
+  (code 128 #xd9000041 +svc+)           ; STLUR x1, [x2]
+  (setf (reg 1) (logior (mov 3 2) (ash +svc+ 32)) (reg 2) (+ +data-va+ 64))
+  (go-at (+ +code-va+ 64))
+  (go-at (+ +code-va+ 132))             ; the SVC after it: a block translated then would find the page changed by itself
+  (let ((isa (isa-word)))
+    (setf (isa-word) (logior isa (ash 1 10))) ; KW_ISA_LRCPC
+    (check "an STLUR runs" (= (go-at (+ +code-va+ 128)) +ev-syscall+))
+    (setf (isa-word) isa))
+  (go-at (+ +code-va+ 64))
+  (check "and drops the translations of what it writes" (= (reg 3) 2))
+
+  (clean)
+  (let ((flushes (stat :flushes)) (misses (stat :misses)))
+    (code 0 #xf9400041 +svc+)           ; LDR x1, [x2]
+    (setf (reg 2) +data-va+ (m64 +data-lin+) 42 (m64 (+ +data-lin+ 4096)) 43)
+    (go-at +code-va+)
+    (map-page +data-va+ (+ +data-lin+ 4096) +rw+)
+    (kw-set-pgd +tables+)
+    (go-at +code-va+)
+    (check "kw_set_pgd empties the TLB, through the function it calls" (and (= (reg 1) 43) (= (stat :flushes) (1+ flushes)) (= (stat :misses) (+ 2 misses))))
+    (map-page +data-va+ +data-lin+ +rw+)
+    (funcall (kernel-function "flush_tlb_mm") (m64 (third *own-cpu*)))
+    (go-at +code-va+)
+    (check "and so does flush_tlb_mm" (and (= (reg 1) 42) (= (stat :flushes) (+ 2 flushes))))))
 
 ;;; ---- Links between blocks ----
 
@@ -1665,19 +1829,17 @@
 (let ((before (list **nlinks** (st64 +misc-linked+))))
   (start-anew)
   (check "one started after another has none of its links" (and (every #'plusp before) (= 0 **nlinks** (st64 +misc-linked+)))))
-;; A kernel that has not all that is needed to look for them
-(let* ((i (kernel-function-index "kw_cpu_setup")) (name (gethash i *names*)))
-  (setf (gethash i *names*) "gone")
-  (unwind-protect (start-anew) (setf (gethash i *names*) name))
-  (check "with nothing found, one starts all the same" (and *direct-saved* (null **monitor**) (null **isa-off**)))
+(let ((*kwemu-places* '()))
   (start-anew)
-  (check "and the next finds both" (and **monitor** **isa-off**)))
+  (check "with a kernel whose places are not known, one starts all the same" (and *direct-saved* (null **monitor**) (null **isa-off**))))
+(start-anew)
+(check "and the next knows them" (and **monitor** **isa-off**))
 (let* ((saved (assoc (func-name (kernel-function-index "kw_run")) *direct-saved*)) (ours (third saved)))
   (start-anew)
   (check "ours stay in their places" (eq ours (fdefinition (first saved))))
   (setf (fdefinition (first saved)) (second saved)) ; as when the kernel's functions are loaded anew
   (start-anew)
-  (check "and are put there again when they were lost" (and (not (eq (second saved) (fdefinition (first saved)))) (= 4 (length *direct-saved*))))
+  (check "and are put there again when they were lost" (and (not (eq (second saved) (fdefinition (first saved)))) (= (if *own-cpu* 3 4) (length *direct-saved*))))
   (check "over the kernel's own" (eq **kwemu** (second saved)))
   (check "whose areas are one machine's after the other" (null *spare-direct-areas*))
   (let* ((areas **areas**) (*direct-code-bytes* (* 2 *direct-code-bytes*)))

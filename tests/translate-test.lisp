@@ -22,7 +22,6 @@
   (loop for b = (ldb (byte 7 0) n) do (setf n (ash n -7))
         if (or (and (= n 0) (not (logbitp 6 b))) (and (= n -1) (logbitp 6 b))) collect b and do (loop-finish)
         else collect (logior b #x80)))
-(defun uleb (n) (loop for b = (ldb (byte 7 0) n) do (setf n (ash n -7)) collect (if (zerop n) b (logior b #x80)) until (zerop n)))
 
 (defun wasm (body &key (locals 4) (results '(#x7e)))
   "A module that imports a 32-bit memory and has the function 0, (i64 i64 i64 i64) -> i64, with `locals' more i64
@@ -375,10 +374,98 @@
        (loop for body in '((#x41 0 #x29 3 #x80 #x80 #x80 #x80 #x10) (#x41 0 #x20 0 #x37 3 #x80 #x80 #x80 #x80 #x10 #x20 0))
              always (handler-case (progn (form-of body) nil) (error (e) (search "more than 32 bits" (princ-to-string e))))))
 
+;;; ---- Functions that the compiler put into others (outline) ----
+(defun framed-parts (m f)
+  "The parts of function f that could be functions of their own, by how LLVM lays them out: each makes room on the stack of the kernel's C
+   code (global 0) and gives it back, what is between has no branch to the outside or from there, and hands on one local at most. Of
+   each: its start and end in the module's octets, the locals it needs from before, those it leaves that are needed later, and whether
+   the word before it puts 0 into the first of those."
+  (let ((r (make-rd (func-octets m f) (func-body-start f))) (ops '()) (open '()) (ends (make-hash-table)) (elses (make-hash-table)))
+    (loop while (< (rd-pos r) (func-body-end f)) for i from 0
+          do (let* ((at (rd-pos r)) (op (rd-u8 r))
+                    (arg (case op
+                           ((2 3 4) (rd-sleb r 33) (push i open) nil)
+                           (5 (setf (gethash (first open) elses) i) nil)
+                           (#x0b (when open (setf (gethash (pop open) ends) i)) nil)
+                           ((#x0c #x0d #x20 #x21 #x22 #x23 #x24) (rd-uleb r))
+                           (#x0e (loop repeat (1+ (rd-uleb r)) collect (rd-uleb r)))
+                           (#x41 (rd-sleb r 32))
+                           (#x42 (rd-sleb r 64))
+                           (t (skip-immediates nil r op) nil))))
+               (push (list at op arg) ops)))
+    (let* ((ops (coerce (nreverse (cons (list (func-body-end f) nil nil) ops)) 'simple-vector)) (n (1- (length ops)))
+           (next (make-array n :initial-element '())) (live (make-array (1+ n) :initial-element 0)) (depths (make-array (1+ n) :initial-element 0)) (parts '()))
+      (flet ((op (i) (second (svref ops i))) (arg (i) (third (svref ops i))) (at (i) (first (svref ops i))))
+        (setf open '())
+        (dotimes (i n)
+          (flet ((target (d) (let ((b (nth d open))) (cond ((null b) n) ((= (op b) 3) b) (t (1+ (gethash b ends)))))))
+            (setf (svref depths i) (length open)
+                  (svref next i)
+                  (case (op i)
+                    ((2 3) (push i open) (list (1+ i)))
+                    (4 (push i open) (list (1+ i) (1+ (or (gethash i elses) (gethash i ends)))))
+                    (5 (list (gethash (first open) ends)))
+                    (#x0b (pop open) (list (1+ i)))
+                    (#x0c (list (target (arg i))))
+                    (#x0d (list (1+ i) (target (arg i))))
+                    (#x0e (remove-duplicates (mapcar #'target (arg i))))
+                    (#x0f (list n))
+                    (0 '())
+                    (t (list (1+ i)))))))
+        (loop for changed = nil
+              do (loop for i from (1- n) downto 0
+                       do (let ((v (reduce #'logior (svref next i) :key (lambda (s) (svref live s)) :initial-value 0)))
+                            (case (op i) ((#x21 #x22) (setf v (logandc2 v (ash 1 (arg i))))) (#x20 (setf v (logior v (ash 1 (arg i))))))
+                            (unless (= v (svref live i)) (setf (svref live i) v changed t))))
+              while changed)
+        (loop for i from 1 below (- n 8)
+              ;; global.get 0; i64.const SIZE; i64.sub; local.tee FRAME; global.set 0
+              when (and (eql (op i) #x23) (eql (arg i) 0) (eql (op (+ i 1)) #x42) (eql (op (+ i 2)) #x7d) (eql (op (+ i 3)) #x22) (eql (op (+ i 4)) #x24))
+                do (let* ((size (arg (+ i 1))) (frame (arg (+ i 3)))
+                          ;; local.get FRAME; i64.const SIZE; i64.add; global.set 0
+                          (end (loop for j from (+ i 5) below (- n 3)
+                                     when (and (eql (op j) #x20) (eql (arg j) frame) (eql (arg (+ j 1)) size) (eql (op (+ j 2)) #x7c) (eql (op (+ j 3)) #x24)
+                                               (= (svref depths j) (svref depths i)))
+                                       return (+ j 4))))
+                     (when (and end (loop for k below n for in = (< (1- i) k end)
+                                          always (every (lambda (s) (if in (<= i s end) (not (< i s end)))) (svref next k))))
+                       (let ((set 0) (read 0))
+                         (loop for k from i below end
+                               do (case (op k) ((#x21 #x22) (setf set (logior set (ash 1 (arg k))))) (#x20 (setf read (logior read (ash 1 (arg k)))))))
+                         (flet ((locals (bits) (loop for l below (integer-length bits) when (logbitp l bits) collect l)))
+                           (let* ((out (locals (logand set (svref live end)))) (in (locals (logand read (svref live i)))))
+                             (push (list (at i) (at end) in out
+                                         (and (eql (op (- i 1)) #x21) (equal out (list (arg (- i 1)))) (eql (op (- i 2)) #x41) (eql (arg (- i 2)) 0)))
+                                   parts))))))))
+      (nreverse parts))))
+
+;; The function 1 is (i64) -> (i64 i64). In the function 0: a part that needs the locals 1 and 2, in another order, and leaves 4
+(let* ((before '(#x20 0 #x42 1 #x7c #x21 0 #x42 0 #x21 4))                     ; v0 += 1; v4 = 0
+       (part '(#x23 0 #x42 16 #x7d #x22 5 #x24 0                                ; a frame
+               #x02 #x40 #x20 2 #x50 #x0d 0 #x20 1 #x20 2 #x7d #x21 4 #x0b      ; unless v2 = 0: v4 = v1 - v2
+               #x20 5 #x42 16 #x7c #x24 0))
+       (after '(#x20 0 #x20 4 #x7c))                                            ; v0 + v4
+       (octets (wasm (append before part after)))
+       (m (read-module-octets octets)) (f (aref (module-funcs m) 0))
+       (start (+ (func-body-start f) (length before))) (end (+ start (length part)))
+       (found (framed-parts m f)) (type (func-type-of m 1)) (copy (copy-seq octets)))
+  (check "a part with a frame of its own is found, and what goes in and out" (equal found `((,start ,end (1 2) (4) nil))))
+  (flet ((run-all (m f) (let ((form (translate-function m f))) (handler-bind ((warning #'muffle-warning)) (compile nil (as-lambda form))))))
+    (setf (cl-linux.kernel::global-at 0) 1000)
+    (let* ((whole (run-all m f)) (arguments '((1 2 3 4) (5 7 0 9) (-1 -2 -3 -4))) (expected (mapcar (lambda (a) (apply whole a)) arguments))
+           (i (outline m f start end '(2 1) 4)))
+      (check "it is the function after the last" (and (= i 2) (= 3 (length (module-funcs m))) (equalp (func-type-of m 1) type)
+                                                      (equalp (func-type-of m 2) (make-functype :params '(:i64 :i64) :results '(:i64)))))
+      (setf (fdefinition (func-name i)) (run-all m (aref (module-funcs m) i)))
+      (check "called in its place, all is as before" (equal expected (mapcar (lambda (a) (apply (the function (run-all m f)) a)) arguments)))
+      (check "its parameters are in the order asked for" (= 4 (funcall (fdefinition (func-name i)) 3 7)))
+      (check "the function has it no more, and the module's octets are as they were" (and (null (framed-parts m f)) (equalp copy (module-bytes m))))
+      (check "and the stack" (= 1000 (cl-linux.kernel::global-at 0))))))
+
 ;;; ---- The kernel ----
 (check "the check finds an unbound variable" (unbound `(defun f () (let ((,(intern "T1" :cl-linux.kernel) 0)) nil) ,(intern "T1" :cl-linux.kernel))))
 (if (plusp (length (sb-ext:posix-getenv "UNKERNEL_WASM")))
-    (let* ((m (read-module (default-wasm))) (bad '()) (moved '()) (head 0) (n 0))
+    (let* ((m (progn (load-module (default-wasm)) *m*)) (bad '()) (moved '()) (head 0) (n 0))
       (loop for f across (module-funcs m)
             do (let ((form (translate-function m f)))
                  (incf n)
@@ -390,13 +477,28 @@
                        (map 'list (lambda (f) (func-name (func-index f))) large))
                (and (plusp (length large))
                     (every (lambda (f) (let ((pieces (nth-value 2 (translate-function m f)))) (and pieces (notany #'unbound pieces)))) large))))
-      ;; Linux 7.4 has the loop of kwemu's interpreter in user_mode_loop. Should it outgrow *loop-size*, the guest runs at half the speed
-      (let ((f (find "user_mode_loop" (module-funcs m) :test #'equal :key (let ((names (function-names m))) (lambda (f) (gethash (func-index f) names))))))
-        (when (and f (> (- (func-body-end f) (func-body-start f)) *split-bytes*))
-          (labels ((large-loop-p (x)
-                     (and (consp x) (or (and (loop-p x) (> (cons-count x) *piece-size*))
-                                        (loop for y = x then (cdr y) while (consp y) thereis (large-loop-p (car y)))))))
-            (check "the interpreter's loop is a piece as a whole" (some #'large-loop-p (nth-value 2 (translate-function m f)))))))
+      ;; Should kwemu's interpreter outgrow *split-bytes* and its loop *loop-size*, the guest runs at half the speed
+      (if (kernel-has-p "kw_run")
+          (multiple-value-bind (form unsupported pieces) (translate-function m (func-of (kernel-function-index "kw_run")))
+            (declare (ignore unsupported))
+            (labels ((large-loop-p (x)
+                       (and (consp x) (or (and (loop-p x) (> (cons-count x) *piece-size*))
+                                          (loop for y = x then (cdr y) while (consp y) thereis (large-loop-p (car y)))))))
+              (check "the interpreter's loop is whole" (some #'large-loop-p (if pieces pieces (list form))))))
+          (check (format nil "the kernel has kw_run as a function; *inlined* wants it, and in user_mode_loop these could be it:~{~%     ~s~}"
+                         (framed-parts m (func-of (kernel-function-index "user_mode_loop"))))
+                 nil))
+      ;; What is taken out of other functions, where the kernel needs that
+      (let ((original (read-module (default-wasm))))
+        (loop for (name in start end inputs output) in (cl-linux.kernel::inlined-functions (module-digest))
+              for parts = (framed-parts original (aref (module-funcs original) (- (kernel-function-index in) (module-num-imported-funcs original))))
+              do (check (format nil "~a is a part of ~a as the table says" name in)
+                        (let ((part (find start parts :key #'first)))
+                          (and (equal (list start end) (subseq part 0 2)) (equal (sort (cons output (copy-list inputs)) #'<) (third part))
+                               (equal (list output) (fourth part)) (fifth part))))
+                 (check "and a function" (not (gethash name (let ((names (make-hash-table :test 'equal)))
+                                                              (loop for n being the hash-values of (function-names original) do (setf (gethash n names) t))
+                                                              names))))))
       (let ((bad '()) (n 0))
         (loop for f across (module-funcs m)
               when (> (- (func-body-end f) (func-body-start f)) 4000)
@@ -406,7 +508,6 @@
                      (when (or (null pieces) (some #'unbound (cons form pieces))) (push (func-index f) bad))))
         (check (format nil "split, the ~d functions of more than 4,000 bytes bind what they read~@[ (not: ~a)~]" n bad) (null bad)))
       ;; The fixes (fix.lisp): each finds its places, and binds what it reads
-      (load-module (default-wasm))
       (destructuring-bind (&optional layout &rest fixes) (cdr (assoc (module-digest) cl-linux.kernel::*fixes* :test #'equal))
         (if fixes
             (loop for (name) in fixes for i = (kernel-function-index name)

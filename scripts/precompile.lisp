@@ -6,9 +6,8 @@
 (defun env-int (name default)
   (let ((s (sb-ext:posix-getenv name))) (if s (parse-integer s) default)))
 
-(setf *m* (read-module (default-wasm))
-      *names* (function-names *m*)
-      *cache* (default-cache))
+(load-module (default-wasm))
+(setf *cache* (default-cache))
 (ensure-directories-exist *cache*)
 
 (let* ((k (env-int "PRECOMPILE_WORKER" 0))

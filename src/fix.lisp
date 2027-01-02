@@ -178,3 +178,11 @@
   (destructuring-bind (&optional layout &rest fixes) (cdr (assoc digest *fixes* :test #'equal))
     (let ((fix (cdr (assoc name fixes :test #'equal))))
       (when fix (lambda (form call) (funcall fix form call layout))))))
+
+(defparameter *inlined*
+  '(("6e46b60e8f7012786c4c6af92385f59c" ("kw_run" "user_mode_loop" 238687 277010 (12 0) 92)))
+  "For each kernel, by its MD5, the functions its compiler had put in the place of their only call, and that are needed by themselves:
+   the name, the function it is in, and where (outline's arguments). kw_run, kwemu's interpreter, is what :jit :direct replaces.
+   translate-test.lisp finds such places, and checks these. A change for a kernel that is here already needs a new *translator-version*.")
+
+(defun inlined-functions (digest) (cdr (assoc digest *inlined* :test #'equal)))

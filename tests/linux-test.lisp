@@ -2207,7 +2207,7 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
 (deftest-direct test-direct-translates-what-the-kernel-turned-on
   (flet ((features (m) (uiop:split-string (string-trim '(#\Newline) (machine-run m '("sh" "-c" "grep -m1 Features /proc/cpuinfo") :output :string)) :separator " "))
          (isa (m) (getf (machine-jit-stats m) :isa)))
-    ;; The second: to look for them it runs the kernel's functions with ours in the places of some
+    ;; The second: ours are in the places of the kernel's functions already
     (with-test-machine (m :jit :direct) (output m "true"))
     (with-test-machine (m :jit :direct)
       (check "the monitor was found" (getf (machine-jit-stats m) :monitor))
@@ -2899,11 +2899,16 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
             do (check (format nil ":jit ~(~s~) is refused" jit) (and (typep e 'linux-error) (search "interface 99" (princ-to-string e)) t))
                (check "and nothing is left" (and (null (kernel-busy-p)) (<= (length (sb-thread:list-all-threads)) threads))))
       (with-test-machine (m :jit nil) (check "without one it runs" (string= (output m "echo ok") (nl "ok")))))
-    ;; One that :jit t is written for and :direct is not
+    ;; One that :jit t is written for and :direct is not, or not with this kernel
     #+arm64
-    (with-changed (kwemu-abi (lambda (f) (declare (ignore f)) 10))
-      (let ((e (failure (boot-machine :jit :direct))))
-        (check ":direct alone is refused, and the other named" (and (jit-kernel-p t) (typep e 'linux-error) (search "take :jit t" (princ-to-string e)) t))))))
+    (when (jit-kernel-p t)
+      (flet ((refused-p (text)
+               (let ((e (failure (boot-machine :jit :direct))))
+                 (and (typep e 'linux-error) (search text (princ-to-string e)) (search "take :jit t" (princ-to-string e)) t))))
+        (let ((*direct-abis* '(3)))
+          (check ":direct alone is refused, and the other named" (refused-p "not 3)")))
+        (with-changed (kernel-has-p (lambda (f name) (and (string/= name "kw_run") (funcall f name))))
+          (check "so it is with a kernel that has no kw_run" (refused-p "a build that cl-linux does not know)")))))))
 
 (deftest test-an-ended-machine-does-not-reach-the-next "robust"
   ;; It is left as it is, with what its user still has of it, and another one runs
