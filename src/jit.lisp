@@ -24,7 +24,6 @@
 
 (defconstant +jit-cap-available+ 1)
 (defconstant +jit-cap-memory32+ 2)
-(defconstant +jit-stub-slots+ 1024 "kwemu's slots: the last entries of the kernel's function table")
 (defconstant +jit-type+ (type-number (make-functype :params '(:i64 :i64 :i64 :i64) :results '(:i64))) "Of a module's function f")
 (defconstant +jit-slow+ 2
   "kw_host_jit_compile's answer for a module taken: blocks wait twice kwemu's threshold before they are compiled,
@@ -83,21 +82,30 @@
     (setf (fill-pointer *jit-queue*) (length kept))
     (replace *jit-queue* kept)))
 
-(defparameter *jit-abis* '(4) "The versions of kwemu's interface (KW_ABI_VERSION) that :jit t and :jit :direct are written for")
+(defparameter *jit-slot-counts* '((4 . 1024) (10 . 4096))
+  "The versions of kwemu's interface (KW_ABI_VERSION) that :jit t is written for, each with how many slots kwemu has: the last
+   entries of the kernel's function table, all of them functions of the type +jit-type+")
+(defparameter *direct-abis* '(4) "Those that :jit :direct is written for")
 
 (defun kwemu-abi ()
   "The version the kernel in use says it has; nil if it says none."
   (when (find "kw_abi_version" (module-exports *m*) :key #'first :test #'string=)
     (funcall (fdefinition (func-name (export-index "kw_abi_version" :func))))))
 
-(defun jit-kernel-p () (and (member (kwemu-abi) *jit-abis*) t))
+(defun jit-abis (jit) (if (eq jit :direct) *direct-abis* (mapcar #'car *jit-slot-counts*)))
+
+(defun jit-kernel-p (jit)
+  "Whether jit, t or :direct, works with the kernel in use."
+  (and (member (kwemu-abi) (jit-abis jit)) t))
 
 (defun check-jit ()
   "Before anything is made for the machine. With another kwemu a JIT would take other slots of the table, and read other fields of
    kwemu's structs, than are meant."
-  (when (and (or *jit* *direct*) (not (jit-kernel-p)))
-    (error 'linux-error :message (format nil "linux: :jit does not work with the kernel ~a yet (its kwemu has the interface ~a, not ~{~a~^ or ~}): leave it out, or use the kernel cl-linux fetches"
-                                         *m-path* (or (kwemu-abi) "of no version") *jit-abis*))))
+  (let ((jit (if *direct* :direct *jit*)))
+    (when (and jit (not (jit-kernel-p jit)))
+      (error 'linux-error :message (format nil "linux: :jit ~(~s~) does not work with the kernel ~a yet (its kwemu has the interface ~a, not ~{~a~^ or ~}): leave it out~@[, take ~a~], or use the kernel cl-linux fetches"
+                                           jit *m-path* (or (kwemu-abi) "of no version") (jit-abis jit)
+                                           (and (eq jit :direct) (jit-kernel-p t) ":jit t"))))))
 
 (defun start-jit ()
   "Once the boot's table is built."
@@ -296,8 +304,8 @@
 
 (defun jit-slot-usable-p (slot)
   "Whether slot, which the guest's kernel names, is one of kwemu's, for a function of the type jit-module-form asks for."
-  (let ((n (length cl-linux.kernel::**types**)))
-    (and (integerp slot) (<= (max 0 (- n +jit-stub-slots+)) slot (1- n))
+  (let ((n (length cl-linux.kernel::**types**)) (slots (or (cdr (assoc (kwemu-abi) *jit-slot-counts*)) 0)))
+    (and (integerp slot) (<= (max 0 (- n slots)) slot (1- n))
          (= (aref cl-linux.kernel::**types** slot) +jit-type+))))
 
 (defun jit-slot-stub-of (slot)
