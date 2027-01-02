@@ -31,10 +31,10 @@ block 'With Quicklisp' lisp > "$T/quicklisp.lisp"
 block '# cl-linux' lisp > "$T/example.lisp"
 
 # The Japanese one has the same commands
-commands() { sed 's/ *#.*//' "$1"; }
+commands() { sed 's/ *#.*//' "$@"; }
 block '[Roswell]' sh README.ja.md > "$T/roswell.ja"
 commands "$T/roswell" > "$T/en"; commands "$T/roswell.ja" > "$T/ja"
-commands "$T/quicklisp.sh" >> "$T/en"; block 'Quicklisp' sh README.ja.md | commands - >> "$T/ja"
+commands "$T/quicklisp.sh" >> "$T/en"; block 'Quicklisp' sh README.ja.md | commands >> "$T/ja"
 sed 's/ *;.*//' "$T/quicklisp.lisp" >> "$T/en"; block 'Quicklisp' lisp README.ja.md | sed 's/ *;.*//' >> "$T/ja"
 diff "$T/en" "$T/ja" || { echo "README.md and README.ja.md have other commands" >&2; exit 1; }
 
