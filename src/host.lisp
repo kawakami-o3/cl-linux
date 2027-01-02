@@ -5,7 +5,7 @@
 ;;;; - Memory reserves 4GiB + a bit with mmap and puts its base in **mem**.
 ;;;; - Imports match the behavior of go-linux (internal/kernel) when no devices are attached.
 ;;;; - wasm_switch_to assigns one SBCL thread to each kernel task and hands the CPU over with
-;;;;   semaphores (only one thread runs at any time).
+;;;;   semaphores (of each processor's tasks, one runs at any time).
 
 (in-package :cl-linux)
 
@@ -113,7 +113,10 @@
   "Function i, compiled. The table of the kernel that asks has it then in place of its stub: also if another kernel had it compiled,
    which cannot know of this one's table."
   (unless (gethash i *compiled*)
-    (sb-thread:with-mutex (*compile-lock*) (load-function i)))
+    (sb-thread:with-mutex (*compile-lock*)
+      ;; Each of a kernel's processors may have waited here for another's function, and its machine be closed meanwhile
+      (when cl-linux.kernel::**stop** (check-alive))
+      (load-function i)))
   (let ((fn (fdefinition (func-name i))) (table cl-linux.kernel::**table**))
     ;; None yet, or no kernel's (load-kernel): init-table will take the function from its name
     (unless (zerop (length table))
@@ -294,15 +297,16 @@
 
 (defconstant +panic-text-max+ 4096 "Keep only this many trailing bytes of stderr (the panic text) (same as go-linux)")
 (defun keep-panic-text (bytes)
-  (loop for b across bytes do (vector-push-extend b *panic-text*))
-  (let ((over (- (fill-pointer *panic-text*) +panic-text-max+)))
-    (when (> over +panic-text-max+)
-      (replace *panic-text* *panic-text* :start2 over)
-      (setf (fill-pointer *panic-text*) +panic-text-max+))))
+  (sb-thread:with-mutex (*panic-lock*)
+    (loop for b across bytes do (vector-push-extend b *panic-text*))
+    (let ((over (- (fill-pointer *panic-text*) +panic-text-max+)))
+      (when (> over +panic-text-max+)
+        (replace *panic-text* *panic-text* :start2 over)
+        (setf (fill-pointer *panic-text*) +panic-text-max+)))))
 (defun panic-text ()
-  (let* ((n (fill-pointer *panic-text*)) (start (max 0 (- n +panic-text-max+))))
-    (sb-ext:octets-to-string (coerce (subseq *panic-text* start n) '(vector (unsigned-byte 8)))
-                             :external-format '(:utf-8 :replacement #\?))))
+  (let ((octets (sb-thread:with-mutex (*panic-lock*)
+                  (subseq *panic-text* (max 0 (- (fill-pointer *panic-text*) +panic-text-max+))))))
+    (sb-ext:octets-to-string (coerce octets '(vector (unsigned-byte 8))) :external-format '(:utf-8 :replacement #\?))))
 (defvar *stop-hooks* nil "Functions called when the kernel stops (closing session output, etc.)")
 
 (defun error-text (e)
@@ -378,6 +382,8 @@
                                             (sb-thread:signal-semaphore (atomic-waiter-sem waiter))
                                             t))
                                         *atomic-waiters*)))
+    ;; The first processor sleeps in the host (wasi-poll-oneoff), not for the word
+    (when (= address *irq-word*) (sb-thread:signal-semaphore *wake*))
     (cl-linux.kernel::w32 n)))
 
 (defun wake-atomic-waiters ()
@@ -386,9 +392,10 @@
     (dolist (waiter *atomic-waiters*) (sb-thread:signal-semaphore (atomic-waiter-sem waiter)))))
 
 ;;; ---- Interrupts (same as go-linux's internal/kernel/irq.go) ----
-;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs. Only the thread running the
-;;; kernel writes guest memory, so other threads just OR into a pending word, and the word is written inside the
-;;; imports the kernel calls right before it looks at the word (clock, idle wait, yield).
+;;; Interrupt lines are bits of a 32-bit word in the kernel called wasm_host_irqs, which is the first processor's: it alone takes the
+;;; devices' interrupts. The kernel for one processor takes bits out of the word with no atomic operation, so other threads just OR into a
+;;; pending word, and that processor writes the word inside the imports the kernel calls right before it looks at the word (clock, idle
+;;; wait, yield). The other processors write their interrupts for the first into the word themselves, and notify it (atomic-notify).
 (defconstant +irq-net+ 2)
 (defconstant +irq-vsock+ 6)
 (defconstant +irq-snapshot+ 8)
@@ -403,10 +410,11 @@
 
 (declaim (inline deliver-irqs))
 (defun deliver-irqs ()
-  "Write pending interrupts to the kernel's word. Called only by the thread running the kernel."
-  (unless (zerop *pending-irqs*)
+  "Write pending interrupts to the kernel's word, on the first processor. Another one that did might have taken them and not yet written
+   them when the first looks at both and goes to sleep."
+  (unless (or (zerop *pending-irqs*) (plusp (cpu-number (current-cpu))))
     (let ((bits (sb-thread:with-mutex (*irq-lock*) (prog1 *pending-irqs* (setf *pending-irqs* 0)))))
-      (setf (m32 *irq-word*) (logior (m32 *irq-word*) bits)))))
+      (cl-linux.kernel::atomic.rmw logior 32 cl-linux.kernel::**mem** *irq-word* bits))))
 
 ;;; Signaled when a thread is being discarded
 (define-condition stack-dropped (error) ())
@@ -487,27 +495,27 @@
         for b = (+ (ldb (byte 32 0) iovs) (* 8 i))
         collect (cons (m32 b) (m32 (+ b 4)))))
 
+(defun write-console (octets)
+  "With *console-lock* held."
+  ;; A byte stream gets the bytes as they are (a terminal's control sequences, a UTF-8 character cut between two writes); a
+  ;; character stream gets them as text
+  (if (subtypep (stream-element-type *console*) '(unsigned-byte 8))
+      (write-sequence octets *console*)
+      (write-string (sb-ext:octets-to-string octets :external-format '(:utf-8 :replacement #\?)) *console*)))
+
 (defun wasi-fd-write (fd iovs n nwritten)
   (if (not (member fd '(1 2)))
       +ebadf+
-      (let ((total 0))
-        (loop for (p . len) in (iovecs iovs n)
-              do (let ((bytes (mem-bytes p len)))
-                   (if (= fd 1)
-                       ;; A byte stream gets the bytes as they are (a terminal's control sequences, a UTF-8
-                       ;; character cut between two writes); a character stream gets them as text
-                       (if (subtypep (stream-element-type *console*) '(unsigned-byte 8))
-                           (write-sequence bytes *console*)
-                           (write-string (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\?))
-                                         *console*))
-                       (keep-panic-text bytes))
-                   (incf total len)))
-        (when (= fd 1) (finish-output *console*))
-        (when (and *stop-marker* (= fd 1))
-          (loop for (p . len) in (iovecs iovs n)
-                when (search *stop-marker* (mem-string p len))
-                  do (finish-kernel (list :marker *stop-marker*))))
-        (setf (m32 nwritten) total)
+      (let ((parts (loop for (p . len) in (iovecs iovs n) collect (mem-bytes p len))))
+        (cond ((= fd 2) (mapc #'keep-panic-text parts))
+              (t
+               ;; Whole, as another processor may write too
+               (sb-thread:with-mutex (*console-lock*)
+                 (mapc #'write-console parts)
+                 (finish-output *console*))
+               (when (and *stop-marker* (some (lambda (octets) (search *stop-marker* (map 'string #'code-char octets))) parts))
+                 (finish-kernel (list :marker *stop-marker*)))))
+        (setf (m32 nwritten) (reduce #'+ parts :key #'length))
         +esuccess+)))
 
 (defun wasi-fd-read (fd iovs n nread)
@@ -594,7 +602,8 @@
                              when (= tag 0) collect (- deadline (clock-ns clock)))))
             (let ((sec (if waits (max 0d0 (/ (reduce #'min waits) 1d9)) 1d0))
                   (t0 (get-internal-real-time)))
-              (when (plusp sec)
+              ;; Another processor's interrupt is in the word before it wakes this one, which may have been long ago
+              (when (and (plusp sec) (zerop (cl-linux.kernel::atomic.load 32 cl-linux.kernel::**mem** *irq-word*)))
                 (sb-thread:wait-on-semaphore *wake* :timeout sec)
                 ;; Treat all accumulated wakeups as one (so the backlog does not end the next wait immediately)
                 (loop while (sb-thread:try-semaphore *wake*)))
@@ -618,7 +627,8 @@
   (error 'stack-dropped))
 
 ;;; ---- Task switching ----
-;;; One thread per kernel task (address of its task_struct).
+;;; One thread per kernel task (address of its task_struct); of each processor's, one runs at a time. A task that goes to another processor
+;;; gets a new thread there.
 
 (defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil) (cpu (current-cpu) :read-only t))
 
@@ -654,9 +664,7 @@
              (format *error-output* "  ~d: ~a~%" n name)
              ;; A deep stack (an exhausted one has millions of frames) is not walked to its end
              (return-from walk)))))))
-  (format *error-output* "panic text so far: ~a~%"
-          (sb-ext:octets-to-string (coerce *panic-text* '(vector (unsigned-byte 8)))
-                                   :external-format '(:utf-8 :replacement #\?)))
+  (format *error-output* "panic text so far: ~a~%" (panic-text))
   (finish-output *error-output*))
 
 ;;; Task threads are reused: a new one on every fork takes time, for its stack above all.
@@ -724,6 +732,25 @@
     (sb-thread:with-mutex (*idle-lock*) (push w *idle*))
     (sb-thread:wait-on-semaphore (worker-sem w))))
 
+(defun host-cpu-start (number idle)
+  "Start the processor of this number at its idle task, as the kernel's first processor asks."
+  (if (or (plusp (cpu-number (current-cpu))) (not (< 0 number *cpu-count*)) (find number *cpus* :key #'cpu-number))
+      -38                               ; ENOSYS
+      ;; If it cannot be, that is an error here, which ends the machine
+      (let* ((entry (func-name (export-index "kw_secondary_entry" :func))) (cpu (add-cpu number)))
+        (with-cpu (cpu)
+          (spawn-task (make-task :id 0) (lambda () (funcall (fdefinition entry) idle) (error "processor ~d's first task returned" number))))
+        0)))
+
+(defun host-stack-drop (task)
+  "The kernel has started task anew on another processor: unwind what waits here to be switched to."
+  (let ((old (gethash task *parked*)))
+    (when old
+      (remhash task *parked*)
+      (setf (task-dropped old) t)
+      (sb-thread:signal-semaphore (task-sem old))))
+  (values))
+
 (defun retire-tasks ()
   "When the kernel stops: mark the tasks waiting to be switched to as finished and wake them. The unwound
    threads return to the idle queue.
@@ -767,15 +794,13 @@
     (setf *from* prev)
     (setf *handoff-at* (get-internal-real-time))
     (if (/= is-new 0)
-        (let ((old (gethash next *parked*)))
-          (when old
-            (remhash next *parked*)
-            (setf (task-dropped old) t)
-            (sb-thread:signal-semaphore (task-sem old)))
-          (let ((nt (make-task :id next)))
-            (spawn-task nt (lambda ()
-                             (funcall (fdefinition (func-name (export-index "ret_from_fork" :func))) prev next)
-                             (error "task returned from ret_from_fork")))))
+        (progn
+          ;; A task that starts anew leaves its old stack behind
+          (host-stack-drop next)
+          (spawn-task (make-task :id next)
+                      (lambda ()
+                        (funcall (fdefinition (func-name (export-index "ret_from_fork" :func))) prev next)
+                        (error "task returned from ret_from_fork"))))
         (let ((nt (gethash next *parked*)))
           (unless nt
             (check-alive)
@@ -999,6 +1024,10 @@
         *irq-word* (progn (assert (notany (lambda (im) (eq (import-kind im) :global)) (module-imports *m*)))
                           (ldb (byte 32 0) (cl-linux.kernel::global-at (export-index "wasm_host_irqs" :global))))))
 
+(defun check-first-cpu (name)
+  (when (plusp (cpu-number (current-cpu)))
+    (error "the kernel called ~a on processor ~d: the devices are the first one's" name (cpu-number (current-cpu)))))
+
 (defun host-functions ()
   "Import name -> function"
   (let ((h (make-hash-table :test 'equal)))
@@ -1008,14 +1037,16 @@
                           (lambda ,args
                             (declare (ignorable ,@args))
                             (incf (car cell))
-                            ,@(remove-if (lambda (f) (and (consp f) (eq (car f) 'declare))) body))))))
+                            ,@(remove-if (lambda (f) (and (consp f) (eq (car f) 'declare))) body)))))
+               ;; What the kernel calls on its first processor alone, and the host keeps with no lock
+               (def-first (name args &body body) `(def ,name ,args (check-first-cpu ,name) ,@body)))
       (def "wasm_switch_to" (prev next is-new prev-dead) (host-switch-to prev next is-new prev-dead))
-      ;; Of a kernel for several processors: it has one here
-      (def "wasm_cpu_count" () 1)
-      (def "wasm_cpu_start" (cpu idle) -38) ; ENOSYS
-      (def "wasm_stack_drop" (task) (values))
+      ;; Of a kernel for several processors
+      (def "wasm_cpu_count" () *cpu-count*)
+      (def "wasm_cpu_start" (cpu idle) (host-cpu-start cpu idle))
+      (def "wasm_stack_drop" (task) (host-stack-drop task))
       (def "wasm_init_flag" () (cl-linux.kernel::global-at (export-index "__wasm_init_memory_flag" :global)))
-      (def "wasm_snapshot_point" (result blocker free-map free-bits) (snapshot-point result blocker free-map free-bits))
+      (def-first "wasm_snapshot_point" (result blocker free-map free-bits) (snapshot-point result blocker free-map free-bits))
       ;; Around the sync that IRQ 4 asks for, which is not sent here
       (def "wasm_sync_begin" () (values))
       (def "wasm_sync_end" () (values))
@@ -1025,7 +1056,7 @@
       (def "proc_exit" (code) (wasi-proc-exit code))
       (def "fd_write" (fd iovs n nw) (wasi-fd-write fd iovs n nw))
       (def "fd_read" (fd iovs n nr) (wasi-fd-read fd iovs n nr))
-      (def "poll_oneoff" (in out ns ne) (wasi-poll-oneoff in out ns ne))
+      (def-first "poll_oneoff" (in out ns ne) (wasi-poll-oneoff in out ns ne))
       (def "sched_yield" () (wasi-sched-yield))
       (def "args_sizes_get" (a b) (wasi-args-sizes-get a b))
       (def "args_get" (a b) (wasi-args-get a b))
@@ -1049,18 +1080,18 @@
       (def "wasm_driver_bt_init" () +enodev+)
       (def "wasm_driver_sound_init" () +enodev+)
       ;; The network device (net.lisp), if the machine has one
-      (def "wasm_driver_net_init" (mac) (net-dev-init mac))
-      (def "wasm_driver_net_send" (buf len) (net-dev-send buf len))
-      (def "wasm_driver_net_rx_len" () (net-dev-rx-len))
-      (def "wasm_driver_net_recv" (buf max) (net-dev-recv buf max))
-      (def "wasm_driver_block_info" (dev info) (block-info dev info))
-      (def "wasm_driver_block_submit" (req) (block-submit req))
-      (def "wasm_driver_block_reap" () 0)
+      (def-first "wasm_driver_net_init" (mac) (net-dev-init mac))
+      (def-first "wasm_driver_net_send" (buf len) (net-dev-send buf len))
+      (def-first "wasm_driver_net_rx_len" () (net-dev-rx-len))
+      (def-first "wasm_driver_net_recv" (buf max) (net-dev-recv buf max))
+      (def-first "wasm_driver_block_info" (dev info) (block-info dev info))
+      (def-first "wasm_driver_block_submit" (req) (block-submit req))
+      (def-first "wasm_driver_block_reap" () 0)
       ;; vsock (same as go-linux's internal/kernel/vsockdev.go)
-      (def "wasm_driver_vsock_init" (cid maxp) (vsock-guest-ready *vsock* (u32 cid) (u32 maxp)) 0)
-      (def "wasm_driver_vsock_send" (hdr data len) (vsock-dev-send hdr data len))
-      (def "wasm_driver_vsock_rx_len" () (vsock-dev-rx-len))
-      (def "wasm_driver_vsock_recv" (buf max) (vsock-dev-recv buf max))
+      (def-first "wasm_driver_vsock_init" (cid maxp) (vsock-guest-ready *vsock* (u32 cid) (u32 maxp)) 0)
+      (def-first "wasm_driver_vsock_send" (hdr data len) (vsock-dev-send hdr data len))
+      (def-first "wasm_driver_vsock_rx_len" () (vsock-dev-rx-len))
+      (def-first "wasm_driver_vsock_recv" (buf max) (vsock-dev-recv buf max))
       ;; No connections to keep when resuming from a snapshot
       (def "wasm_driver_vsock_keep" (a b) (declare (ignore a b)) 0))
     h))
@@ -1166,6 +1197,8 @@
 ;;; The order in which locks are taken, never the other way round:
 ;;; - a snapshot's -> *machine-lock* -> *compile-lock* -> the lock of SBCL's compiler;
 ;;; - a kernel's *release-lock* -> *jit-lock*, or *kernels-lock*. It may be taken under *machine-lock*.
+;;; - a kernel's *console-lock*, under which the user's stream is written to, and *panic-lock*: no other is taken under them, but by that stream.
+;;;   The kernel's end does not take the first, which may be held for long.
 ;;; Under *jit-lock*, *kernels-lock*, *idle-lock* and *atomic-lock* no other is taken, and nothing is compiled or waited for.
 (defvar *machine-lock* (sb-thread:make-mutex :name "machines")
   "Held while a machine starts, and while the kernel's module may be replaced. Not while one ends")
@@ -1352,13 +1385,16 @@
   (let ((state (current-state)))
     (sb-thread:make-thread (lambda () (with-state (state) (monitor interval))) :name "monitor")))
 
+(defun switches () "How often the kernel's processors switched tasks" (loop for cpu in *cpus* sum (cpu-switches cpu)))
+
 (defun monitor (interval)
+  "What runs, and the times, are the first processor's."
   (loop
     (sleep interval)
     (when *result* (return))
     (let ((r *running*))
       (format *error-output* "~&[monitor] switches=~d handoff=~,3fs loaded=~d slept=~,1fs calls=~a~%  running ~x: ~{~a~^ < ~}~%"
-              *switches* (/ *handoff-total* (float internal-time-units-per-second)) (hash-table-count *compiled*) *slept*
+              (switches) (/ *handoff-total* (float internal-time-units-per-second)) (hash-table-count *compiled*) *slept*
               (let (l) (maphash (lambda (k v) (when (plusp (car v)) (push (cons k (car v)) l))) *counts*)
                 (sort l #'> :key #'cdr))
               (and r (task-id r))

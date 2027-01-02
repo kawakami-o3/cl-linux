@@ -8,9 +8,12 @@
 ;;;;
 ;;;; LINUX_TEST picks tests by name (comma-separated, e.g. "exec,copy"); unset runs them all.
 ;;;; LINUX_TEST_JIT=direct runs the machines with :jit :direct (leave "jit" out then: it is about the other JIT).
+;;;; TEST_CPUS gives the machines so many processors, with UNKERNEL_WASM naming unkernel's kernel for several.
 ;;;; LINUX_TEST_IMAGE names a distribution image (go-linux's testdata/alpine.erofs) for
 ;;;; TestImageBootsWithItsDefaultUser; unset skips it. The kernel's console goes to $TMPDIR/linux-test-console.log.
 (in-package :cl-linux)
+
+(let ((cpus (sb-ext:posix-getenv "TEST_CPUS"))) (when (plusp (length cpus)) (setf *processors* (parse-integer cpus))))
 
 (defvar *fails* 0)
 (defvar *checks* 0)
@@ -4975,6 +4978,35 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
         (with-changed (jit-module-form (lambda (f bytes) (declare (ignore f bytes)) (stop-jit) (setf before (svref table slot)) '(lambda ())))
           (check "its module is refused" (= -1 (jit-host-compile 4096 100 slot 0))))
         (check "and nothing is left of it" (and (eq before (svref table slot)) (zerop (getf (jit-stats) :pending)) (zerop (hash-table-count *jit-slots*))))))))
+
+;;; ---- Several processors (go-linux's internal/kernel/smp_test.go). Without TEST_CPUS there is one ----
+
+(deftest test-processors-run-programs-at-once "cpus"
+  (with-test-machine (m)
+    (check "the guest has as many as it was given"
+           (equal (format nil "~d~%0~[~:;-~:*~d~]~%" *processors* (1- *processors*)) (output m "nproc; cat /sys/devices/system/cpu/online")))
+    (let ((times (output m (format nil "stat() { grep '^cpu[0-9]' /proc/stat | while read -r cpu user rest; do echo $user; done; }
+before=$(stat)
+for j in $(seq ~d); do (i=0; while [ $i -lt ~d ]; do i=$((i+1)); done) & done; wait
+echo $before; stat" *processors*
+                                   ;; Long enough for the ticks that are counted
+                                   (if (equal (sb-posix:getenv "LINUX_TEST_JIT") "direct") 30000 3000)))))
+      (with-input-from-string (in times)
+        (let ((before (loop repeat *processors* collect (read in nil -1))) (after (loop repeat *processors* collect (read in nil -1))))
+          (check (format nil "and each runs some of as many busy programs: ~s, then ~s" before after) (every #'< before after)))))))
+
+(deftest test-machine-closed-at-any-moment "cpus"
+  ;; While its processors start, and while programs run on all of them
+  (loop for i below 12
+        do (let* ((m (boot-machine)) (state (machine-state m)) (start nil)
+                  (c (machine-command m "sh" "-c" "for k in 1 2 3 4; do (while :; do echo $k | cat >/dev/null; done) & done; while :; do /bin/true; done")))
+             (when (oddp i) (cmd-start c))
+             (sleep (* i 0.06))
+             (check (format nil "close ~d: it ran" i) (null (ks-result state)))
+             (setf start (now-seconds))
+             (machine-close m)
+             (check (format nil "close ~d: in time, and nothing is left" i)
+                    (and (< (- (now-seconds) start) 9) (zerop (ks-busy-workers state)) (null (ks-mem-mapped state)))))))
 
 (dolist (f *temp-files*) (ignore-errors (delete-file f)))
 (dolist (dir *temp-dirs*) (ignore-errors (uiop:delete-directory-tree (pathname dir) :validate t)))

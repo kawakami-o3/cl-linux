@@ -55,7 +55,7 @@
   One is of terminals: a program that ended right after its last output lost that now and then. The others are of mounted directories: text appended to a file that had been read came back as zeros for a second or while it was being written, and programs that
   appended to one file at the same time overwrote each other's lines. Group `terminal` of `tests/linux-test.lisp` fails with a kernel that has the first, and group `mount` with one that has the others, though not every time: some need two programs to meet. Whoever moves to another kernel looks at each: what that
   kernel has corrected goes, and the rest gets its layout.
-- **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
+- **Kernel tasks** each run on a Lisp thread of their own, one at a time for each of the kernel's processors, of which machines have one. Threads are kept
   and reused, also by later machines.
 - **The state of a kernel** is a struct, and each of its processors has one too, with a reference to the kernel's (`src/kernel-state.lisp`).
   `*k*` is bound to a processor's. Names such as `*running*` read a slot of that, and names such as `*net*` a slot of the kernel's.
@@ -105,7 +105,7 @@ checksums go into `src/fetch.lisp`.
 
 A JIT is refused with a kernel whose kwemu has an interface that it is not written for (`*jit-slot-counts*`, `*direct-abis*`), and
 `:jit :direct` with one that lacks a function it replaces (`*direct-functions*`). Both are refused with unkernel's kernel for several
-processors, known by its shared memory. cl-linux can translate that kernel and run it without a JIT, on one processor only.
+processors, known by its shared memory. cl-linux can translate that kernel and run it without a JIT; machines have one processor all the same, except in tests (`TEST_CPUS`).
 
 `tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
 and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.
@@ -147,6 +147,9 @@ Running programs in the guest:
 `linux-test.lisp` reads:
 
 - `LINUX_TEST=exec,copy,...`: only these groups. They are the last string in each `deftest`'s first line.
+- `TEST_CPUS=4`: all machines with so many processors. That needs unkernel's kernel for several (`unkernel-smp.wasm`), which `UNKERNEL_WASM` has to
+  name; cl-linux does not fetch it. Snapshots and the JITs do not work with it yet, and the faults of Linux that cl-linux corrects
+  are not corrected in it: the tests of these fail.
 - `LINUX_TEST_JIT=direct`: all machines with `:jit :direct` (leave out the group `jit`, which is about `:jit t`).
 - `LINUX_TEST_IMAGE=alpine.erofs`: the distribution image test too.
 

@@ -18,7 +18,7 @@ units="smoke translate state pack vsock session block net tar p9 hostfs hostprog
 groups() {
   case $1 in
   a) echo terminal,console,erofs,container,exec,cmd,copy,new,stop,signal,image,api ;;
-  b) echo fs,mount,connect,lifecycle,many ;;
+  b) echo fs,mount,connect,lifecycle,many,cpus ;;
   c) echo program,robust,direct,join ;;
   d) echo snapshot,snapfile,net ;;
   j) echo jit ;;

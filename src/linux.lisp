@@ -416,6 +416,9 @@
        (linux-error (,e) (error ,e))
        (error (,e) (error 'linux-error :message (format nil "linux: ~@[~a: ~]~a" ,what ,e) :cause ,e)))))
 
+(defvar *processors* 1 "How many processors a new machine has, 16 at most. More than one needs unkernel's kernel for several, which is
+  not fetched: another starts one alone")
+
 (defun start-in-state (image env work-dir user memory-bytes exec-timeout max-exec-output-bytes
                        randomize-addresses console wasm cache jit network peer snapshot)
   "Fill the present state, a new one, start its kernel and return its machine."
@@ -431,7 +434,10 @@
       (with-linux-errors (nil)
         (attach-disks disks)
         (check-disks-free))))
-  (when snapshot (check-snapshot-fits snapshot))
+  (setf *cpu-count* *processors*)
+  (when snapshot
+    (when (> *cpu-count* 1) (lerror "linux: a saved machine has one processor"))
+    (check-snapshot-fits snapshot))
   (setf *cmdline-extra* (if randomize-addresses " kw.aslr=1" "")
         *direct* (eq jit :direct)
         *jit* (and jit (not *direct*))
