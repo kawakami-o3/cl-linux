@@ -8,7 +8,7 @@
 | `src/wasm.lisp` `translate.lisp` `state.lisp` `rt.lisp` | Reading wasm, translating it to Common Lisp, the state its functions read, and the runtime helpers |
 | `src/atomic.lisp` | wasm's atomic instructions, for a kernel that runs on several processors |
 | `src/fix.lisp` | Faults of the kernel that are corrected as its functions are translated |
-| `src/kernel-state.lisp` | What the host keeps of each running kernel, and which threads see it |
+| `src/kernel-state.lisp` | What the host keeps of each running kernel and of its processors, and which threads see it |
 | `src/host.lisp` | The kernel's host (WASI imports, kernel task threads, interrupts, block devices, the vsock device) |
 | `src/net.lisp` | The network device and the network behind it (go-linux's `internal/netstack`) |
 | `src/jit.lisp` | The host side of the kernel's JIT (go-linux's `internal/kernel/jit.go`) |
@@ -57,7 +57,8 @@
   kernel has corrected goes, and the rest gets its layout.
 - **Kernel tasks** each run on a Lisp thread of their own, one at a time: the kernel has one processor. Threads are kept
   and reused, also by later machines.
-- **The state of a kernel** is one struct (`src/kernel-state.lisp`): names such as `*net*` read a slot of the one that `*k*` is bound to.
+- **The state of a kernel** is a struct, and each of its processors has one too, with a reference to the kernel's (`src/kernel-state.lisp`).
+  `*k*` is bound to a processor's. Names such as `*running*` read a slot of that, and names such as `*net*` a slot of the kernel's.
   Only the kernel's own threads, and a machine's start and end, have it bound. All others find a state whose slots are not
   set, and an error: what they call takes the state from the machine, network or session it is given (`with-state`). So a
   thread that serves one machine can call another's functions, and a function that forgets whose state it needs fails when it reads
@@ -118,7 +119,7 @@ Each file of `tests/` is run in the same way. Without booting the kernel:
 |---|---|
 | `smoke.lisp` | A few of the kernel's functions, called directly |
 | `translate-test.lisp` | The translator; with `UNKERNEL_WASM`, on all of the kernel too |
-| `state-test.lisp` | The state of each kernel: that it is its own, and given back |
+| `state-test.lisp` | The state of each kernel and of its processors: that it is its own, and given back |
 | `pack-test.lisp` | The first functions, compiled in forks (no machine runs) |
 | `vsock-test.lisp` `session-test.lisp` `block-test.lisp` | vsock, sessions, block devices |
 | `net-test.lisp` | The network device: ARP, DHCP, ping |

@@ -157,10 +157,12 @@
   (sb-posix:mmap sap *mem-reserve* sb-posix:prot-none
                  (logior sb-posix:map-private sb-posix:map-anon sb-posix:map-fixed) -1 0))
 
+(defun forget-memory () (do-cpus (setf (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)))
+
 (defun release-memory ()
   "Give the guest's memory back (once no kernel task runs). Code that still looked would fault, as outside the RAM."
   (when *mem-mapped*
-    (setf (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
+    (forget-memory)
     (let ((sap (shiftf *mem-mapped* nil)))
       (guard-reservation sap)
       (sb-thread:with-mutex (*kernels-lock*) (push sap *spare-memory*)))))
@@ -204,6 +206,27 @@
   (loop for g in (module-globals *m*) for i from 0
         do (setf (cl-linux.kernel::global-at i) (eval-const (global-init g)))))
 
+(defun add-cpu (number)
+  "The state of the processor of this number, which the kernel has chosen: on the same memory as the first, with globals, a function table and
+   tasks of its own. An error if there is one. To be called by a task of the kernel: while it runs, the memory is not given back."
+  (unless *mem-mapped* (error "a processor for a kernel without memory"))
+  (let* ((first (ks-cpu0 (current-state))) (cpu (%new-cpu (current-state) number)))
+    (macrolet ((same (&rest slots) `(setf ,@(loop for s in slots append `((,s cpu) (,s first))))))
+      (same cl-linux.kernel::k-base cl-linux.kernel::k-mem-pages cl-linux.kernel::k-max-pages cl-linux.kernel::k-imports))
+    (with-cpu (cpu) (init-globals) (fill-table))
+    (sb-ext:atomic-update (ks-cpus (current-state))
+                          (lambda (cpus)
+                            (when (find number cpus :key #'cpu-number) (error "the kernel has a processor ~d" number))
+                            (append cpus (list cpu))))
+    ;; The end sets *result* and then looks at the list (stop-cpus)
+    (sb-thread:barrier (:memory))
+    (when *result* (setf (cl-linux.kernel::k-stop cpu) t))
+    cpu))
+
+(defun stop-cpus ()
+  "Once *result* is set: the code that runs sees it at its next loop, if it does not enter the host first."
+  (do-cpus (setf cl-linux.kernel::**stop** t)))
+
 (defvar *table-module* nil "The module that *table-slots*, *slot-funcs* and *table-types* are of")
 (defvar *table-types* nil "The type-number of the function in each slot of the table, 0 for an empty one: all machines' k-types")
 
@@ -228,6 +251,10 @@
                                (aref types slot) (type-number (func-type-of *m* fi)))))
       (setf *table-types* types))
     (setf *table-module* *m*))
+  (fill-table))
+
+(defun fill-table ()
+  "Give the processor a function table of its own."
   ;; An empty slot holds no function: its type, 0, is nobody's
   (let ((tab (make-array (length *table-types*) :initial-element 0)))
     (active-elements (lambda (slot fi) (setf (svref tab slot) (fdefinition (func-name fi)))))
@@ -295,8 +322,7 @@
   (when (and (null *result*) (null (sb-ext:compare-and-swap (ks-result (current-state)) nil result)))
     ;; host-switch-to looks at *result* after it has parked its task, and this for parked tasks after it has set *result*
     (sb-thread:barrier (:memory))
-    ;; The running task's code sees it at its next loop, if it does not enter the host first
-    (setf cl-linux.kernel::**stop** t)
+    (stop-cpus)
     ;; Without its last steps tasks would sleep for ever, and no other machine could start
     (unwind-protect
          (progn
@@ -594,7 +620,7 @@
 ;;; ---- Task switching ----
 ;;; One thread per kernel task (address of its task_struct).
 
-(defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil) (state (current-state) :read-only t))
+(defstruct task id thread (sem (sb-thread:make-semaphore)) (dropped nil) (cpu (current-cpu) :read-only t))
 
 (defparameter *switch-spin-us* 200
   "Microseconds a task that gave up the CPU watches for its turn before it sleeps. Waking a sleeping thread takes
@@ -693,7 +719,7 @@
   (loop
     (destructuring-bind (task . fn) (worker-job w)
       (setf (worker-job w) nil)
-      (with-state ((task-state task))
+      (with-cpu ((task-cpu task))
         (unwind-protect (run-task task fn) (count-task-ended))))
     (sb-thread:with-mutex (*idle-lock*) (push w *idle*))
     (sb-thread:wait-on-semaphore (worker-sem w))))
@@ -704,9 +730,10 @@
    A task that is marked does not run any more, whatever it finds then."
   ;; Left halfway, those taken from the table would sleep for ever: nobody would find them again
   (sb-sys:without-interrupts
-    (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
-      (clrhash *parked*)
-      (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task))))))
+    (do-cpus
+      (let ((parked (let (l) (maphash (lambda (k v) (declare (ignore k)) (push v l)) *parked*) l)))
+        (clrhash *parked*)
+        (dolist (task parked) (setf (task-dropped task) t) (sb-thread:signal-semaphore (task-sem task)))))))
 
 (defun spawn-task (task fn)
   "Run fn as task on a worker's thread. If the host has no more threads, that is an error, and nothing has changed."
@@ -1203,7 +1230,8 @@
     (when (zerop *busy-workers*)
       (unless (eq *made-in* *areas-process*)
         ;; It came with a saved core: what lies at these addresses, and what has these numbers, is something else's now
-        (setf *disks* (vector) *mem-mapped* nil (cl-linux.kernel::k-base cl-linux.kernel::*k*) +nowhere+ cl-linux.kernel::**mem-pages** 0)
+        (setf *disks* (vector) *mem-mapped* nil)
+        (forget-memory)
         (forget-direct-areas-of-state))
       ;; Each whatever the others do: on the last task's thread nobody would handle an error
       (try-to-stop "the JIT" #'stop-jit)
@@ -1213,8 +1241,8 @@
         (try-to-stop "the translator" #'release-direct)
         (try-to-stop "the memory" #'release-memory))
       ;; Its user may keep the machine for long
-      (setf *initrd* nil cl-linux.kernel::**types** (make-array 0 :element-type '(unsigned-byte 32)) cl-linux.kernel::**table** (vector)
-            *console* (make-broadcast-stream))
+      (setf *initrd* nil *console* (make-broadcast-stream))
+      (do-cpus (setf cl-linux.kernel::**types** (make-array 0 :element-type '(unsigned-byte 32)) cl-linux.kernel::**table** (vector)))
       (clrhash *files*)
       (let ((state (current-state)))
         (sb-thread:with-mutex (*kernels-lock*) (setf *kernels* (remove state *kernels*)))))))
@@ -1286,7 +1314,7 @@
   "Stop the kernel. vsock connections are closed, and waiting host-side threads return :closed."
   (finish-kernel (list :stopped))
   ;; Again: who ended it may have been interrupted before the tasks were told, and they have to end
-  (setf cl-linux.kernel::**stop** t)
+  (stop-cpus)
   (wake-atomic-waiters)
   (retire-tasks)
   (sb-thread:signal-semaphore *wake*))
