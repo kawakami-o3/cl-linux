@@ -85,6 +85,9 @@ sh tests/run.sh                                           # all tests; or parts:
 `scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
 script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
+`tests/readme.sh` is not among them: it follows the README's installation with its very commands, up to a shell of alpine's image and an executable, with the SBCL that Roswell chooses
+and all from the network. It is for a fresh computer alone, and refuses others; GitHub Actions runs it in a container of Debian and on macOS.
+
 On Linux, run them as a user other than root, whom no permission of a file stops, and with a temporary directory on a file system that tells upper
 from lower case. In a container, have it reap processes (`docker run --init`). To run them without a network is fine.
 

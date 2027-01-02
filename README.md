@@ -49,7 +49,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 
 ## Requirements
 
-- macOS or Linux, on arm64. Linux was tested with Debian 13 (glibc).
+- macOS or Linux, on arm64. Linux was tested with Debian 13 and Ubuntu 24.04 (glibc).
 - SBCL (tested with 2.6). Other implementations are not supported.
 - The program `curl`, to fetch the files below and containers' images.
 - The kernel: unkernel's `unkernel-up.wasm` of release v0.3.0-261207-8a09fc1, the one go-linux v0.2.0 uses. Faults of its mounted
@@ -61,15 +61,17 @@ The last two are not in this repository. The command asks whether to fetch them 
 environment variables `UNKERNEL_WASM` and `GO_LINUX_GUEST_END` at them.
 
 The kernel's functions are translated and compiled when first used, and kept in the user's cache
-(`~/.cache/cl-linux/kernel/`, one directory per kernel and version of cl-linux's translator and SBCL). The command does this once, in about ten
-seconds. From Lisp the first boot takes about a minute, unless `(cl-linux:compile-kernel)` is called before; later ones are fast. `CL_LINUX_CACHE` sets another place, with the same directories in it.
+(`~/.cache/cl-linux/kernel/`, one directory per kernel and version of cl-linux's translator and SBCL). The command does this once, in ten
+seconds on an M3 Max, and in about a minute where there are only three or four processors. From Lisp the first boot takes about a minute, unless `(cl-linux:compile-kernel)` is called before; later ones are fast. `CL_LINUX_CACHE` sets another place, with the same directories in it.
 
 ## Installation
 
-With Roswell:
+With [Roswell](https://github.com/roswell/roswell/wiki/Installation): `brew install roswell`, or on Linux `make install` in the unpacked archive of
+[a release](https://github.com/roswell/roswell/releases). It needs `git`, and on Linux `bzip2` and `make`.
 
 ```sh
 ros install kawakami-o3/cl-linux
+export PATH="$HOME/.roswell/bin:$PATH"   # where Roswell puts commands
 cl-linux uname -a              # asks first whether to fetch what is missing
 cl-linux -t sh                 # a shell of the guest on this terminal
 cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach

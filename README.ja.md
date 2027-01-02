@@ -51,7 +51,7 @@
 
 ## 必要なもの
 
-- arm64 の macOS か Linux。Linux は Debian 13 (glibc) で確認済み。
+- arm64 の macOS か Linux。Linux は Debian 13 と Ubuntu 24.04 (glibc) で確認済み。
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
 - `curl`。下のファイルと、コンテナのイメージの取得に使う。
 - カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
@@ -64,15 +64,17 @@
 自分で用意したファイルを使うなら、環境変数 `UNKERNEL_WASM` と `GO_LINUX_GUEST_END` でそのパスを指す。
 
 カーネルの関数は初めて使われたときに変換・コンパイルし、利用者のキャッシュ (`~/.cache/cl-linux/kernel/`、
-カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは約 10 秒かかる。Lisp からは、
+カーネル、変換器、SBCL の版ごと) に置く。これは最初の 1 回だけで、コマンドでは M3 Max で約 10 秒、CPU が 3〜4 個の環境では 1 分ほどかかる。Lisp からは、
 先に `(cl-linux:compile-kernel)` を呼ばなければ約 1 分かかる。2 回目からは速い。置き場所は `CL_LINUX_CACHE` で変えられる (その下も同じように分かれる)。
 
 ## インストール
 
-Roswell:
+[Roswell](https://github.com/roswell/roswell/wiki/Installation): `brew install roswell` で入る。Linux では、[リリース](https://github.com/roswell/roswell/releases)の
+書庫を展開して `make install`。`git` が要る。Linux ではほかに `bzip2` と `make` も。
 
 ```sh
 ros install kawakami-o3/cl-linux
+export PATH="$HOME/.roswell/bin:$PATH"   # Roswell がコマンドを置く所
 cl-linux uname -a              # 最初に、足りないものを取得するかを尋ねる
 cl-linux -t sh                 # ゲストのシェルをこの端末で
 cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信

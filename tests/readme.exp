@@ -1,0 +1,78 @@
+# The README's commands for Roswell, one after the other in one shell on a terminal (readme.sh): expect readme.exp FILE
+set timeout 900
+set prompt "README> "
+
+proc fail {why} { puts "\n*** $why"; exit 1 }
+# What is typed comes back too, so what is waited for must not be in it
+proc say {text} { send -- "$text\r" }
+# Wait for what matches, but no longer than the command runs
+proc see {pattern} {
+  global prompt expect_out
+  expect {
+    -re $pattern {}
+    -exact $prompt { fail "it ended without $pattern" }
+  }
+}
+proc shell_of_guest {check answer {leave "exit"}} {
+  # "/ # " or "~ $ ", and perhaps a question to the terminal behind it
+  see {[~/] [#$] }
+  say $check
+  see $answer
+  see {[~/] [#$] }
+  if {$leave eq "exit"} { say exit } else { send -- $leave }
+}
+
+# Command, and what its user does. All of them have to be in the README, and the README's in here
+set steps {
+  {ros install kawakami-o3/cl-linux} {}
+  {export PATH="$HOME/.roswell/bin:$PATH"} {}
+  {cl-linux uname -a} { see {Fetch\? \[y/N\] }; say y; see {Linux [^\r\n]* aarch64} }
+  {cl-linux -t sh} { shell_of_guest {echo sum $((40+2))} {sum 42} }
+  {cl-linux --allow example.com wget -qO- http://example.com/} { see {Example Domain} }
+  {cl-linux console} { shell_of_guest {echo sum $((40+2))} {sum 42} "\x1d" }
+  {cl-linux run -it alpine:3.22} { shell_of_guest {cat /etc/alpine-release} {3\.22\.[0-9]+} }
+  {cl-linux bundle -o cl-linux-app alpine:3.22} {}
+}
+
+proc run {command does} {
+  global prompt
+  puts "\n--- $command"
+  set start [clock seconds]
+  say $command
+  uplevel #0 $does
+  expect -exact $prompt
+  say {echo "status $?."}
+  see {status ([0-9]+)\.}
+  set status $::expect_out(1,string)
+  expect -exact $prompt
+  if {$status != 0} { fail "$command: exit code $status" }
+  puts "\n--- [expr {[clock seconds] - $start}] s"
+}
+
+set file [open [lindex $argv 0]]
+set commands {}
+foreach line [split [read $file] "\n"] {
+  set command [string trim [regsub {(^|\s)#.*$} $line ""]]
+  if {$command ne ""} { lappend commands $command }
+}
+set known {}
+foreach {command does} $steps { lappend known $command }
+if {$commands ne $known} { fail "README.md has other commands than this test:\n[join $commands \n]\n--- not\n[join $known \n]" }
+
+cd $env(T)
+set env(PS1) $prompt
+set env(TERM) xterm
+set stty_init "rows 24 cols 120"
+spawn -noecho sh
+expect_after {
+  timeout { fail "nothing more came for $::timeout s" }
+  eof { fail "the shell has ended" }
+}
+expect -exact $prompt
+foreach {command does} $steps { run $command $does }
+# It needs neither the kernel's file nor SBCL
+run {mkdir empty && env -i HOME="$PWD/empty" PATH=/usr/bin:/bin ./cl-linux-app cat /etc/alpine-release} { see {3\.22\.[0-9]+} }
+say exit
+expect_after
+expect eof
+puts "\n"
