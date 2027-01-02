@@ -35,10 +35,10 @@
 | `src/stream.lisp` `api.lisp` | Lisp streams over the library's channels, and the Lisp-shaped layer (`with-*`, `machine-run`) |
 | `oci/` | The systems `cl-linux/oci` and `cl-linux/oci-zstd`: images from archives and registries, and the cache of converted ones (go-linux's `oci`) |
 | `docs/` | The guide, the JITs, and this file |
-| `tests/` | Tests (the same checks as go-linux's tests of the same names) |
+| `tests/` | Tests (the same checks as go-linux's tests of the same names); `run.sh` runs them all |
 | `bench/` | Benchmarks |
 | `examples/` | Examples that are too long for the guide |
-| `scripts/` | For development: load from the repository, build a core, boot on the console |
+| `scripts/` | For development: load from the repository, build a core, boot on the console; what CI needs |
 | `tools/` | Helpers for the tests (Go) |
 | `command/` | The command `cl-linux` |
 | `roswell/` | Its Roswell script, which only loads and calls it |
@@ -77,7 +77,13 @@
 export UNKERNEL_WASM=/path/to/unkernel-up.wasm            # ~/.cache/cl-linux/parts/unkernel-up-*.wasm, once fetched
 export GO_LINUX_GUEST_END=/path/to/guest.linux-arm64      # ~/.cache/cl-linux/parts/go-linux-guest-*
 sbcl --non-interactive --load scripts/load.lisp --load tests/linux-test.lisp   # the public API
+sh tests/run.sh                                           # all tests; or parts: units, linux, direct, or names such as hostfs
 ```
+
+`tests/run.sh` says at its top what it reads. It wants `LINUX_TEST_IMAGE` too, the `alpine.erofs` of unkernel's release, and the libraries of
+`cl-linux/oci-zstd` where ASDF finds them. GitHub Actions runs it for every pull request, on macOS and Linux (`.github/workflows/ci.yml`), once
+`scripts/ci-setup.sh` has fetched what it needs: SBCL, the libraries, the kernel and the image, each of a fixed version and checked. That
+script does the same on a computer of yours, in a directory you name. If a test fails there, its whole output is an artifact of the run.
 
 On Linux, run them as a user other than root, whom no permission of a file stops, and with a temporary directory on a file system that tells upper
 from lower case. In a container, have it reap processes (`docker run --init`). To run them without a network is fine.

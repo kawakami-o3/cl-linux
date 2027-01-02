@@ -63,8 +63,10 @@
       (loop with start = 0 for p = (position #\, s :start start)
             collect (string-trim " " (subseq s start p)) while p do (setf start (1+ p))))))
 
+(defvar *groups* '() "The groups there are")
 (defmacro deftest (name key &body body)
   `(progn
+     (pushnew ,key *groups* :test #'string=)
      (defun ,name () ,@body)
      (when (or (null *selected*) (member ,key *selected* :test #'string=))
        (format t "~&--- ~a~%" ',name)
@@ -1826,9 +1828,13 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
     ;; The pool grows only when more tasks run at once than ever before: a few, not one a machine
     (check "no thread is left (the kernel's are reused)"
            (and (<= (length (sb-thread:list-all-threads)) (+ threads 8)) (<= (- *threads-created* created) 8)))
-    (let* ((grown (/ (- (heap-mib) heap) n)) (now (open-fds)))
+    (let* ((after (heap-mib)) (grown (/ (- after heap) n)) (now (open-fds)))
       (check (format nil "no file descriptor is left (~d, then ~d)" fds now) (<= now fds))
-      ;; The leak this guards against was 0.13 MiB a machine
+      ;; The leak this guards against was 0.13 MiB a machine. Now and then the collector keeps what one machine left (3 MiB), as
+      ;; something on a stack looks like its address; a leak grows with the next machines too
+      (when (>= grown 0.05)
+        (dotimes (i n) (with-test-machine (m) (machine-run m '("true"))))
+        (setf grown (/ (- (heap-mib) after) n)))
       (check (format nil "the heap does not grow with each machine (~,3f MiB a machine)" grown) (< grown 0.05)))
     (check "a closed machine's memory is a guard: touching it faults"
            ;; The read's value is used, or the compiler drops the read
@@ -1972,6 +1978,8 @@ until busybox grep -q ':2328 00000000:0000 0A' /proc/net/tcp; do sleep 0.01; don
   (labels ((busy () "How many threads run a task of a kernel." (reduce #'+ (running-kernels) :key #'ks-busy-workers))
            (without-idle (function)
              (kernel-busy-p)
+             ;; A thread is idle a moment after its task has ended
+             (loop repeat 500 until (= (length *idle*) *threads-created*) do (sleep 0.01))
            (let ((idle (sb-thread:with-mutex (*idle-lock*) (shiftf *idle* nil))))
              (unwind-protect (funcall function)
                (sb-thread:with-mutex (*idle-lock*) (setf *idle* (append idle *idle*))))))
@@ -4333,7 +4341,7 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
       (with-test-machine (m)
         (check "the same under another name will do" (with-test-machine (m2 :wasm copy) (string= (output m2 "echo up") (nl "up"))))
         (let ((e (failure (boot-machine :wasm other))))
-          (check "another is refused, and both are named" (and (typep e 'linux-error) (search other (princ-to-string e)) (search *m-path* (princ-to-string e)) t)))
+          (check "another is refused, and both are named" (and (typep e 'linux-error) (search other (princ-to-string e)) (search (princ-to-string *m-path*) (princ-to-string e)) t)))
         (check "a file that is not there too" (typep (failure (boot-machine :wasm (format nil "~a/none.wasm" dir))) 'linux-error))
         (setf cache *cache*)
         (check "another cache is not used meanwhile" (with-test-machine (m2 :cache dir) (and (string= (output m2 "echo up") (nl "up")) (equal cache *cache*))))
@@ -4884,6 +4892,10 @@ trap 'echo ALRM; exit' ALRM; trap 'echo TERM; exit' TERM; trap 'echo CONT; exit'
 ;; This thread and those of the pool never had one: whoever asks for it there took it for a machine's (state-test.lisp)
 (check "nothing was written to the state that is nobody's"
        (and (nobodys-state-untouched-p) (nobodys-direct-state-untouched-p)))
+
+;; One that is not would pass, with nothing run
+(let ((unknown (set-difference *selected* *groups* :test #'string=)))
+  (when unknown (check (format nil "LINUX_TEST names groups that are there, not ~{~a~^, ~}" unknown) nil)))
 
 (format t "~&linux: ~d/~d passed~:[~*~;, ~d tests skipped~]~%" (- *checks* *fails*) *checks* (plusp *skipped*) *skipped*)
 (finish-output)

@@ -30,10 +30,17 @@
                   (exec-result-exit-code r))))))))
 
 (defun end-at-signals ()
-  "Have Ctrl-C and SIGTERM end this process as SBCL's own SIGTERM does, which leaves what runs in order, but with 128 and the signal's number."
+  "Have Ctrl-C and SIGTERM end this process as SBCL's own SIGTERM does, which leaves what runs in order, but with 128 and the signal's number.
+   Call this in the thread that runs the command."
   (dolist (number (list sb-unix:sigint sb-unix:sigterm))
-    (let ((code (+ 128 number)))
-      (sb-sys:enable-interrupt number (lambda (&rest what) (declare (ignore what)) (sb-ext:exit :code code))))))
+    (let ((code (+ 128 number)) (here sb-thread:*current-thread*))
+      (sb-sys:enable-interrupt number (lambda (&rest what)
+                                        (declare (ignore what))
+                                        ;; The system may give the signal to any thread. One that runs the kernel, and ended the process
+                                        ;; itself, would wait for ever for others that wait for it
+                                        (if (eq here sb-thread:*current-thread*)
+                                            (sb-ext:exit :code code)
+                                            (sb-thread:interrupt-thread here (lambda () (sb-ext:exit :code code)))))))))
 
 (defun run (argv)
   "Do what argv says: the exit code, and whether this process is to end with it at once, as threads may be left that do not end."

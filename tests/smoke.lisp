@@ -7,6 +7,12 @@
 (use-new-state)
 (instantiate *wasm* *cache-dir*)
 
+(defvar *fails* 0)
+(defun expect (name got want)
+  (if (equalp got want)
+      (format t "~&ok   ~a~%" name)
+      (progn (incf *fails*) (format t "~&FAIL ~a: ~s, want ~s~%" name got want))))
+
 (defun fn (name)
   (let ((i (block nil (maphash (lambda (k v) (when (string= v name) (return k))) *names*))))
     (fdefinition (func-name i))))
@@ -25,11 +31,15 @@
           (m64 (+ va 16)) #xdeadbeef12
           (m32 (+ va 24)) 4000000000))
   (let ((n (funcall (fn "snprintf") base 256 (+ base 4096) (+ base 12288))))
-    (format t "~&snprintf -> ~d ~s~%" n (cstr base)))
+    (expect "snprintf" (list n (cstr base)) '(39 "n=-42 s=hello x=deadbeef12 u=4000000000")))
   ;; sort: sort an int array with a comparison function called through the table
   (let* ((arr (+ base 16384))
          (vals '(5 3 9 1 7 2 8)))
     (loop for v in vals for i from 0 do (setf (m32 (+ arr (* 4 i))) v))
     ;; gid_cmp (table index 605) compares u32 values. sort(base, num, size, cmp)
     (funcall (fn "sort") arr (length vals) 4 605)
-    (format t "~&sort -> ~a~%" (loop for i below (length vals) collect (m32 (+ arr (* 4 i)))))))
+    (expect "sort" (loop for i below (length vals) collect (m32 (+ arr (* 4 i)))) '(1 2 3 5 7 8 9))))
+
+(format t "~&~d failure(s)~%" *fails*)
+(finish-output)
+(sb-ext:exit :code (if (zerop *fails*) 0 1) :abort t)
