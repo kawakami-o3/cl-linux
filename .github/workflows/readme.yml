@@ -1,0 +1,49 @@
+name: README
+
+# The README's steps on fresh computers, with what a user gets today: the newest SBCL, Quicklisp, Docker Hub. Apart from
+# ci.yml, as it may also fail for a reason that is not in this repository
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readme-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: README (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    container: debian:13
+    timeout-minutes: 40
+    steps:
+      # What the README names, and expect for the test. Before the checkout, which without git leaves no repository
+      - run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates curl git bzip2 make expect
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Roswell
+        run: |
+          mkdir /tmp/roswell && cd /tmp/roswell
+          curl -fsSLo archive https://github.com/roswell/roswell/releases/download/v26.10.119/roswell-26.10.119-linux-arm64.tar.bz2
+          echo "d1fe6380bd7a5064c00145b6fd6070672b6202742dfe1d4a867d784717194044  archive" | sha256sum -c
+          tar xjf archive --strip-components 1
+          make install
+      # Actions' home directory is not the user's own, where Roswell looks
+      - run: HOME=/root sh tests/readme.sh
+  darwin:
+    name: README (darwin/arm64)
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: brew install roswell
+      - run: sh tests/readme.sh

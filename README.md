@@ -49,7 +49,7 @@ host directories, run Lisp functions as programs of the guest, and read and writ
 
 ## Requirements
 
-- macOS or Linux, on arm64. Linux was tested with Debian 13 (glibc).
+- macOS or Linux, on arm64. Linux was tested with Debian 13 and Ubuntu 24.04 (glibc).
 - SBCL (tested with 2.6). Other implementations are not supported.
 - The program `curl`, to fetch the files below and containers' images.
 - The kernel: unkernel's `unkernel-up.wasm` of release v0.3.0-261207-8a09fc1, the one go-linux v0.2.0 uses. Faults of its mounted
@@ -66,10 +66,12 @@ seconds. From Lisp the first boot takes about a minute, unless `(cl-linux:compil
 
 ## Installation
 
-With Roswell:
+With [Roswell](https://github.com/roswell/roswell/wiki/Installation): `brew install roswell`, or on Linux `make install` in the unpacked archive of
+[a release](https://github.com/roswell/roswell/releases). It needs `git`, and on Linux `bzip2` and `make`.
 
 ```sh
 ros install kawakami-o3/cl-linux
+export PATH="$HOME/.roswell/bin:$PATH"   # where Roswell puts commands
 cl-linux uname -a              # asks first whether to fetch what is missing
 cl-linux -t sh                 # a shell of the guest on this terminal
 cl-linux --allow example.com wget -qO- http://example.com/   # a host it may reach

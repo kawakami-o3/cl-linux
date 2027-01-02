@@ -51,7 +51,7 @@
 
 ## 必要なもの
 
-- arm64 の macOS か Linux。Linux は Debian 13 (glibc) で確認済み。
+- arm64 の macOS か Linux。Linux は Debian 13 と Ubuntu 24.04 (glibc) で確認済み。
 - SBCL (2.6 で動作確認済み)。ほかの処理系では動かない。
 - `curl`。下のファイルと、コンテナのイメージの取得に使う。
 - カーネル: go-linux v0.2.0 が使う unkernel (v0.3.0-261207-8a09fc1) の `unkernel-up.wasm`。マウントしたディレクトリの不具合は、この版のカーネルでだけ
@@ -69,10 +69,12 @@
 
 ## インストール
 
-Roswell:
+[Roswell](https://github.com/roswell/roswell/wiki/Installation): `brew install roswell` で入る。Linux では、[リリース](https://github.com/roswell/roswell/releases)の
+書庫を展開して `make install`。`git` が要る。Linux ではほかに `bzip2` と `make` も。
 
 ```sh
 ros install kawakami-o3/cl-linux
+export PATH="$HOME/.roswell/bin:$PATH"   # Roswell がコマンドを置く所
 cl-linux uname -a              # 最初に、足りないものを取得するかを尋ねる
 cl-linux -t sh                 # ゲストのシェルをこの端末で
 cl-linux --allow example.com wget -qO- http://example.com/   # 許した相手にだけ通信
